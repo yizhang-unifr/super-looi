@@ -94,8 +94,6 @@ jobs:
     name: NSH Check & Headless UI Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      NSH_CLI_PATH: ${{ runner.temp }}/nsh-cli/nsh
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -131,6 +129,8 @@ jobs:
         run: pnpm --filter "./packages/*" build
 
       - name: Typecheck NSH app & TSX
+        env:
+          NSH_CLI_PATH: ${{ runner.temp }}/nsh-cli/nsh
         run: pnpm --filter @super-looi/nsh typecheck
 
       - name: Save NSH CLI binary to cache path
@@ -145,4 +145,6 @@ jobs:
           fi
 
       - name: Test NSH app (Rust & Headless UI)
+        env:
+          NSH_CLI_PATH: ${{ runner.temp }}/nsh-cli/nsh
         run: pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts test
