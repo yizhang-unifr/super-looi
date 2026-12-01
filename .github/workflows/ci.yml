@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ts-and-node:
+    name: TypeScript & Node Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm --filter "./packages/*" build
+
+      - name: Typecheck packages
+        run: pnpm --filter "./packages/*" typecheck
+
+      - name: Test packages (Node)
+        run: pnpm --filter "./packages/*" --filter "!@super-looi/nsh-node-compat" test
+
+      - name: Build NSH compat probe
+        run: pnpm --filter @super-looi/nsh build:probe
+
+      - name: Typecheck NSH runtime
+        run: pnpm --filter @super-looi/nsh exec tsc -p tsconfig.runtime.json
+
+      - name: Test NSH runtime (Node)
+        run: pnpm --filter @super-looi/nsh test:node
+
+  quickjs-compat:
+    name: QuickJS & Rust Compat Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo (nsh-node-compat)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/nsh-node-compat/rust
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm --filter "./packages/*" build
+
+      - name: Test Rust compat host
+        run: pnpm --filter @super-looi/nsh-node-compat test:rust
+
+      - name: Verify QuickJS suites
+        run: pnpm --filter @super-looi/nsh-node-compat test
+
+  nsh-app:
+    name: NSH Check & Headless UI Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache NSH CLI binary
+        uses: actions/cache@v4
+        id: nsh-cli-cache
+        with:
+          path: ${{ runner.temp }}/nsh-cli
+          key: nsh-cli-${{ runner.os }}-${{ hashFiles('apps/nsh/scripts/nsh.ts') }}
+
+      - name: Cache Cargo (apps/nsh)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/nsh
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm --filter "./packages/*" build
+
+      - name: Typecheck NSH app & TSX
+        env:
+          NSH_CLI_PATH: ${{ runner.temp }}/nsh-cli/nsh
+        run: pnpm --filter @super-looi/nsh typecheck
+
+      - name: Save NSH CLI binary to cache path
+        if: steps.nsh-cli-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p "${{ runner.temp }}/nsh-cli"
+          bin=$(find "$HOME/.cache/super-looi/nsh" -path "*/target/debug/nsh" -type f | head -n 1)
+          if [ -n "$bin" ]; then
+            cp "$bin" "${{ runner.temp }}/nsh-cli/nsh"
+            chmod +x "${{ runner.temp }}/nsh-cli/nsh"
+          fi
+
+      - name: Test NSH app (Rust & Headless UI)
+        env:
+          NSH_CLI_PATH: ${{ runner.temp }}/nsh-cli/nsh
+        run: pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts test

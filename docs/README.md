@@ -22,6 +22,7 @@
 | 主题 | 入口 |
 | --- | --- |
 | 功能缺口与设备验收 | [当前待办](../todo.md) |
+| 2026-12-01 交接 | [接续顺序与计划清单](handoff-2026-12-01.md) |
 | 实施方案 | [计划目录](plans/) |
 | Agent 记忆与上下文 | [机制调研](agent-memory-context-research.md) |
 | 语音委派与多任务 | [社区架构](voice-agent-community-architecture-research.md) · [只读 Shell 与委派](voice-agent-readonly-shell-and-handoff-research.md) |
@@ -32,6 +33,8 @@
 | Codex Cloud | [CLI 兼容性](codex-cloud-cli-compatibility-research.md) · [登录诊断](codex-linux-login-diagnosis.md) |
 | 开发宿主 | [开发传输限制](nsh-dev-transport-research.md) |
 | 狼人杀体验与舞台 | [玩法方案](plans/werewolf-game-plugin-plan.md) · [恢复方案](plans/werewolf-resilience-and-recovery-plan.md) |
+| 本机 sherpa 音色 | [后期计划](plans/sherpa-voice-student-later.md) |
+| 学术、金融、音乐 | [实施方案与规格](plans/academic-finance-music-plan.md) · [调研](grok-academic-finance-music-research.md) |
 
 ## 历史资料
 
