@@ -37,7 +37,8 @@ fn overview_collapses_and_resize_handles_keep_the_touch_from_scrolling() -> Resu
     app.wait_for("id:home-card-simulation:sim_hall_camera")?;
     app.wait_for("home-overview-collapse")?;
     app.set_viewport(size(Points(568.0), Points(320.0)))?;
-    app.wait_for("展开概览")?;
+    app.wait_for_gone("home-room-rail-all", Duration::from_secs(5))?;
+    app.wait_for("home-overview-collapse")?;
     assert!(!app.shows("home-room-pill-all"));
     app.press("home-overview-collapse")?;
     app.wait_for("home-room-pill-all")?;
