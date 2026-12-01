@@ -158,13 +158,21 @@ export async function verifyVoiceRuntime() {
   check(writes[0]?.session?.audio?.output?.voice === "S_LooiWarm", "custom voice ID missing from Doubao handshake");
   check(writes[0]?.session?.instructions.includes("A new conversation defaults to English"), "new voice session ignored the latest UI language");
   const tools = writes[0]?.session?.tools;
+  const runAgentTool = Array.isArray(tools)
+    ? tools.find((item: any) => item?.name === "run_agent_task")
+    : undefined;
+  const arxivTool = Array.isArray(tools)
+    ? tools.find((item: any) => item?.name === "arxiv_search")
+    : undefined;
   check(
     Array.isArray(tools) &&
-      tools.length === 1 &&
-      tools[0]?.name === "run_agent_task" &&
-      tools[0]?.parameters?.properties?.prompt?.type === "string" &&
-      tools[0]?.parameters?.required?.includes("prompt") &&
-      tools[0]?.parameters?.additionalProperties === false,
+      tools.length === 2 &&
+      runAgentTool?.parameters?.properties?.prompt?.type === "string" &&
+      runAgentTool?.parameters?.required?.includes("prompt") &&
+      runAgentTool?.parameters?.additionalProperties === false &&
+      arxivTool?.parameters?.properties?.search_query?.type === "string" &&
+      arxivTool?.parameters?.required?.includes("search_query") &&
+      arxivTool?.parameters?.additionalProperties === false,
     "voice tool schemas were not sent with the session",
   );
   event({ type: "session.created" });

@@ -16,6 +16,7 @@ import { PluginController } from "./plugins/controller.js";
 import { uint8ArrayToBase64 } from "./plugins/embodied-drivers.js";
 import { ScheduleRuntime } from "./schedule.js";
 import {
+  createArxivSearchTool,
   createBodyTools,
   createGitHubCredentials,
   createGitHubPrStatusTool,
@@ -125,7 +126,10 @@ export class MobileRuntime {
         redactSecrets: (text) => this.redactSecrets(text),
         isClosed: () => this.closed,
         systemPrompt: AGENT_SYSTEM_PROMPT,
-        additionalTools: [createGitHubPrStatusTool({ vault: this.vault })],
+        additionalTools: [
+          createGitHubPrStatusTool({ vault: this.vault }),
+          createArxivSearchTool(),
+        ],
         approvalRequiredTools: ["control_home_device"],
         resolveTaskTools: (context) => {
           const pluginContribution = this.plugins.contribution(context);

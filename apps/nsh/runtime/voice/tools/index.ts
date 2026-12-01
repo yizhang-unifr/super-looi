@@ -1,4 +1,5 @@
 import { tool } from "@openai/agents-realtime";
+import { createVoiceArxivSearch } from "./arxiv-search.js";
 import { createControlLooiBody } from "./control-looi-body.js";
 import { createVoiceHomeTools } from "./home.js";
 import { createManageAgentTask } from "./manage-agent-task.js";
@@ -39,6 +40,7 @@ export function createVoiceTools(host: VoiceToolHost, apiKey: string) {
     ...(host.controlBody ? [createControlLooiBody(host)] : []),
     ...(host.home ? createVoiceHomeTools(host.home.runtime, host.sessionId ?? "", host.home.references) : []),
     ...(host.schedule ? createVoiceScheduleTools(host.schedule, host.sessionId ?? "") : []),
+    createVoiceArxivSearch(),
   ];
 
   const builtinTools = definitions.map(({ schema, execute }) =>
