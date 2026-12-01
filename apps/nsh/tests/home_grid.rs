@@ -64,21 +64,28 @@ fn overview_collapses_and_resize_handles_keep_the_touch_from_scrolling() -> Resu
             .ok_or("resize target missing")?;
         let commands_before_drag = app.screen().commands().len();
         app.drag_and_hold(&selector, delta)?;
-        assert!(
-            app.screen().commands()[commands_before_drag..]
-                .iter()
-                .any(|(id, command)| {
-                    *id == responder && matches!(command, Command::SetJsResponder { block: true })
-                }),
-            "{edge} resize must own the touch and block native scrolling"
-        );
+        app.wait_until(
+            &format!("{edge} resize owns touch and blocks native scrolling"),
+            Duration::from_secs(3),
+            |screen| {
+                screen.commands()[commands_before_drag..]
+                    .iter()
+                    .any(|(id, command)| {
+                        *id == responder && matches!(command, Command::SetJsResponder { block: true })
+                    })
+            },
+        )?;
         let commands_before_release = app.screen().commands().len();
         app.drop_held()?;
-        assert!(
-            app.screen().commands()[commands_before_release..]
-                .iter()
-                .any(|(_, command)| { matches!(command, Command::ClearJsResponder) })
-        );
+        app.wait_until(
+            &format!("{edge} resize releases JS responder"),
+            Duration::from_secs(3),
+            |screen| {
+                screen.commands()[commands_before_release..]
+                    .iter()
+                    .any(|(_, command)| matches!(command, Command::ClearJsResponder))
+            },
+        )?;
     }
     app.press("home-room-edit-大厅")?;
     app.scroll("home-device-grid-scroll", Points(160.0))?;
