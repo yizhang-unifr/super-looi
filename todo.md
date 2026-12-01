@@ -1,5 +1,22 @@
 # 当前待办
 
+接续顺序、本轮已拍板的边界和计划文件清单见 [交接记录](docs/handoff-2026-12-01.md)。下一件代码是学术、金融、音乐四个 PR。
+
+## 后期：本机 sherpa 音色
+
+训练在独立项目 `/Users/justin/Projects/mac_app/sherpa-voice-student`。App 只接收微调后的模型包。见 [后期计划](docs/plans/sherpa-voice-student-later.md)。
+
+- [ ] 模型包 `looi-vits-zh/` 交给 App 之后，再换带 TTS 的 sherpa，并在 iPhone 16 Pro Max 横屏把文字读出来。
+
+## 学术、金融、音乐
+
+依据 [实施方案与规格](docs/plans/academic-finance-music-plan.md) 和 [调研](docs/grok-academic-finance-music-research.md)。规格已写，代码未写。
+
+- [ ] PR 1：`arxiv_search`。最多 5 条，单飞，距上次请求开始 3 秒。导出 `resetArxivSearchGateForTests()`，每个 node 用例先复位。不下载 PDF。
+- [ ] PR 2：`yahoo_quote` 一次 chart GET。失败回执保留 HTTP 状态和正文。不把结果标成实时。
+- [ ] PR 3：`open_deezer` 打开 `deezer://`。回执只有已打开或系统错误。同时改 `apps/nsh/scripts/build-runtime.ts` 的 `attachUrlOpener` 和 `openUrl`。真机横屏确认 autoplay，以及用户切回后声音是否继续。LOOI 开口会打断 Deezer。
+- [ ] PR 4：Yahoo streamer 只在前台连接。`MobileRuntime.setYahooForegroundActive`。价格经 `setMarketNote` 进入独立指令切片。
+
 ## 轻量定时调度与勿扰
 
 依据 [轻量定时调度方案](docs/plans/lightweight-schedule-plan.md)。
