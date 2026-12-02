@@ -21,6 +21,7 @@ import {
   createGitHubCredentials,
   createGitHubPrStatusTool,
   createHomeTools,
+  createYahooQuoteTool,
   readGitHubToken,
   type GitHubCredentials,
 } from "./tools/index.js";
@@ -129,6 +130,7 @@ export class MobileRuntime {
         additionalTools: [
           createGitHubPrStatusTool({ vault: this.vault }),
           createArxivSearchTool(),
+          createYahooQuoteTool(),
         ],
         approvalRequiredTools: ["control_home_device"],
         resolveTaskTools: (context) => {

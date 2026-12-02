@@ -164,15 +164,21 @@ export async function verifyVoiceRuntime() {
   const arxivTool = Array.isArray(tools)
     ? tools.find((item: any) => item?.name === "arxiv_search")
     : undefined;
+  const yahooTool = Array.isArray(tools)
+    ? tools.find((item: any) => item?.name === "yahoo_quote")
+    : undefined;
   check(
     Array.isArray(tools) &&
-      tools.length === 2 &&
+      tools.length === 3 &&
       runAgentTool?.parameters?.properties?.prompt?.type === "string" &&
       runAgentTool?.parameters?.required?.includes("prompt") &&
       runAgentTool?.parameters?.additionalProperties === false &&
       arxivTool?.parameters?.properties?.search_query?.type === "string" &&
       arxivTool?.parameters?.required?.includes("search_query") &&
-      arxivTool?.parameters?.additionalProperties === false,
+      arxivTool?.parameters?.additionalProperties === false &&
+      yahooTool?.parameters?.properties?.symbol?.type === "string" &&
+      yahooTool?.parameters?.required?.includes("symbol") &&
+      yahooTool?.parameters?.additionalProperties === false,
     "voice tool schemas were not sent with the session",
   );
   event({ type: "session.created" });

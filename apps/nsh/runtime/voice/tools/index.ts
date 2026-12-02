@@ -6,6 +6,7 @@ import { createManageAgentTask } from "./manage-agent-task.js";
 import { createRunAgentTask } from "./run-agent-task.js";
 import { createVoiceScheduleTools } from "./schedule.js";
 import type { VoiceToolHost, VoiceToolSchema } from "./types.js";
+import { createVoiceYahooQuote } from "./yahoo-quote.js";
 
 export function createVoiceTools(host: VoiceToolHost, apiKey: string) {
   const redactText = (raw: string): string => {
@@ -41,6 +42,7 @@ export function createVoiceTools(host: VoiceToolHost, apiKey: string) {
     ...(host.home ? createVoiceHomeTools(host.home.runtime, host.sessionId ?? "", host.home.references) : []),
     ...(host.schedule ? createVoiceScheduleTools(host.schedule, host.sessionId ?? "") : []),
     createVoiceArxivSearch(),
+    createVoiceYahooQuote(),
   ];
 
   const builtinTools = definitions.map(({ schema, execute }) =>
