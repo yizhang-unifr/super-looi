@@ -1,3 +1,15 @@
+## 学术检索、Yahoo 行情与 Deezer 打开（2026-12-01）
+
+- [x] Step 1 — 建立并验证 GitHub Actions CI（TS & Node、QuickJS & Rust Compat、NSH Check & Headless UI 全绿合入 `main`）。
+- [x] Step 2 — PR 1：`arxiv_search` 客户端工具（分支 `features/arxiv-search`）。
+  - [x] 按 TDD 编写覆盖全部 16 项规格与边界用例的 `apps/nsh/tests/arxiv-search.node.ts`。
+  - [x] 实现 `apps/nsh/runtime/tools/arxiv-search.ts`（单飞队列、距上次开始 3 秒闸门、`resetArxivSearchGateForTests()`、无依赖手写 Atom 解析与错误链保留）及 `apps/nsh/runtime/voice/tools/arxiv-search.ts`。
+  - [x] 接线至 Pi `additionalTools`、语音 `createVoiceTools`、`apps/nsh/package.json` 及语音工具回归测试，不改 `CHECK_ONLY_ALLOWED_TOOLS`。
+  - [x] 独立子 agent review 通过，吸收全部边界改进建议，全套 Node 回归与 `tsconfig.runtime.json` 类型检查通过。
+- [ ] Step 3 — PR 2：`yahoo_quote` chart GET 报价工具。
+- [ ] Step 4 — PR 3：`open_deezer` 深链打开与 iOS 原生 `UrlOpener`。
+- [ ] Step 5 — PR 4：`yahoo_stream` 前台行情 WebSocket 与语音 `setMarketNote`。
+
 ## GitHub Issue 路线图（2026-11-23）
 
 - [x] Step 1 — 盘点开放 Issue、现有里程碑、项目和原生依赖。

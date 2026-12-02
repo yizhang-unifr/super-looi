@@ -1,3 +1,12 @@
+export {
+  createArxivSearchTool,
+  executeArxivSearch,
+  type ArxivEffects,
+  type ArxivFailure,
+  type ArxivOutcome,
+  type ArxivPaper,
+  type ArxivReceipt,
+} from "./arxiv-search.js";
 export { createBodyTools, type BodyToolsHost } from "./body-tools.js";
 export { createHomeTools, type HomeToolsHost } from "./home-tools.js";
 export {
