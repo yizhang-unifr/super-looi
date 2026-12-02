@@ -1113,6 +1113,7 @@ export function createAppStore() {
     runtime?.plugins.setDeviceMotionForegroundActive(active);
     runtime?.plugins.setLanRoomForegroundActive(active);
     runtime?.plugins.setForegroundActive(active);
+    runtime?.setYahooForegroundActive(active);
     void runtime?.schedule.setForegroundActive(active);
     const conversational = !active
       ? null
@@ -1275,12 +1276,16 @@ export function createAppStore() {
       } catch (error) {
         xiaomiVideoLogin.update(state => ({ ...state, error: String(error) }));
       }
-      const opened = await openRuntime(new NodeCompat(), vault);
+      const opened = await openRuntime(new NodeCompat(), vault, { connect });
       if (!alive) {
         await opened.close();
         return;
       }
       runtime = opened;
+      opened.onMarketNote = (text) => {
+        if (alive) voice?.setMarketNote(text);
+      };
+      opened.setYahooForegroundActive(lifecycle() === "active");
       opened.plugins.attachFaceController(driver);
       opened.plugins.setDeviceCameraForegroundActive(lifecycle() === "active");
       try {
@@ -1615,6 +1620,7 @@ export function createAppStore() {
         home: () => opened.home.voiceHome(),
         schedule: () => runtime?.schedule.voiceSchedule(),
         openUrl: openExternalUrl,
+        yahooStream: () => runtime?.voiceYahooStream(),
         isQuietHoursNow: () => Boolean(runtime?.schedule.isQuietHoursNow()),
         onConversationActivity: () => opened.agent.touchVoiceConversation(),
         onSessionEnd: stopVoiceSessionMotion,

@@ -16,7 +16,11 @@
   - [x] 实现 `apps/nsh/runtime/tools/deezer-open.ts` 与 `apps/nsh/runtime/voice/tools/deezer-open.ts`，以及 iOS 异步主队列 `apps/nsh/src/url_opener.rs` / `apps/nsh/src/url_opener/ios.rs`（注册至 `lib.rs` `#[native_module]`，不改 `nsh.json`、`login_browser` 与 `audio/ios.rs`）。
   - [x] 接线至 `MobileRuntime.attachUrlOpener`、`VoiceRuntime` / `LiveVoiceSession`、`apps/nsh/scripts/build-runtime.ts` 手写声明、`apps/nsh/store.ts`、`apps/nsh/package.json` 及语音工具回归测试，不改 `CHECK_ONLY_ALLOWED_TOOLS`。
   - [x] 独立子 agent review 通过，吸收 FFI 回调锁释放与有限数字错误码边界改进，全套 Node 回归与 `tsconfig.runtime.json` 类型检查通过。
-- [ ] Step 5 — PR 4：`yahoo_stream` 前台行情 WebSocket 与语音 `setMarketNote`。
+- [x] Step 5 — PR 4：`yahoo_stream` 前台行情 WebSocket 与语音 `setMarketNote`（分支 `features/yahoo-stream`）。
+  - [x] 按 TDD 编写覆盖 yfinance base64 fixture、截断帧 `ERR_YAHOO_PROTO`、15 秒心跳、2 秒节流、指数退避重连、前后台开关及独立指令切片的 `apps/nsh/tests/yahoo-stream.node.ts`。
+  - [x] 实现无依赖手写 protobuf 线格式解码器与前台 `YahooStream`（`apps/nsh/runtime/yahoo-stream.ts`），以及 `yahoo_stream` Pi/语音工具封装（复用 `parseYahooSymbol`，不调用 chart GET）。
+  - [x] 接线至 `MobileRuntime`（`setYahooForegroundActive` / `onMarketNote` / `voiceYahooStream`）、`VoiceRuntime.setMarketNote`、`LiveVoiceSession.renderInstructions()` 独立切片、`apps/nsh/scripts/build-runtime.ts`、`apps/nsh/store.ts` 与语音回归测试，不改 `CHECK_ONLY_ALLOWED_TOOLS`。
+  - [x] 独立子 agent review 完成并修复 2 项跨代 `generation` 并发竞态（旧 `connect`/首帧 `write` 不污染新连接状态）、串行化 `writeChain` 写入与半开连接关闭、v2 JSON 控制帧过滤并补齐并发回归单测。
 
 ## GitHub Issue 路线图（2026-11-23）
 

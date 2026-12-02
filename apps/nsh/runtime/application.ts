@@ -23,12 +23,18 @@ import {
   createHomeTools,
   createOpenDeezerTool,
   createYahooQuoteTool,
+  createYahooStreamTool,
   readGitHubToken,
   type GitHubCredentials,
   type OpenUrlResult,
 } from "./tools/index.js";
 import type { Vault } from "./vault.js";
 import { directVoiceToolName } from "./voice-tool-history.js";
+import {
+  YahooStream,
+  type YahooStreamConnect,
+  type YahooStreamController,
+} from "./yahoo-stream.js";
 
 const AGENT_SYSTEM_PROMPT =
   deviceControlInstructions +
@@ -55,6 +61,8 @@ export class MobileRuntime {
   readonly body: BodyRuntime;
   readonly plugins: PluginController;
   readonly github: GitHubCredentials;
+  onMarketNote?: (text: string) => void;
+  private readonly yahooStream: YahooStream;
   private closed = false;
   private closing?: Promise<void>;
   private urlOpener?: { open(url: string): Promise<OpenUrlResult> };
@@ -62,8 +70,15 @@ export class MobileRuntime {
   constructor(
     private readonly vault: Vault,
     private readonly releaseHost: () => void,
+    options: { connect?: YahooStreamConnect } = {},
   ) {
     try {
+      this.yahooStream = new YahooStream({
+        connect: options.connect,
+        onMarketNote: (line) => {
+          this.onMarketNote?.(line);
+        },
+      });
       new AgentTaskStore("/home/agent/tasks", this.storage.tasks);
       this.database.exec(
         "CREATE TABLE IF NOT EXISTS home_action_evidence (request_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, evidence TEXT NOT NULL)",
@@ -135,6 +150,7 @@ export class MobileRuntime {
           createArxivSearchTool(),
           createYahooQuoteTool(),
           createOpenDeezerTool({ openUrl: (url) => this.openUrl(url) }),
+          createYahooStreamTool({ stream: this.yahooStream }),
         ],
         approvalRequiredTools: ["control_home_device"],
         resolveTaskTools: (context) => {
@@ -224,6 +240,14 @@ export class MobileRuntime {
     this.urlOpener = opener;
   }
 
+  setYahooForegroundActive(active: boolean): void {
+    this.yahooStream.setForegroundActive(active);
+  }
+
+  voiceYahooStream(): YahooStreamController {
+    return this.yahooStream;
+  }
+
   private openUrl(url: string): Promise<OpenUrlResult> {
     if (!this.urlOpener) {
       return Promise.resolve({
@@ -297,6 +321,7 @@ export class MobileRuntime {
   async close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
+    this.yahooStream.close();
     this.agent.models.cancelOAuth();
     this.plugins.deactivateBrokers();
     this.home.close();

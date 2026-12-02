@@ -16,7 +16,7 @@
 - [x] PR 2：`yahoo_quote` 一次 chart GET。失败回执保留 HTTP 状态和正文。不把结果标成实时。
 - [x] PR 3：`open_deezer` 打开 `deezer://`。回执只有已打开或系统错误。已同步改 `apps/nsh/scripts/build-runtime.ts` 的 `attachUrlOpener` 和 `openUrl`。
   - [ ] PR 3 真机横屏验收（iPhone 16 Pro Max）：确认 `deezer://www.deezer.com/track/3135556?autoplay=true` 的 autoplay 实际行为，以及用户切回后声音是否继续、LOOI 开口打断 Deezer 后的恢复表现。
-- [ ] PR 4：Yahoo streamer 只在前台连接。`MobileRuntime.setYahooForegroundActive`。价格经 `setMarketNote` 进入独立指令切片。
+- [x] PR 4：Yahoo streamer 只在前台连接。`MobileRuntime.setYahooForegroundActive`。价格经 `setMarketNote` 进入独立指令切片。
 
 ## 轻量定时调度与勿扰
 

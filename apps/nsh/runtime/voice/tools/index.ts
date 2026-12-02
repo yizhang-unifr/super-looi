@@ -8,6 +8,7 @@ import { createRunAgentTask } from "./run-agent-task.js";
 import { createVoiceScheduleTools } from "./schedule.js";
 import type { VoiceToolHost, VoiceToolSchema } from "./types.js";
 import { createVoiceYahooQuote } from "./yahoo-quote.js";
+import { createVoiceYahooStream } from "./yahoo-stream.js";
 
 export function createVoiceTools(host: VoiceToolHost, apiKey: string) {
   const redactText = (raw: string): string => {
@@ -45,6 +46,7 @@ export function createVoiceTools(host: VoiceToolHost, apiKey: string) {
     createVoiceArxivSearch(),
     createVoiceYahooQuote(),
     createVoiceOpenDeezer({ openUrl: host.openUrl }),
+    createVoiceYahooStream({ stream: host.yahooStream }),
   ];
 
   const builtinTools = definitions.map(({ schema, execute }) =>

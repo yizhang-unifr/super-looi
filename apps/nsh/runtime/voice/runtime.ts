@@ -33,6 +33,7 @@ export class VoiceRuntime {
   private session?: LiveVoiceSession;
   private latestContextNote = "";
   private pluginContextNote = "";
+  private marketNote = "";
   private readonly conversationWindow = new VoiceConversationWindow();
   private conversation?: { id: string; messages: VoiceConversationMessage[]; homeReferences: VoiceHomeReferences };
   private readonly pendingNotices: VoiceProactiveNotice[] = [];
@@ -196,6 +197,15 @@ export class VoiceRuntime {
     this.pluginContextNote = note.trim();
     if (this.session?.sessionPurpose === "conversation") {
       this.session.updatePluginContext(this.pluginContextNote, syncActiveSession);
+    }
+  }
+
+  /** Updates the market price note slice independently from task receipts and plugin context. */
+  setMarketNote(note: string, syncActiveSession = true): void {
+    if (this.closed) return;
+    this.marketNote = note.trim();
+    if (this.session?.sessionPurpose === "conversation") {
+      this.session.updateMarketNote(this.marketNote, syncActiveSession);
     }
   }
 
@@ -538,6 +548,7 @@ export class VoiceRuntime {
       initialPluginContext: this.options.initialPluginContext
         ? this.options.initialPluginContext()
         : this.pluginContextNote,
+      initialMarketNote: this.marketNote,
       pluginVoiceTools: this.options.pluginVoiceTools?.(),
       evaluateVoiceToolCall: this.options.evaluateVoiceToolCall,
       evaluateVoiceUserTurn: this.options.evaluateVoiceUserTurn,
@@ -562,6 +573,7 @@ export class VoiceRuntime {
       home: home ? { runtime: home, references: this.conversation.homeReferences } : undefined,
       schedule,
       openUrl: this.options.openUrl,
+      yahooStream: this.options.yahooStream?.(),
       isQuietHoursNow: this.options.isQuietHoursNow,
       onConversationActivity: () => {
         this.conversationWindow.touch();
