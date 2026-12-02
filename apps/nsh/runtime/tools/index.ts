@@ -7,6 +7,15 @@ export {
   type ArxivPaper,
   type ArxivReceipt,
 } from "./arxiv-search.js";
+export {
+  createYahooQuoteTool,
+  executeYahooQuote,
+  parseYahooSymbol,
+  type YahooEffects,
+  type YahooFailure,
+  type YahooQuoteOutcome,
+  type YahooQuoteReceipt,
+} from "./yahoo-quote.js";
 export { createBodyTools, type BodyToolsHost } from "./body-tools.js";
 export { createHomeTools, type HomeToolsHost } from "./home-tools.js";
 export {
