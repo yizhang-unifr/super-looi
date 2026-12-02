@@ -26,6 +26,15 @@ export {
   type YahooQuoteOutcome,
   type YahooQuoteReceipt,
 } from "./yahoo-quote.js";
+export {
+  createYahooStreamTool,
+  executeYahooStream,
+  YAHOO_STREAM_DESCRIPTION,
+  type YahooStreamAction,
+  type YahooStreamEffects,
+  type YahooStreamOutcome,
+  type YahooStreamReceipt,
+} from "./yahoo-stream.js";
 export { createBodyTools, type BodyToolsHost } from "./body-tools.js";
 export { createHomeTools, type HomeToolsHost } from "./home-tools.js";
 export {

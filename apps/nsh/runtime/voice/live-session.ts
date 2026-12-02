@@ -52,6 +52,7 @@ export interface LiveVoiceSessionOptions {
   initialLanguage: ConversationLanguage;
   initialContextNote?: string;
   initialPluginContext?: string;
+  initialMarketNote?: string;
   pluginVoiceTools?: readonly PluginVoiceTool[];
   evaluateVoiceToolCall?: (call: {
     toolName: string;
@@ -82,6 +83,7 @@ export interface LiveVoiceSessionOptions {
   home?: VoiceToolHost["home"];
   schedule?: VoiceToolHost["schedule"];
   openUrl?: VoiceToolHost["openUrl"];
+  yahooStream?: VoiceToolHost["yahooStream"];
   isQuietHoursNow?: () => boolean;
   onConversationActivity?: () => void;
   controlBody?: (
@@ -135,6 +137,7 @@ export class LiveVoiceSession {
   private continuingLanguage = false;
   private contextNote: string;
   private pluginContextNote: string;
+  private marketNote: string;
   private turnWaterfallNote = "";
   private activeSpokenNotice?: VoiceProactiveNotice;
   private noticeResponseRequested = false;
@@ -200,6 +203,7 @@ export class LiveVoiceSession {
     this.conversationLanguage = options.initialLanguage;
     this.contextNote = (options.initialContextNote ?? "").trim();
     this.pluginContextNote = (options.initialPluginContext ?? "").trim();
+    this.marketNote = (options.initialMarketNote ?? "").trim();
     this.transport = new NativeRealtimeTransport({
       protocol: options.protocol,
       voiceId: options.voiceId,
@@ -271,6 +275,7 @@ export class LiveVoiceSession {
         home: this.options.home,
         schedule: this.options.schedule,
         openUrl: this.options.openUrl,
+        yahooStream: this.options.yahooStream,
         controlBody: this.options.controlBody,
         pluginTools,
         evaluateToolCall: this.options.evaluateVoiceToolCall,
@@ -418,6 +423,16 @@ export class LiveVoiceSession {
     const next = note.trim();
     if (next === this.pluginContextNote) return;
     this.pluginContextNote = next;
+    if (syncImmediately) {
+      this.requestInstructionSync("context.update");
+    }
+  }
+
+  updateMarketNote(note: string, syncImmediately = false): void {
+    if (this.disposed) return;
+    const next = note.trim();
+    if (next === this.marketNote) return;
+    this.marketNote = next;
     if (syncImmediately) {
       this.requestInstructionSync("context.update");
     }
@@ -720,6 +735,7 @@ ${JSON.stringify(this.previewSample())}`;
       history,
       this.previousHomeChoices,
       this.pluginContextNote,
+      this.marketNote,
       this.turnWaterfallNote,
       this.contextNote,
     ]

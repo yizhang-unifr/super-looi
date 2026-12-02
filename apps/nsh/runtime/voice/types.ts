@@ -1,4 +1,5 @@
 import type { OpenUrlResult } from "../tools/deezer-open.js";
+import type { YahooStreamController } from "../yahoo-stream.js";
 import type { Vault } from "../vault.js";
 import type {
   AiTurnDraft,
@@ -120,6 +121,7 @@ export interface VoiceRuntimeOptions {
   home?: () => import("./tools/home.js").VoiceHome | undefined;
   schedule?: () => import("./tools/schedule.js").VoiceSchedule | undefined;
   openUrl?: (url: string) => Promise<OpenUrlResult>;
+  yahooStream?: () => YahooStreamController | undefined;
   isQuietHoursNow?: () => boolean;
   vault: Vault;
   /** Shared logical conversation used by the backend task runtime. */

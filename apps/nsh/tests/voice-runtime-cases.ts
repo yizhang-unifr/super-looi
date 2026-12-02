@@ -170,9 +170,12 @@ export async function verifyVoiceRuntime() {
   const deezerTool = Array.isArray(tools)
     ? tools.find((item: any) => item?.name === "open_deezer")
     : undefined;
+  const yahooStreamTool = Array.isArray(tools)
+    ? tools.find((item: any) => item?.name === "yahoo_stream")
+    : undefined;
   check(
     Array.isArray(tools) &&
-      tools.length === 4 &&
+      tools.length === 5 &&
       runAgentTool?.parameters?.properties?.prompt?.type === "string" &&
       runAgentTool?.parameters?.required?.includes("prompt") &&
       runAgentTool?.parameters?.additionalProperties === false &&
@@ -186,7 +189,12 @@ export async function verifyVoiceRuntime() {
       deezerTool?.parameters?.properties?.kind?.type === "string" &&
       deezerTool?.parameters?.required?.includes("id") &&
       deezerTool?.parameters?.required?.includes("kind") &&
-      deezerTool?.parameters?.additionalProperties === false,
+      deezerTool?.parameters?.additionalProperties === false &&
+      yahooStreamTool?.parameters?.properties?.action?.type === "string" &&
+      yahooStreamTool?.parameters?.properties?.symbol?.type === "string" &&
+      yahooStreamTool?.parameters?.required?.includes("action") &&
+      yahooStreamTool?.parameters?.required?.includes("symbol") &&
+      yahooStreamTool?.parameters?.additionalProperties === false,
     "voice tool schemas were not sent with the session",
   );
   event({ type: "session.created" });
