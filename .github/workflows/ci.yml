@@ -147,4 +147,5 @@ jobs:
       - name: Test NSH app (Rust & Headless UI)
         env:
           NSH_CLI_PATH: ${{ runner.temp }}/nsh-cli/nsh
+          RUST_TEST_THREADS: "2"
         run: pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts test
