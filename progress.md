@@ -11,7 +11,11 @@
   - [x] 实现 `apps/nsh/runtime/tools/yahoo-quote.ts`（ASCII 代码校验 `parseYahooSymbol`、`query2` 单次 chart GET、`meta` 提取、原始 HTTP 状态/正文与 `chart.error` 保留）及 `apps/nsh/runtime/voice/tools/yahoo-quote.ts`。
   - [x] 接线至 Pi `additionalTools`、语音 `createVoiceTools`、`apps/nsh/package.json` 及语音工具回归测试，不改 `CHECK_ONLY_ALLOWED_TOOLS`。
   - [x] 独立子 agent review 通过，吸收路径段与 ASCII 校验边界改进，全套 Node 回归与 `tsconfig.runtime.json` 类型检查通过。
-- [ ] Step 4 — PR 3：`open_deezer` 深链打开与 iOS 原生 `UrlOpener`。
+- [x] Step 4 — PR 3：`open_deezer` 深链打开与 iOS 原生 `UrlOpener`（分支 `features/open-deezer`）。
+  - [x] 按 TDD 编写覆盖全部 8 项规格与边界用例的 `apps/nsh/tests/deezer-open.node.ts`（含 `fetch` 计数为 0、20 位大 ID 字符串保留、Pi 与语音 JSON 一致）。
+  - [x] 实现 `apps/nsh/runtime/tools/deezer-open.ts` 与 `apps/nsh/runtime/voice/tools/deezer-open.ts`，以及 iOS 异步主队列 `apps/nsh/src/url_opener.rs` / `apps/nsh/src/url_opener/ios.rs`（注册至 `lib.rs` `#[native_module]`，不改 `nsh.json`、`login_browser` 与 `audio/ios.rs`）。
+  - [x] 接线至 `MobileRuntime.attachUrlOpener`、`VoiceRuntime` / `LiveVoiceSession`、`apps/nsh/scripts/build-runtime.ts` 手写声明、`apps/nsh/store.ts`、`apps/nsh/package.json` 及语音工具回归测试，不改 `CHECK_ONLY_ALLOWED_TOOLS`。
+  - [x] 独立子 agent review 通过，吸收 FFI 回调锁释放与有限数字错误码边界改进，全套 Node 回归与 `tsconfig.runtime.json` 类型检查通过。
 - [ ] Step 5 — PR 4：`yahoo_stream` 前台行情 WebSocket 与语音 `setMarketNote`。
 
 ## GitHub Issue 路线图（2026-11-23）

@@ -81,6 +81,7 @@ export interface LiveVoiceSessionOptions {
   taskBridge?: VoiceTaskBridge;
   home?: VoiceToolHost["home"];
   schedule?: VoiceToolHost["schedule"];
+  openUrl?: VoiceToolHost["openUrl"];
   isQuietHoursNow?: () => boolean;
   onConversationActivity?: () => void;
   controlBody?: (
@@ -269,6 +270,7 @@ export class LiveVoiceSession {
         taskBridge: this.options.taskBridge,
         home: this.options.home,
         schedule: this.options.schedule,
+        openUrl: this.options.openUrl,
         controlBody: this.options.controlBody,
         pluginTools,
         evaluateToolCall: this.options.evaluateVoiceToolCall,

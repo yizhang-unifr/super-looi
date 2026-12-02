@@ -1,3 +1,4 @@
+import type { OpenUrlResult } from "../tools/deezer-open.js";
 import type { Vault } from "../vault.js";
 import type {
   AiTurnDraft,
@@ -118,6 +119,7 @@ export interface VoiceTaskBridge {
 export interface VoiceRuntimeOptions {
   home?: () => import("./tools/home.js").VoiceHome | undefined;
   schedule?: () => import("./tools/schedule.js").VoiceSchedule | undefined;
+  openUrl?: (url: string) => Promise<OpenUrlResult>;
   isQuietHoursNow?: () => boolean;
   vault: Vault;
   /** Shared logical conversation used by the backend task runtime. */

@@ -561,6 +561,7 @@ export class VoiceRuntime {
       taskBridge: this.options.taskBridge,
       home: home ? { runtime: home, references: this.conversation.homeReferences } : undefined,
       schedule,
+      openUrl: this.options.openUrl,
       isQuietHoursNow: this.options.isQuietHoursNow,
       onConversationActivity: () => {
         this.conversationWindow.touch();

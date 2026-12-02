@@ -1,6 +1,7 @@
 import { tool } from "@openai/agents-realtime";
 import { createVoiceArxivSearch } from "./arxiv-search.js";
 import { createControlLooiBody } from "./control-looi-body.js";
+import { createVoiceOpenDeezer } from "./deezer-open.js";
 import { createVoiceHomeTools } from "./home.js";
 import { createManageAgentTask } from "./manage-agent-task.js";
 import { createRunAgentTask } from "./run-agent-task.js";
@@ -43,6 +44,7 @@ export function createVoiceTools(host: VoiceToolHost, apiKey: string) {
     ...(host.schedule ? createVoiceScheduleTools(host.schedule, host.sessionId ?? "") : []),
     createVoiceArxivSearch(),
     createVoiceYahooQuote(),
+    createVoiceOpenDeezer({ openUrl: host.openUrl }),
   ];
 
   const builtinTools = definitions.map(({ schema, execute }) =>
