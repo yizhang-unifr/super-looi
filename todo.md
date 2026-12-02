@@ -14,7 +14,8 @@
 
 - [x] PR 1：`arxiv_search`。最多 5 条，单飞，距上次请求开始 3 秒。导出 `resetArxivSearchGateForTests()`，每个 node 用例先复位。不下载 PDF。
 - [x] PR 2：`yahoo_quote` 一次 chart GET。失败回执保留 HTTP 状态和正文。不把结果标成实时。
-- [ ] PR 3：`open_deezer` 打开 `deezer://`。回执只有已打开或系统错误。同时改 `apps/nsh/scripts/build-runtime.ts` 的 `attachUrlOpener` 和 `openUrl`。真机横屏确认 autoplay，以及用户切回后声音是否继续。LOOI 开口会打断 Deezer。
+- [x] PR 3：`open_deezer` 打开 `deezer://`。回执只有已打开或系统错误。已同步改 `apps/nsh/scripts/build-runtime.ts` 的 `attachUrlOpener` 和 `openUrl`。
+  - [ ] PR 3 真机横屏验收（iPhone 16 Pro Max）：确认 `deezer://www.deezer.com/track/3135556?autoplay=true` 的 autoplay 实际行为，以及用户切回后声音是否继续、LOOI 开口打断 Deezer 后的恢复表现。
 - [ ] PR 4：Yahoo streamer 只在前台连接。`MobileRuntime.setYahooForegroundActive`。价格经 `setMarketNote` 进入独立指令切片。
 
 ## 轻量定时调度与勿扰

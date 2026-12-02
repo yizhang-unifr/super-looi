@@ -1,5 +1,6 @@
 import type { TraceContext } from "@super-looi/runtime/telemetry";
 import type { PluginVoiceTool, ToolCallBailResult } from "../../plugins/contracts.js";
+import type { OpenUrlResult } from "../../tools/deezer-open.js";
 import type { VoiceTaskBridge } from "../types.js";
 import type { VoiceHome, VoiceHomeReferences } from "./home.js";
 import type { VoiceSchedule } from "./schedule.js";
@@ -31,6 +32,7 @@ export interface VoiceToolHost {
   taskBridge?: VoiceTaskBridge;
   home?: { runtime: VoiceHome; references: VoiceHomeReferences };
   schedule?: VoiceSchedule;
+  openUrl?: (url: string) => Promise<OpenUrlResult>;
   controlBody?(
     action: string,
     durationMs?: number,

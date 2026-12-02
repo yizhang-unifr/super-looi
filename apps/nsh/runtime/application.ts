@@ -21,9 +21,11 @@ import {
   createGitHubCredentials,
   createGitHubPrStatusTool,
   createHomeTools,
+  createOpenDeezerTool,
   createYahooQuoteTool,
   readGitHubToken,
   type GitHubCredentials,
+  type OpenUrlResult,
 } from "./tools/index.js";
 import type { Vault } from "./vault.js";
 import { directVoiceToolName } from "./voice-tool-history.js";
@@ -55,6 +57,7 @@ export class MobileRuntime {
   readonly github: GitHubCredentials;
   private closed = false;
   private closing?: Promise<void>;
+  private urlOpener?: { open(url: string): Promise<OpenUrlResult> };
 
   constructor(
     private readonly vault: Vault,
@@ -131,6 +134,7 @@ export class MobileRuntime {
           createGitHubPrStatusTool({ vault: this.vault }),
           createArxivSearchTool(),
           createYahooQuoteTool(),
+          createOpenDeezerTool({ openUrl: (url) => this.openUrl(url) }),
         ],
         approvalRequiredTools: ["control_home_device"],
         resolveTaskTools: (context) => {
@@ -214,6 +218,24 @@ export class MobileRuntime {
       this.storage.close();
       throw error;
     }
+  }
+
+  attachUrlOpener(opener: { open(url: string): Promise<OpenUrlResult> }): void {
+    this.urlOpener = opener;
+  }
+
+  private openUrl(url: string): Promise<OpenUrlResult> {
+    if (!this.urlOpener) {
+      return Promise.resolve({
+        opened: false,
+        failure: {
+          stage: "deezer.open.host",
+          code: "ERR_URL_OPEN_UNAVAILABLE",
+          reason: "UrlOpener is not attached",
+        },
+      });
+    }
+    return this.urlOpener.open(url);
   }
 
   private assertOpen(): void {

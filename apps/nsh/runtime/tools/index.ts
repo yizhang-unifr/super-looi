@@ -8,6 +8,16 @@ export {
   type ArxivReceipt,
 } from "./arxiv-search.js";
 export {
+  createOpenDeezerTool,
+  executeOpenDeezer,
+  OPEN_DEEZER_DESCRIPTION,
+  type DeezerEffects,
+  type DeezerKind,
+  type DeezerOpenOutcome,
+  type OpenUrlFailure,
+  type OpenUrlResult,
+} from "./deezer-open.js";
+export {
   createYahooQuoteTool,
   executeYahooQuote,
   parseYahooSymbol,

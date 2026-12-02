@@ -29,6 +29,7 @@ import {
   LanRoomHost,
   NodeCompat,
   ScheduleHost,
+  UrlOpener,
   VoiceAudio,
   MiotLoginBrowser,
   XiaomiCameraHost,
@@ -77,6 +78,7 @@ import {
   type NativeScheduleHost,
   type GitHubCredentialStatus,
   type GitHubTokenVerificationResult,
+  type OpenUrlResult,
 } from "./generated/looi-runtime.js";
 type TraceContext = { traceId: string; parentSpanId?: string; traceName: string; sessionId?: string };
 
@@ -1465,6 +1467,20 @@ export function createAppStore() {
         void syncNativeScheduleOnForeground(opened);
       }
       if (cameraHost) opened.home.attachCamera(cameraHost);
+      const urlOpener = new UrlOpener();
+      const openExternalUrl = async (url: string): Promise<OpenUrlResult> => {
+        const result = await urlOpener.open(url);
+        if (result.opened) return { opened: true };
+        return {
+          opened: false,
+          failure: result.failure ?? {
+            stage: "deezer.open.host",
+            code: "ERR_OPEN_FAILED",
+            reason: "UrlOpener returned opened=false without failure",
+          },
+        };
+      };
+      opened.attachUrlOpener({ open: openExternalUrl });
       opened.body.setForegroundActive(lifecycle() === "active");
       try {
         opened.body.attachNativeBle(new LooiBle());
@@ -1598,6 +1614,7 @@ export function createAppStore() {
         taskBridge: voiceTaskCoordinator,
         home: () => opened.home.voiceHome(),
         schedule: () => runtime?.schedule.voiceSchedule(),
+        openUrl: openExternalUrl,
         isQuietHoursNow: () => Boolean(runtime?.schedule.isQuietHoursNow()),
         onConversationActivity: () => opened.agent.touchVoiceConversation(),
         onSessionEnd: stopVoiceSessionMotion,

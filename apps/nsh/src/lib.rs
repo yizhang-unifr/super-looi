@@ -14,12 +14,14 @@ mod application_lifecycle;
 mod linux_shell;
 mod login_browser;
 mod schedule_native;
+mod url_opener;
 use audio::VoiceAudio;
 use ble::LooiBle;
 use compat::NodeCompat;
 use credentials::CredentialVault;
 use login_browser::MiotLoginBrowser;
 use schedule_native::ScheduleHost;
+use url_opener::UrlOpener;
 
 /// Returns a monotonic clock timestamp in milliseconds shared across camera and IMU pipelines.
 pub(crate) fn host_monotonic_ms() -> f64 {
@@ -51,6 +53,7 @@ fn native(registry: &mut Registry) {
         .class::<VoiceAudio>()
         .class::<LooiBle>()
         .class::<MiotLoginBrowser>()
+        .class::<UrlOpener>()
         .class::<camera::XiaomiCameraHost>()
         .class::<device_camera::DeviceCameraHost>()
         .class::<device_motion::DeviceMotionHost>()
