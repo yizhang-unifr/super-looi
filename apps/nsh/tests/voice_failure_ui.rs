@@ -16,12 +16,20 @@ import {{ VoiceSpaceView }} from {};
 function Probe() {{
   const state = signal({{ phase: "standby", muted: false, wakeEnabled: true,
     transcript: "", error: "moss websocket.connect: HTTP_403 permission denied" }});
-  const store = {{ voiceState: state, voiceProviderLabel: () => "MOSS-Live",
+  const localTts = signal({{ supported: false, storageDir: "", phase: "idle", speakingText: "",
+    preferences: {{ readRepliesAloud: false, language: "zh", voiceId: "zh-f1", customZhSid: null, speed: 1.0 }},
+    packs: [], download: {{ active: false, packId: "", stage: "idle", downloadedBytes: 0, totalBytes: 0, errorCode: "", errorReason: "" }},
+    model: {{ loaded: false, packId: "", family: "", sampleRate: 0, numSpeakers: 0, speaking: false }},
+    lastFirstChunkMs: null, lastSynthMs: null, lastRtf: null, error: null }});
+  const store = {{ voiceState: state, localTtsState: localTts, voiceProviderLabel: () => "MOSS-Live",
     voiceProviderId: () => "moss", voiceConfigured: () => true,
     isVoiceProviderConfigured: () => true, voiceId: () => "", voiceKeyHint: () => "••••1234",
-    voiceAudioLevel: () => 0, ready: () => true,
+    voiceAudioLevel: () => 0, ready: () => true, notify: () => {{}},
     startVoice: async () => {{}}, previewVoice: async () => {{}}, stopVoice: () => {{}},
-    setWakeEnabled: () => {{}} }};
+    setWakeEnabled: () => {{}}, configureLocalTts: () => {{}}, previewLocalTts: async () => {{}},
+    stopLocalTts: () => {{}}, refreshLocalTts: () => {{}}, installLocalTtsPack: async () => {{}},
+    removeLocalTtsPack: async () => {{}}, cancelLocalTtsDownload: () => {{}},
+    unloadLocalTtsModel: async () => {{}} }};
   return <View class="flex-1">
     <Button testID="permission" class="min-h-10" onPress={{() => state.set({{ ...state(), phase: "permission", error: "请允许麦克风权限" }})}}><Text>Permission</Text></Button>
     <VoiceSpaceView store={{store as any}} />
