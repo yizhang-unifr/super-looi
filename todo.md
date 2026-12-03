@@ -8,7 +8,7 @@
 
 - [x] PR 1（`features/local-tts-native`）：升级 `sherpa-onnx` 至 `v2.0.3` 并实现原生 `LocalTtsHost`。
 - [x] PR 2（`features/local-tts-runtime`）：实现 `LocalTtsRuntime`、7 语种×2男2女+`looi-vits-zh` 目录、分句与 `VoiceAudio` 24 kHz 队列背压调度。
-- [ ] PR 3（`features/local-tts-ui`）：接入横屏语音页本地 TTS 模型包管理、试听与 LLM 文本回复朗读，更新 `docs/arch/index.html`。
+- [x] PR 3（`features/local-tts-ui`）：接入横屏语音页本地 TTS 模型包管理、试听与 LLM 文本回复朗读，更新 `docs/arch/index.html`。
 - [ ] iOS 真机横屏验收（iPhone 16 Pro Max）：验证 `vits-zh-hf-theresa`、`sherpa-onnx-supertonic-3-tts-int8` 与导入的 `looi-vits-zh/` 在真机下载/加载、按句出声、句中打断及现有 Zipformer 唤醒词无回归，记录首包时间与实时因子（RTF）。
 
 ## 后期：本机 sherpa 音色

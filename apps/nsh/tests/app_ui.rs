@@ -438,3 +438,64 @@ fn werewolf_stage_resilience_reentry_and_controls_work_in_landscape() -> Result<
     assert!(!app.shows("天黑请闭眼 · 进入首夜"));
     Ok(())
 }
+
+#[test]
+fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() -> Result<(), String> {
+    let data = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let storage = MemoryStorage::new([]);
+    let mut app = open_app(data.path(), storage.clone(), "zh-CN")?;
+    app.set_viewport(size(Points(844.0), Points(390.0)))?;
+    app.wait_for("陪伴待机")?;
+    app.press("connection-settings")?;
+    app.wait_for("nav-voice")?;
+    app.press("nav-voice")?;
+    app.wait_for("语音服务")?;
+
+    // Scroll right-hand voice configuration down to Section 4 (Local TTS) header & controls.
+    app.scroll("voice-configuration", Points(430.0))?;
+    app.wait_for("本地语音（离线 TTS）")?;
+    app.wait_for("仅支持 iOS")?;
+
+    // Toggle read replies aloud and switch language to English; verify persistence in storage.
+    app.press("local-tts-read-replies-toggle")?;
+    app.press("local-tts-language-select")?;
+    app.press("English")?;
+    app.wait_until("local tts preferences saved", Duration::from_secs(5), |_| {
+        storage
+            .entries()
+            .get("local-tts-preferences-v1")
+            .is_some_and(|raw| {
+                raw.contains(r#""readRepliesAloud":true"#) && raw.contains(r#""language":"en""#)
+            })
+    })?;
+
+    // Audition on headless non-iOS host must surface exact structured error.
+    app.press("local-tts-preview-btn")?;
+    app.wait_until("unsupported host error shown", Duration::from_secs(5), |screen| {
+        screen
+            .texts()
+            .iter()
+            .any(|text| text.contains("ERR_LOCAL_TTS_UNSUPPORTED_HOST"))
+    })?;
+
+    // Scroll further to verify all 3 model pack rows in landscape.
+    app.scroll("voice-configuration", Points(720.0))?;
+    app.wait_for("中文 VITS（Theresa）")?;
+    app.wait_for("多语种 Supertonic 3 (int8)")?;
+    app.wait_for("LOOI 学生音色槽（looi-vits-zh）")?;
+    drop(app);
+
+    // Reopen app at landscape 844x390 with same storage and confirm preferences survive.
+    let mut restored = open_app(data.path(), storage, "zh-CN")?;
+    restored.set_viewport(size(Points(844.0), Points(390.0)))?;
+    restored.wait_for("陪伴待机")?;
+    restored.press("connection-settings")?;
+    restored.wait_for("nav-voice")?;
+    restored.press("nav-voice")?;
+    restored.wait_for("语音服务")?;
+    restored.scroll("voice-configuration", Points(430.0))?;
+    restored.wait_for("本地语音（离线 TTS）")?;
+    restored.wait_for("English")?;
+    restored.wait_for("F1")?;
+    Ok(())
+}

@@ -27,6 +27,7 @@ import {
   DeviceCameraHost,
   DeviceMotionHost,
   LanRoomHost,
+  LocalTtsHost,
   NodeCompat,
   ScheduleHost,
   UrlOpener,
@@ -41,6 +42,14 @@ import {
   type NativeShellOutput,
   VoiceRuntime,
   VoiceTaskCoordinator,
+  LocalTtsRuntime,
+  LOCAL_TTS_PACKS,
+  type LocalTtsOpResult,
+  type LocalTtsPackId,
+  type LocalTtsPreferences,
+  type LocalTtsSnapshot,
+  type LocalTtsSpeakOptions,
+  type LocalTtsSpeakResult,
   MiotLoginFlow,
   type VoiceState,
   openRuntime,
@@ -119,6 +128,50 @@ const WAKE_GUIDE_DISMISSED_KEY = "wake-guide-dismissed";
 const LANGUAGE_PREFERENCE_KEY = "language-preference";
 const APPEARANCE_PREFERENCE_KEY = "appearance-preference";
 const TASK_APPROVAL_MODE_KEY = "task-approval-mode";
+const LOCAL_TTS_PREFS_STORAGE_KEY = "local-tts-preferences-v1";
+
+const INITIAL_LOCAL_TTS_SNAPSHOT: LocalTtsSnapshot = {
+  supported: false,
+  storageDir: "",
+  phase: "idle",
+  speakingText: "",
+  preferences: {
+    readRepliesAloud: false,
+    language: "zh",
+    voiceId: "zh-f1",
+    customZhSid: null,
+    speed: 1.0,
+  },
+  packs: LOCAL_TTS_PACKS.map((spec) => ({
+    id: spec.id,
+    family: spec.family,
+    installed: false,
+    complete: false,
+    missingFiles: [],
+    bytesOnDisk: 0,
+  })),
+  download: {
+    active: false,
+    packId: "",
+    stage: "",
+    downloadedBytes: 0,
+    totalBytes: 0,
+    errorCode: "",
+    errorReason: "",
+  },
+  model: {
+    loaded: false,
+    packId: "",
+    family: "",
+    sampleRate: 0,
+    numSpeakers: 0,
+    speaking: false,
+  },
+  lastFirstChunkMs: null,
+  lastSynthMs: null,
+  lastRtf: null,
+  error: null,
+};
 
 export const INITIAL_LLM_SNAPSHOT: LlmCatalogSnapshot = {
   brands: [
@@ -475,6 +528,21 @@ export function createAppStore() {
   const voiceId = signal("");
   let voice: VoiceRuntime | undefined;
   let voiceTaskCoordinator: VoiceTaskCoordinator | undefined;
+  const localTtsState = signal<LocalTtsSnapshot>(INITIAL_LOCAL_TTS_SNAPSHOT);
+  const localTtsBusy = signal(false);
+  let localTtsNextCallId = 0;
+  const localTtsActiveCallIds = new Set<number>();
+  let localTts: LocalTtsRuntime | undefined;
+  let localTtsPendingPatch: Partial<LocalTtsPreferences> | null = null;
+  const isLocalTtsActive = () =>
+    localTtsBusy() ||
+    localTtsState().phase === "loading" ||
+    localTtsState().phase === "speaking";
+  const stopLocalTtsInternal = () => {
+    localTtsActiveCallIds.clear();
+    localTtsBusy.set(false);
+    localTts?.stop();
+  };
   const stopVoiceSessionMotion = () => {
     if (!alive || !runtime) return;
     void runtime.body
@@ -806,7 +874,8 @@ export function createAppStore() {
     lifecycle() === "active" &&
     (activeSpace() === "face" || activeSpace() === "voice") &&
     !homeLoggingIn() &&
-    !oauthFlow().running;
+    !oauthFlow().running &&
+    !isLocalTtsActive();
   let homeLogin: MiotLoginFlow | undefined;
   const bodyConfiguration = signal<BodyConfiguration>({
     mode: "real_ble",
@@ -1110,6 +1179,7 @@ export function createAppStore() {
   };
   const stop = async () => {
     clearInteractionsBySource("foreground");
+    stopLocalTtsInternal();
     void stopBodyNow();
     try {
       if (voiceTaskCoordinator?.hasActiveTask) {
@@ -1137,7 +1207,7 @@ export function createAppStore() {
     void runtime?.schedule.setForegroundActive(active);
     const conversational = !active
       ? null
-      : voiceState().phase === "speaking"
+      : voiceState().phase === "speaking" || localTtsState().phase === "speaking"
         ? "speaking"
         : voiceState().phase === "listening"
           ? "listening"
@@ -1153,6 +1223,7 @@ export function createAppStore() {
       clearDockExpression();
       clearScheduleExpression();
       homeLogin?.cancel();
+      stopLocalTtsInternal();
       void stopBodyNow();
       if (voiceState().phase !== "idle") voice?.stop();
       else voice?.stopIdleCue();
@@ -1195,15 +1266,21 @@ export function createAppStore() {
   effect(() => {
     if (!ready() || !voice) return;
     if (lifecycle() !== "active" || homeLoggingIn() || oauthFlow().running) {
+      stopLocalTtsInternal();
       voice.stopStandby();
       if (voiceState().phase !== "idle") voice.stop();
       else voice.stopIdleCue();
     } else if (activeSpace() !== "face" && activeSpace() !== "voice") {
-      voice.stopStandby();
-      if (voiceState().phase !== "idle") voice.stop();
+      if (voiceState().phase !== "idle") {
+        stopLocalTtsInternal();
+        voice.stopStandby();
+        voice.stop();
+      } else {
+        voice.stopStandby();
+      }
     } else if (activeSpace() === "face" && voiceState().purpose === "preview") {
       voice.endSession();
-    } else if (voiceState().wakeEnabled && voiceState().phase === "idle") {
+    } else if (!isLocalTtsActive() && voiceState().wakeEnabled && voiceState().phase === "idle") {
       void voice.enterStandby();
     }
   });
@@ -1255,13 +1332,19 @@ export function createAppStore() {
   });
   void (async () => {
     try {
-      const [savedLanguage, savedAppearance, savedWakeGuide, savedTaskApprovalMode] =
-        await Promise.all([
-          Storage.getItem(LANGUAGE_PREFERENCE_KEY),
-          Storage.getItem(APPEARANCE_PREFERENCE_KEY),
-          Storage.getItem(WAKE_GUIDE_DISMISSED_KEY),
-          Storage.getItem(TASK_APPROVAL_MODE_KEY),
-        ]);
+      const [
+        savedLanguage,
+        savedAppearance,
+        savedWakeGuide,
+        savedTaskApprovalMode,
+        savedLocalTtsPrefs,
+      ] = await Promise.all([
+        Storage.getItem(LANGUAGE_PREFERENCE_KEY),
+        Storage.getItem(APPEARANCE_PREFERENCE_KEY),
+        Storage.getItem(WAKE_GUIDE_DISMISSED_KEY),
+        Storage.getItem(TASK_APPROVAL_MODE_KEY),
+        Storage.getItem(LOCAL_TTS_PREFS_STORAGE_KEY),
+      ]);
       if (!alive) return;
       if (
         !languagePreferenceTouched &&
@@ -1607,12 +1690,13 @@ export function createAppStore() {
           if (alive) voice?.setContextNote(note);
         },
       });
+      const sharedVoiceAudio = new VoiceAudio();
       voice = new VoiceRuntime({
         vault,
         conversationId: () => opened.agent.voiceConversationId(),
         defaultLanguage: effectiveLocale,
         tracer: opened.tracer,
-        audio: new VoiceAudio(),
+        audio: sharedVoiceAudio,
         canAutoStandby,
         previewInput: async () => new Uint8Array(await (await fetch(mossPreviewInputUrl)).arrayBuffer()),
         connect,
@@ -1674,6 +1758,50 @@ export function createAppStore() {
         },
         redactSecrets: (text) => (runtime ? runtime.redactSecrets(text) : text),
       });
+      try {
+        const localTtsHost = new LocalTtsHost();
+        let cachedLocalTtsPrefs: string | null = savedLocalTtsPrefs;
+        const localTtsRuntime = new LocalTtsRuntime({
+          host: localTtsHost,
+          audio: sharedVoiceAudio,
+          storage: {
+            get: () => cachedLocalTtsPrefs,
+            set: (key, value) => {
+              cachedLocalTtsPrefs = value;
+              void Storage.setItem(key, value).catch(() => {});
+            },
+          },
+          onState: (snap) => {
+            if (alive) localTtsState.set(snap);
+          },
+          beforeStartAudio: () => {
+            voice?.stopIdleCue();
+            const phase = voiceState().phase;
+            if (["connecting", "listening", "speaking"].includes(phase)) {
+              voice?.endSession();
+            } else {
+              voice?.stopStandby();
+            }
+          },
+        });
+        localTts = localTtsRuntime;
+        if (localTtsPendingPatch) {
+          localTtsRuntime.configure(localTtsPendingPatch);
+          localTtsPendingPatch = null;
+        }
+        localTtsState.set(localTtsRuntime.snapshot());
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        localTtsState.update((prev) => ({
+          ...prev,
+          phase: "error",
+          error: {
+            stage: "local_tts.init",
+            code: "ERR_LOCAL_TTS_HOST_INIT",
+            reason,
+          },
+        }));
+      }
       opened.plugins.setAiBridge({
         speak: ({
           spokenText,
@@ -1684,8 +1812,9 @@ export function createAppStore() {
           holdAliveMs,
           closeToStandbyOnComplete,
           signal,
-        }) =>
-          voice
+        }) => {
+          stopLocalTtsInternal();
+          return voice
             ? voice.speak({
                 spokenText,
                 contextNote,
@@ -1696,7 +1825,8 @@ export function createAppStore() {
                 closeToStandbyOnComplete,
                 signal,
               })
-            : Promise.resolve({ completed: false, interruptedReason: "voice_unavailable" }),
+            : Promise.resolve({ completed: false, interruptedReason: "voice_unavailable" });
+        },
         listenUntil: async (deadlineMs, signal) => {
           if (alive) await voice?.listenUntil(deadlineMs, signal);
         },
@@ -1783,6 +1913,7 @@ export function createAppStore() {
     runtime?.plugins.attachFaceController(undefined);
     driver.attachRecipeSyncBridge(undefined);
     voice?.close();
+    localTts?.dispose();
     driver.dispose();
     void runtime?.close().catch(() => {});
   });
@@ -2265,6 +2396,7 @@ export function createAppStore() {
         voiceProviderId.set(providerId);
         return;
       }
+      stopLocalTtsInternal();
       const nextCfg = voice.selectProvider(providerId);
       voiceProviderId.set(nextCfg.providerId);
       voiceConfigured.set(nextCfg.hasKey);
@@ -2275,6 +2407,7 @@ export function createAppStore() {
     },
     async startVoice() {
       api.dismissWakeGuide();
+      stopLocalTtsInternal();
       try {
         await voice?.start();
       } catch (error) {
@@ -2282,6 +2415,7 @@ export function createAppStore() {
       }
     },
     async previewVoice(voiceIdDraft?: string) {
+      stopLocalTtsInternal();
       try {
         await voice?.preview({ voiceId: voiceIdDraft });
       } catch (error) {
@@ -2289,15 +2423,84 @@ export function createAppStore() {
       }
     },
     async retryVoiceWake() {
+      stopLocalTtsInternal();
       await voice?.enterStandby();
     },
     async restartVoiceSession() {
       api.dismissWakeGuide();
+      stopLocalTtsInternal();
       try {
         await voice?.restartSession();
       } catch (error) {
         fail(error);
       }
+    },
+    localTtsState: () => localTtsState(),
+    refreshLocalTts() {
+      localTts?.refresh();
+    },
+    configureLocalTts(patch: Partial<LocalTtsPreferences>) {
+      if (!localTts) {
+        localTtsPendingPatch = { ...(localTtsPendingPatch ?? {}), ...patch };
+        localTtsState.update((prev) => ({
+          ...prev,
+          preferences: { ...prev.preferences, ...patch },
+        }));
+        return;
+      }
+      localTts.configure(patch);
+    },
+    async installLocalTtsPack(
+      packId: LocalTtsPackId,
+      options?: { url?: string; sha256?: string },
+    ): Promise<LocalTtsOpResult | undefined> {
+      if (!localTts) return undefined;
+      return localTts.installPack(packId, options);
+    },
+    cancelLocalTtsDownload() {
+      localTts?.cancelDownload();
+    },
+    async removeLocalTtsPack(
+      packId: LocalTtsPackId,
+    ): Promise<LocalTtsOpResult | undefined> {
+      if (!localTts) return undefined;
+      return localTts.removePack(packId);
+    },
+    async unloadLocalTtsModel() {
+      if (!localTts) return;
+      await localTts.unloadModel();
+    },
+    async previewLocalTts(
+      options?: LocalTtsSpeakOptions & { sampleText?: string },
+    ): Promise<LocalTtsSpeakResult | undefined> {
+      if (!localTts) return undefined;
+      const callId = ++localTtsNextCallId;
+      localTtsActiveCallIds.add(callId);
+      localTtsBusy.set(true);
+      try {
+        return await localTts.preview(options);
+      } finally {
+        localTtsActiveCallIds.delete(callId);
+        if (localTtsActiveCallIds.size === 0) localTtsBusy.set(false);
+      }
+    },
+    async speakLocalTts(
+      text: string,
+      options?: LocalTtsSpeakOptions,
+    ): Promise<LocalTtsSpeakResult | undefined> {
+      if (!localTts) return undefined;
+      const callId = ++localTtsNextCallId;
+      localTtsActiveCallIds.add(callId);
+      localTtsBusy.set(true);
+      try {
+        return await localTts.speak(text, options);
+      } finally {
+        localTtsActiveCallIds.delete(callId);
+        if (localTtsActiveCallIds.size === 0) localTtsBusy.set(false);
+      }
+    },
+    stopLocalTts() {
+      stopLocalTtsInternal();
     },
     stopVoice() {
       voice?.endSession();
@@ -2325,6 +2528,7 @@ export function createAppStore() {
     },
     configureVoice(key: string) {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
+      stopLocalTtsInternal();
       voice.configure(key);
       const nextCfg = voice.configuration();
       voiceConfigured.set(nextCfg.hasKey);
@@ -2333,6 +2537,7 @@ export function createAppStore() {
     },
     clearVoiceCredentials() {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
+      stopLocalTtsInternal();
       voice.clearCredentials();
       const nextCfg = voice.configuration();
       voiceConfigured.set(nextCfg.hasKey);
@@ -2473,6 +2678,7 @@ export function createAppStore() {
       stopHomeCamera();
       if (!runtime || !homeLogin) throw new Error("@looi:runtimeLocalRuntimeIsNotReady");
       homeLoggingIn.set(true);
+      stopLocalTtsInternal();
       voice?.stop();
       homeDevices.set({});
       try {
@@ -3379,6 +3585,14 @@ export function createAppStore() {
         if (alive) {
           message.set(result.answer);
           status.set("@looi:runtimeStandingBy");
+          if (
+            !agentOnly &&
+            lifecycle() === "active" &&
+            result.answer.trim() &&
+            localTtsState().preferences.readRepliesAloud
+          ) {
+            void api.speakLocalTts(result.answer).catch(() => {});
+          }
         }
         return true;
       } catch (error) {
