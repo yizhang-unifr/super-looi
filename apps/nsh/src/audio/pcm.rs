@@ -10,7 +10,7 @@ pub const PACKET_SAMPLES: usize = 320;
 pub const MAX_CAPTURE_PACKETS: usize = 25;
 pub const MAX_PLAYBACK_SAMPLES: usize = PLAYBACK_RATE as usize * 5;
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub fn encode_sample(sample: f32) -> [u8; 2] {
     let sample = if sample.is_finite() { sample } else { 0.0 };
     let value = (sample.clamp(-1.0, 1.0) * 32768.0)
@@ -20,7 +20,7 @@ pub fn encode_sample(sample: f32) -> [u8; 2] {
 }
 
 /// Continuous linear interpolation keeps chunk boundaries and fractional phase.
-#[cfg(any(target_os = "ios", test))]
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub struct Resampler {
     previous: Option<f32>,
     position: u64,
@@ -28,14 +28,18 @@ pub struct Resampler {
     step: f64,
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 impl Resampler {
     pub fn new(input_rate: u32) -> Self {
+        Self::with_rates(input_rate, CAPTURE_RATE)
+    }
+
+    pub fn with_rates(input_rate: u32, output_rate: u32) -> Self {
         Self {
             previous: None,
             position: 0,
             next_output: 0.0,
-            step: input_rate.max(1) as f64 / CAPTURE_RATE as f64,
+            step: input_rate.max(1) as f64 / output_rate.max(1) as f64,
         }
     }
 
@@ -65,6 +69,22 @@ impl Resampler {
             self.position += 1;
         }
     }
+}
+
+/// Resample mono `[-1.0, 1.0]` f32 audio into mono PCM16LE bytes at `output_rate`.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub fn resample_to_pcm16(samples: &[f32], input_rate: u32, output_rate: u32) -> Vec<u8> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let estimated_samples = ((samples.len() as f64) * (output_rate.max(1) as f64)
+        / (input_rate.max(1) as f64))
+        .ceil() as usize
+        + 4;
+    let mut output = Vec::with_capacity(estimated_samples * 2);
+    let mut resampler = Resampler::with_rates(input_rate, output_rate);
+    resampler.push(samples, &mut output);
+    output
 }
 
 #[cfg(test)]
@@ -97,5 +117,26 @@ mod tests {
         let mut bytes = Vec::new();
         Resampler::new(16_000).push(&[-1.0, 0.0, 0.5, 1.0], &mut bytes);
         assert_eq!(bytes, [0, 128, 0, 0, 0, 64, 255, 127]);
+    }
+
+    #[test]
+    fn resample_to_playback_rate_handles_vits_upsample_and_supertonic_downsample() {
+        let vits_1s: Vec<f32> = (0..22_050).map(|n| (n as f32 / 35.0).sin() * 0.5).collect();
+        let upsampled = resample_to_pcm16(&vits_1s, 22_050, PLAYBACK_RATE);
+        let upsampled_samples = upsampled.len() / 2;
+        assert!(
+            (23_998..=24_002).contains(&upsampled_samples),
+            "expected ~24000 samples from 22050 Hz, got {upsampled_samples}"
+        );
+
+        let supertonic_1s: Vec<f32> = (0..44_100).map(|n| (n as f32 / 70.0).sin() * 0.5).collect();
+        let downsampled = resample_to_pcm16(&supertonic_1s, 44_100, PLAYBACK_RATE);
+        let downsampled_samples = downsampled.len() / 2;
+        assert!(
+            (23_998..=24_002).contains(&downsampled_samples),
+            "expected ~24000 samples from 44100 Hz, got {downsampled_samples}"
+        );
+
+        assert!(resample_to_pcm16(&[], 22_050, PLAYBACK_RATE).is_empty());
     }
 }

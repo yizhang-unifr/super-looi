@@ -1,3 +1,16 @@
+## iOS 本地 TTS 引擎闭环（2026-12-03）
+
+方案见 [local-tts-engine-plan.md](docs/plans/local-tts-engine-plan.md)。Grok Voice 暂缓；本地 LLM 后续单独接入且仅用于推理；学生音色训练归属 `/Users/justin/Projects/mac_app/sherpa-voice-student`。
+
+- [x] Step 1 — PR 1：升级 `sherpa-onnx` 至 `v2.0.3` 与原生 `LocalTtsHost`（分支 `features/local-tts-native`）。
+  - [x] 写入 `docs/plans/local-tts-engine-plan.md`，更新 `progress.md` 与 `todo.md`。
+  - [x] 升级 `apps/nsh/scripts/prepare-sherpa-kws.mjs` 与 `apps/nsh/build.rs` 至 `v2.0.3`（iOS 静态 XCFramework + ONNX Runtime `1.28.2` + Android `v2.0.3` 16 KB 对齐）。
+  - [x] 扩展 `apps/nsh/src/audio/pcm.rs` 支持任意采样率到 24 kHz 重采样。
+  - [x] 实现并注册 `LocalTtsHost`（`apps/nsh/src/local_tts.rs`、`ffi.rs`、`pack.rs`），支持流式下载校验解压（含 `MultiBzDecoder`、30s 读超时与即时取消）、单模型驻留（VITS / Supertonic 3 / `looi-vits-zh`）、可取消合成与非 iOS 结构化不可用错误。
+  - [x] 完成独立子 agent review 并修复全部阻塞与并发/警告问题，等待 CI 绿灯验收。
+- [ ] Step 2 — PR 2：TypeScript `LocalTtsRuntime` 与分句流水线（分支 `features/local-tts-runtime`）。
+- [ ] Step 3 — PR 3：横屏 UI 面板、`store.ts` 朗读接线、无头 UI 回归与架构文档更新（分支 `features/local-tts-ui`）。
+
 ## 一等 xAI 品牌与 Grok Voice 接入（2026-12-03）
 
 方案见 [xai-brand-and-grok-voice-plan.md](docs/plans/xai-brand-and-grok-voice-plan.md)。
