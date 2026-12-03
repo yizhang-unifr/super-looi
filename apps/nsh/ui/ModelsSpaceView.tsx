@@ -446,7 +446,9 @@ export function ModelsSpaceView(props: {
                       label={
                         brandId() === "kimi"
                           ? t("signInWithKimiCode")
-                          : t("signInWithChatgpt")
+                          : brandId() === "xai"
+                            ? t("signInWithXai")
+                            : t("signInWithChatgpt")
                       }
                       testID="oauth-start-btn"
                       kind="primary"

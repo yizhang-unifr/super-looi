@@ -331,6 +331,26 @@ export const INITIAL_LLM_SNAPSHOT: LlmCatalogSnapshot = {
       ],
     },
     {
+      brandId: "xai",
+      label: "xAI / Grok",
+      shortLabel: "xAI",
+      configured: false,
+      channels: [
+        {
+          providerId: "xai",
+          label: "@looi:runtimeOfficialApiSupergrokSubscription",
+          baseUrl: "https://api.x.ai/v1",
+          protocolLabel: "OpenAI Responses",
+          authTypes: ["oauth", "api_key"],
+          defaultModelId: "grok-4.7",
+          hasApiKey: false,
+          hasOAuth: false,
+          oauthExpiresAt: null,
+          models: [],
+        },
+      ],
+    },
+    {
       brandId: "custom",
       label: "@looi:runtimeCompatibleApi",
       shortLabel: "@looi:runtimeCompatible",
