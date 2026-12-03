@@ -1,0 +1,706 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  LOCAL_TTS_LANGUAGES,
+  LOCAL_TTS_PACKS,
+  LOCAL_TTS_SAMPLE_RATE,
+  LocalTtsRuntime,
+  localTtsVoicesForLanguage,
+  splitTtsSentences,
+  type LocalTtsAudioPort,
+  type LocalTtsDownloadStatus,
+  type LocalTtsLoadResult,
+  type LocalTtsModelStatus,
+  type LocalTtsNativePort,
+  type LocalTtsOpResult,
+  type LocalTtsPackStatus,
+  type LocalTtsSnapshot,
+  type LocalTtsStoragePort,
+  type LocalTtsSynthResult,
+} from "../runtime/local-tts.ts";
+
+function createMemoryStorage(): LocalTtsStoragePort {
+  const data = new Map<string, string>();
+  return {
+    get: (key: string) => data.get(key) ?? null,
+    set: (key: string, value: string) => {
+      data.set(key, value);
+    },
+  };
+}
+
+function createFakeAudio(
+  options: { drainPerPollMs?: number; maxQueueMs?: number; failStartCount?: number } = {},
+) {
+  const drainPerPollMs = options.drainPerPollMs ?? 1200;
+  const maxQueueMs = options.maxQueueMs ?? 5000;
+  let remainingStartFailures = options.failStartCount ?? 0;
+  let state: "idle" | "running" | "error" = "idle";
+  let queuedMs = 0;
+  let error = "";
+  const events: string[] = [];
+  const enqueuedChunks: Array<{ bytes: number; rate: number }> = [];
+
+  const port: LocalTtsAudioPort = {
+    start(capture: boolean) {
+      events.push(`start:${capture}`);
+      if (remainingStartFailures > 0) {
+        remainingStartFailures -= 1;
+        state = "error";
+        error = "Audio session busy";
+        throw new Error(error);
+      }
+      state = "running";
+      error = "";
+    },
+    enqueue(pcm: Uint8Array, sampleRate: number) {
+      if (state !== "running") throw new Error("Voice audio is not running");
+      if (sampleRate !== LOCAL_TTS_SAMPLE_RATE) {
+        throw new Error("Expected bounded 24000 Hz mono PCM16LE");
+      }
+      const chunkMs = (pcm.length / 2 / LOCAL_TTS_SAMPLE_RATE) * 1000;
+      if (queuedMs + chunkMs > maxQueueMs + 0.5) {
+        throw new Error("Voice playback queue is full");
+      }
+      queuedMs += chunkMs;
+      enqueuedChunks.push({ bytes: pcm.length, rate: sampleRate });
+    },
+    clearPlayback() {
+      events.push("clearPlayback");
+      queuedMs = 0;
+    },
+    stop() {
+      events.push("stop");
+      state = "idle";
+      queuedMs = 0;
+    },
+    status() {
+      const snapshot = { state, queuedPlaybackMs: queuedMs, error };
+      if (state === "running" && queuedMs > 0) {
+        queuedMs = Math.max(0, queuedMs - drainPerPollMs);
+      }
+      return snapshot;
+    },
+  };
+
+  return {
+    port,
+    events,
+    enqueuedChunks,
+    fail(message: string) {
+      state = "error";
+      error = message;
+    },
+    externalStop() {
+      state = "idle";
+    },
+    setRunningExternally() {
+      state = "running";
+    },
+    queuedMs: () => queuedMs,
+  };
+}
+
+function createFakeHost(options: {
+  supported?: boolean;
+  installedPacks?: string[];
+  studentManifestSid?: number;
+  studentManifestError?: string;
+  synthDurationMs?: number;
+  loadDelayMs?: number;
+  synthHandler?: (
+    req: {
+      text: string;
+      sid: number;
+      speed: number;
+      lang?: string | null;
+      numSteps?: number | null;
+      silenceScale?: number | null;
+    },
+    generation: number,
+    isCancelled: () => boolean,
+  ) => Promise<LocalTtsSynthResult>;
+} = {}) {
+  const supported = options.supported ?? true;
+  const installed = new Set(options.installedPacks ?? ["zh-vits-theresa", "supertonic-3-int8"]);
+  let loadedPackId = "";
+  let loadedFamily = "";
+  let generation = 0;
+  let download: LocalTtsDownloadStatus = {
+    active: false,
+    packId: "",
+    stage: "",
+    downloadedBytes: 0,
+    totalBytes: 0,
+    errorCode: "",
+    errorReason: "",
+  };
+  const calls: string[] = [];
+  const synthCalls: Array<{
+    packId: string;
+    text: string;
+    sid: number;
+    speed: number;
+    lang?: string | null;
+  }> = [];
+
+  const packFamily = (id: string) => (id === "supertonic-3-int8" ? "supertonic" : "vits");
+
+  const port: LocalTtsNativePort = {
+    supported: () => supported,
+    storageDir: () => "/app/data/tts",
+    listPacks(): LocalTtsPackStatus[] {
+      return LOCAL_TTS_PACKS.map((spec) => {
+        const isInstalled = installed.has(spec.id);
+        const manifestError =
+          spec.id === "looi-vits-zh" && isInstalled ? options.studentManifestError ?? null : null;
+        return {
+          id: spec.id,
+          family: spec.family,
+          installed: isInstalled,
+          complete: isInstalled && !manifestError,
+          missingFiles: isInstalled ? [] : ["model.onnx"],
+          bytesOnDisk: isInstalled ? spec.approxBytes : 0,
+          manifestSid:
+            spec.id === "looi-vits-zh" && isInstalled && !manifestError
+              ? (options.studentManifestSid ?? 0)
+              : null,
+          manifestSampleRate:
+            spec.id === "looi-vits-zh" && isInstalled && !manifestError ? 22050 : null,
+          manifestName:
+            spec.id === "looi-vits-zh" && isInstalled && !manifestError ? "LOOI Student" : null,
+          manifestVersion:
+            spec.id === "looi-vits-zh" && isInstalled && !manifestError ? "1.0.0" : null,
+          manifestError,
+        };
+      });
+    },
+    downloadStatus: () => ({ ...download }),
+    cancelDownload() {
+      calls.push("cancelDownload");
+      download = { ...download, active: false, stage: "error", errorCode: "ERR_LOCAL_TTS_CANCELLED" };
+    },
+    async installPack(
+      packId: string,
+      url: string,
+      expectedSha256?: string | null,
+    ): Promise<LocalTtsOpResult> {
+      calls.push(`install:${packId}:${url}:${expectedSha256 ?? ""}`);
+      if (download.active) {
+        return {
+          ok: false,
+          failure: {
+            stage: "local_tts.pack.download",
+            code: "ERR_LOCAL_TTS_DOWNLOAD_BUSY",
+            reason: "Another model pack operation is already in progress",
+          },
+        };
+      }
+      download = {
+        active: true,
+        packId,
+        stage: "downloading",
+        downloadedBytes: 50_000,
+        totalBytes: 100_000,
+        errorCode: "",
+        errorReason: "",
+      };
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      download = {
+        ...download,
+        downloadedBytes: 90_000,
+      };
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      installed.add(packId);
+      download = {
+        active: false,
+        packId,
+        stage: "ready",
+        downloadedBytes: 100_000,
+        totalBytes: 100_000,
+        errorCode: "",
+        errorReason: "",
+      };
+      return { ok: true, failure: null };
+    },
+    async removePack(packId: string): Promise<LocalTtsOpResult> {
+      calls.push(`remove:${packId}`);
+      installed.delete(packId);
+      if (loadedPackId === packId) {
+        loadedPackId = "";
+        loadedFamily = "";
+      }
+      return { ok: true, failure: null };
+    },
+    modelStatus(): LocalTtsModelStatus {
+      return {
+        loaded: Boolean(loadedPackId),
+        packId: loadedPackId,
+        family: loadedFamily,
+        sampleRate: loadedPackId === "supertonic-3-int8" ? 44100 : loadedPackId ? 22050 : 0,
+        numSpeakers:
+          loadedPackId === "supertonic-3-int8"
+            ? 10
+            : loadedPackId === "zh-vits-theresa"
+              ? 804
+              : loadedPackId
+                ? 1
+                : 0,
+        speaking: false,
+      };
+    },
+    async loadModel(packId: string): Promise<LocalTtsLoadResult> {
+      calls.push(`load:${packId}`);
+      if (options.loadDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.loadDelayMs));
+      }
+      if (!supported) {
+        return {
+          ok: false,
+          packId,
+          family: "",
+          sampleRate: 0,
+          numSpeakers: 0,
+          failure: {
+            stage: "local_tts.host",
+            code: "ERR_LOCAL_TTS_UNSUPPORTED_HOST",
+            reason: "Local TTS engine is only enabled on iOS",
+          },
+        };
+      }
+      if (!installed.has(packId)) {
+        return {
+          ok: false,
+          packId,
+          family: "",
+          sampleRate: 0,
+          numSpeakers: 0,
+          failure: {
+            stage: "local_tts.pack.resolve",
+            code: "ERR_LOCAL_TTS_PACK_NOT_INSTALLED",
+            reason: `Local TTS pack '${packId}' is not installed`,
+          },
+        };
+      }
+      loadedPackId = packId;
+      loadedFamily = packFamily(packId);
+      return {
+        ok: true,
+        packId,
+        family: loadedFamily,
+        sampleRate: packId === "supertonic-3-int8" ? 44100 : 22050,
+        numSpeakers: packId === "supertonic-3-int8" ? 10 : packId === "zh-vits-theresa" ? 804 : 1,
+        manifestSid: packId === "looi-vits-zh" ? (options.studentManifestSid ?? 0) : null,
+        manifestSampleRate: packId === "looi-vits-zh" ? 22050 : null,
+        failure: null,
+      };
+    },
+    async unloadModel(): Promise<LocalTtsModelStatus> {
+      calls.push("unload");
+      loadedPackId = "";
+      loadedFamily = "";
+      return port.modelStatus();
+    },
+    cancel(): number {
+      generation += 1;
+      calls.push(`cancel:${generation}`);
+      return generation;
+    },
+    async synthesize(text, sid, speed, lang, numSteps, silenceScale): Promise<LocalTtsSynthResult> {
+      const myGen = generation;
+      synthCalls.push({ packId: loadedPackId, text, sid, speed, lang });
+      if (options.synthHandler) {
+        return options.synthHandler(
+          { text, sid, speed, lang, numSteps, silenceScale },
+          myGen,
+          () => generation !== myGen,
+        );
+      }
+      const durationMs = options.synthDurationMs ?? 300;
+      const samples = Math.round((LOCAL_TTS_SAMPLE_RATE * durationMs) / 1000);
+      return {
+        ok: true,
+        cancelled: false,
+        pcm24k: new Uint8Array(samples * 2),
+        sampleRate: LOCAL_TTS_SAMPLE_RATE,
+        nativeSampleRate: loadedPackId === "supertonic-3-int8" ? 44100 : 22050,
+        durationMs,
+        synthMs: 42,
+        rtf: 42 / durationMs,
+        failure: null,
+      };
+    },
+  };
+
+  return { port, calls, synthCalls, installed };
+}
+
+test("catalog exposes 7 languages with 2 female + 2 male presets each and looi-vits-zh student slot", () => {
+  assert.deepEqual(
+    LOCAL_TTS_LANGUAGES.map((l) => l.code),
+    ["zh", "en", "de", "fr", "ja", "it", "ko"],
+  );
+  for (const lang of LOCAL_TTS_LANGUAGES) {
+    const voices = localTtsVoicesForLanguage(lang.code);
+    const females = voices.filter((v) => v.gender === "female");
+    const males = voices.filter((v) => v.gender === "male");
+    assert.ok(females.length >= 2, `${lang.code} should have at least 2 female voices`);
+    assert.ok(males.length >= 2, `${lang.code} should have at least 2 male voices`);
+  }
+  const zhVoices = localTtsVoicesForLanguage("zh");
+  const student = zhVoices.find((v) => v.packId === "looi-vits-zh");
+  assert.ok(student, "zh voices should include looi-vits-zh student slot");
+  assert.equal(student.sid, 0);
+
+  const supertonicPack = LOCAL_TTS_PACKS.find((p) => p.id === "supertonic-3-int8");
+  assert.equal(
+    supertonicPack?.expectedSha256,
+    "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427",
+  );
+});
+
+test("splitTtsSentences cleans markdown, preserves quotes/decimals/surrogates, and splits multilingual text", () => {
+  const input = [
+    "## Summary",
+    "今天气温 **3.14** 度！去看 [天气预报](https://example.com) 吧？",
+    "Hello *Dr.* Smith. Value is 2.50 USD! Ready?",
+    "```ts\nconst hidden = 1;\n```",
+    "「こんにちは。」次の文。",
+    "« Bonjour ! » Dit-il.",
+  ].join("\n");
+  const chunks = splitTtsSentences(input);
+  assert.deepEqual(chunks, [
+    "Summary",
+    "今天气温 3.14 度！",
+    "去看 天气预报 吧？",
+    "Hello Dr. Smith.",
+    "Value is 2.50 USD!",
+    "Ready?",
+    "「こんにちは。」",
+    "次の文。",
+    "« Bonjour ! »",
+    "Dit-il.",
+  ]);
+  assert.deepEqual(splitTtsSentences("   ...   \n\t  "), []);
+
+  // Guard against maxChars <= 0 and UTF-16 surrogate pair splitting.
+  const emojiText = "你好".repeat(8) + "😀😀😀😀" + "世界".repeat(8);
+  const splitEmoji = splitTtsSentences(emojiText, 0);
+  assert.ok(splitEmoji.length >= 2);
+  for (const part of splitEmoji) {
+    assert.equal(part.includes("\uFFFD"), false);
+    assert.equal(Buffer.from(part, "utf8").toString("utf8"), part);
+  }
+});
+
+test("single-model switching loads zh-vits-theresa then switches to supertonic-3-int8 with lang", async () => {
+  const storage = createMemoryStorage();
+  const audio = createFakeAudio();
+  const host = createFakeHost();
+  const runtime = new LocalTtsRuntime({
+    host: host.port,
+    audio: audio.port,
+    storage,
+    pollIntervalMs: 5,
+  });
+
+  const zhRes = await runtime.speak("你好世界。今天天气真好。");
+  assert.equal(zhRes.completed, true);
+  assert.equal(zhRes.sentencesSpoken, 2);
+  assert.equal(host.calls.filter((c) => c === "load:zh-vits-theresa").length, 1);
+  assert.equal(host.synthCalls.length, 2);
+  assert.equal(host.synthCalls[0]?.packId, "zh-vits-theresa");
+  assert.equal(host.synthCalls[0]?.lang, undefined);
+
+  // Speaking again with the same pack reuses the resident engine without reloading.
+  await runtime.speak("第二句测试。");
+  assert.equal(host.calls.filter((c) => c === "load:zh-vits-theresa").length, 1);
+
+  // Switching to German M1 switches to supertonic-3-int8 with sid=5 and lang="de".
+  runtime.configure({ language: "de", voiceId: "de-m1" });
+  const deRes = await runtime.speak("Guten Tag! Wie geht es dir?");
+  assert.equal(deRes.completed, true);
+  assert.equal(host.calls.filter((c) => c === "load:supertonic-3-int8").length, 1);
+  assert.equal(host.synthCalls.at(-1)?.packId, "supertonic-3-int8");
+  assert.equal(host.synthCalls.at(-1)?.sid, 5);
+  assert.equal(host.synthCalls.at(-1)?.lang, "de");
+  assert.ok(runtime.snapshot().lastFirstChunkMs !== null);
+  assert.ok(runtime.snapshot().lastRtf !== null);
+});
+
+test("student slot looi-vits-zh reads sid from manifest and preserves manifest parse errors", async () => {
+  const host = createFakeHost({
+    installedPacks: ["looi-vits-zh"],
+    studentManifestSid: 0,
+  });
+  const runtime = new LocalTtsRuntime({
+    host: host.port,
+    audio: createFakeAudio().port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  runtime.configure({ language: "zh", voiceId: "looi-zh-student" });
+
+  const res = await runtime.speak("你好，我是露伊。");
+  assert.equal(res.completed, true);
+  assert.equal(host.calls.filter((c) => c === "load:looi-vits-zh").length, 1);
+  assert.equal(host.synthCalls[0]?.sid, 0);
+
+  // Corrupt manifest.json preserves stage/code/reason rather than reporting missing files.
+  const badManifestHost = createFakeHost({
+    installedPacks: ["looi-vits-zh"],
+    studentManifestError: "Invalid looi-vits-zh/manifest.json: expected value at line 1",
+  });
+  const badRuntime = new LocalTtsRuntime({
+    host: badManifestHost.port,
+    audio: createFakeAudio().port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  badRuntime.configure({ language: "zh", voiceId: "looi-zh-student" });
+  const badRes = await badRuntime.speak("你好");
+  assert.equal(badRes.completed, false);
+  assert.equal(badRes.failure?.stage, "local_tts.pack.manifest");
+  assert.equal(badRes.failure?.code, "ERR_LOCAL_TTS_INVALID_MANIFEST");
+  assert.match(badRes.failure?.reason ?? "", /manifest\.json/);
+});
+
+test("streams an 8-second sentence in 200 ms chunks with 5s VoiceAudio backpressure", async () => {
+  const audio = createFakeAudio({ drainPerPollMs: 600, maxQueueMs: 5000 });
+  const host = createFakeHost({ synthDurationMs: 8000 });
+  const runtime = new LocalTtsRuntime({
+    host: host.port,
+    audio: audio.port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 2,
+  });
+
+  const res = await runtime.speak("这是一段长达八秒的本地合成测试句子。");
+  assert.equal(res.completed, true);
+  assert.equal(audio.enqueuedChunks.length, 40);
+  for (const chunk of audio.enqueuedChunks) {
+    assert.equal(chunk.rate, 24_000);
+    assert.equal(chunk.bytes, 9_600);
+  }
+  assert.deepEqual(audio.events.slice(0, 1), ["start:false"]);
+  assert.equal(audio.events.at(-1), "stop");
+});
+
+test("stop cancels mid-sentence, overlapping speak preempts cleanly, and idle stop does not clear shared audio", async () => {
+  const audio = createFakeAudio({ drainPerPollMs: 500 });
+  let releaseFirst!: () => void;
+  const firstStarted = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let firstGate!: () => void;
+  const waitFirst = new Promise<void>((resolve) => {
+    firstGate = resolve;
+  });
+  let callIndex = 0;
+
+  const host = createFakeHost({
+    async synthHandler(_req, _gen, isCancelled) {
+      callIndex += 1;
+      if (callIndex === 1) {
+        releaseFirst();
+        await waitFirst;
+        return {
+          ok: true,
+          cancelled: isCancelled(),
+          pcm24k: isCancelled() ? new Uint8Array(0) : new Uint8Array(9_600),
+          sampleRate: 24_000,
+          nativeSampleRate: 22_050,
+          durationMs: 200,
+          synthMs: 20,
+          rtf: 0.1,
+        };
+      }
+      return {
+        ok: true,
+        cancelled: false,
+        pcm24k: new Uint8Array(9_600),
+        sampleRate: 24_000,
+        nativeSampleRate: 22_050,
+        durationMs: 200,
+        synthMs: 20,
+        rtf: 0.1,
+      };
+    },
+  });
+
+  const runtime = new LocalTtsRuntime({
+    host: host.port,
+    audio: audio.port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+
+  // Calling stop() while idle must NOT touch shared VoiceAudio playback queue.
+  runtime.stop();
+  assert.equal(audio.events.length, 0);
+
+  const firstPromise = runtime.speak("第一句话还没说完。第二句话不应该播。");
+  await firstStarted;
+  const secondPromise = runtime.speak("新的播报立即抢占。");
+  firstGate();
+
+  const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise]);
+  assert.equal(firstResult.completed, false);
+  assert.equal(firstResult.cancelled, true);
+  assert.equal(secondResult.completed, true);
+  assert.equal(audio.enqueuedChunks.length, 1);
+  assert.ok(host.calls.some((c) => c.startsWith("cancel:")));
+  assert.ok(audio.events.includes("clearPlayback"));
+});
+
+test("recovers after transient audio start error and reports external stop during drain as error", async () => {
+  // 1. First audio.start(false) fails -> leaves VoiceAudio in error state; retry recovers cleanly.
+  const flakyAudio = createFakeAudio({ failStartCount: 1 });
+  const host = createFakeHost();
+  const runtime = new LocalTtsRuntime({
+    host: host.port,
+    audio: flakyAudio.port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  const first = await runtime.speak("首次启动失败。");
+  assert.equal(first.completed, false);
+  assert.equal(first.failure?.code, "ERR_LOCAL_TTS_AUDIO_START");
+
+  const retry = await runtime.speak("重试后恢复播放。");
+  assert.equal(retry.completed, true);
+
+  // 2. External audio stop during playback drain must NOT be reported as completed: true.
+  const stoppedAudio = createFakeAudio({ drainPerPollMs: 50 });
+  const drainRuntime = new LocalTtsRuntime({
+    host: createFakeHost({ synthDurationMs: 2000 }).port,
+    audio: stoppedAudio.port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  setTimeout(() => stoppedAudio.externalStop(), 10);
+  const interrupted = await drainRuntime.speak("外部停止播放测试。");
+  assert.equal(interrupted.completed, false);
+  assert.equal(interrupted.failure?.code, "ERR_LOCAL_TTS_AUDIO_STOPPED");
+});
+
+test("preserves structured failures for unsupported host, missing pack, audio error, and removePack while loading", async () => {
+  // 1. Non-iOS host reports ERR_LOCAL_TTS_UNSUPPORTED_HOST without fake success.
+  const unsupportedRuntime = new LocalTtsRuntime({
+    host: createFakeHost({ supported: false }).port,
+    audio: createFakeAudio().port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  const unsupportedRes = await unsupportedRuntime.speak("Hello");
+  assert.equal(unsupportedRes.completed, false);
+  assert.equal(unsupportedRes.failure?.code, "ERR_LOCAL_TTS_UNSUPPORTED_HOST");
+  assert.equal(unsupportedRes.failure?.stage, "local_tts.host");
+
+  // 2. Missing pack reports ERR_LOCAL_TTS_PACK_NOT_INSTALLED.
+  const emptyRuntime = new LocalTtsRuntime({
+    host: createFakeHost({ installedPacks: [] }).port,
+    audio: createFakeAudio().port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  const missingRes = await emptyRuntime.speak("你好");
+  assert.equal(missingRes.completed, false);
+  assert.equal(missingRes.failure?.code, "ERR_LOCAL_TTS_PACK_NOT_INSTALLED");
+  assert.equal(missingRes.failure?.stage, "local_tts.pack.resolve");
+
+  // 3. Hardware audio failure preserves exact reason.
+  const brokenAudio = createFakeAudio({ drainPerPollMs: 0 });
+  const audioRuntime = new LocalTtsRuntime({
+    host: createFakeHost({ synthDurationMs: 6000 }).port,
+    audio: brokenAudio.port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  setTimeout(() => brokenAudio.fail("AVAudioSession route lost"), 10);
+  const audioErrRes = await audioRuntime.speak("音频故障测试。");
+  assert.equal(audioErrRes.completed, false);
+  assert.equal(audioErrRes.failure?.stage, "local_tts.playback");
+  assert.match(audioErrRes.failure?.reason ?? "", /AVAudioSession route lost/);
+
+  // 4. removePack during loadModel cancels in-flight speak cleanly instead of synthesizing on missing model.
+  const slowLoadHost = createFakeHost({ loadDelayMs: 25 });
+  const slowRuntime = new LocalTtsRuntime({
+    host: slowLoadHost.port,
+    audio: createFakeAudio().port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  const speakDuringLoad = slowRuntime.speak("加载中被删除。");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const removeRes = await slowRuntime.removePack("zh-vits-theresa");
+  const loadOutcome = await speakDuringLoad;
+  assert.equal(removeRes.ok, true);
+  assert.equal(loadOutcome.cancelled, true);
+  assert.equal(slowLoadHost.synthCalls.length, 0);
+});
+
+test("installPack polling survives concurrent busy call, configure validates language/voice, and preview respects preset sid", async () => {
+  const storage = createMemoryStorage();
+  const host = createFakeHost({ installedPacks: [] });
+  const snapshots: LocalTtsSnapshot[] = [];
+
+  const runtime1 = new LocalTtsRuntime({
+    host: host.port,
+    audio: createFakeAudio().port,
+    storage,
+    pollIntervalMs: 5,
+    onState: (snap) => snapshots.push(snap),
+  });
+
+  // Invalid voiceId with valid language falls back to that language's default voice (never mismatched).
+  runtime1.configure({ language: "de", voiceId: "nonexistent-voice" });
+  assert.equal(runtime1.snapshot().preferences.language, "de");
+  assert.equal(runtime1.snapshot().preferences.voiceId, "de-f1");
+
+  runtime1.configure({
+    readRepliesAloud: true,
+    language: "zh",
+    voiceId: "zh-f1",
+    speed: 1.15,
+    customZhSid: 42,
+  });
+
+  // Start download A and concurrently trigger download B (rejected busy): A's progress polling must continue.
+  const installA = runtime1.installPack("zh-vits-theresa");
+  const installB = runtime1.installPack("supertonic-3-int8");
+  const [resA, resB] = await Promise.all([installA, installB]);
+  assert.equal(resA.ok, true);
+  assert.equal(resB.ok, false);
+  assert.equal(resB.failure?.code, "ERR_LOCAL_TTS_DOWNLOAD_BUSY");
+  assert.ok(snapshots.some((s) => s.download.downloadedBytes === 90_000));
+
+  // Previewing explicit preset `zh-m1` uses preset sid=10 rather than preferences.customZhSid=42.
+  const previewRes = await runtime1.preview({ voiceId: "zh-m1" });
+  assert.equal(previewRes.completed, true);
+  assert.equal(host.synthCalls.at(-1)?.sid, 10);
+
+  // Regular speak() without explicit voiceId uses preferences.customZhSid=42.
+  const speakRes = await runtime1.speak("使用自定义说话人编号。");
+  assert.equal(speakRes.completed, true);
+  assert.equal(host.synthCalls.at(-1)?.sid, 42);
+
+  // Reopen runtime with the same storage: preferences survive.
+  const runtime2 = new LocalTtsRuntime({
+    host: host.port,
+    audio: createFakeAudio().port,
+    storage,
+    pollIntervalMs: 5,
+  });
+  const prefs = runtime2.snapshot().preferences;
+  assert.equal(prefs.readRepliesAloud, true);
+  assert.equal(prefs.language, "zh");
+  assert.equal(prefs.voiceId, "zh-f1");
+  assert.equal(prefs.speed, 1.15);
+  assert.equal(prefs.customZhSid, 42);
+
+  // Dispose prevents subsequent speak / installPack from allocating native resources.
+  runtime2.dispose();
+  const afterDispose = await runtime2.speak("不会执行");
+  assert.equal(afterDispose.failure?.code, "ERR_LOCAL_TTS_DISPOSED");
+});
