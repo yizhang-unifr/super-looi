@@ -15,7 +15,7 @@ mod ios;
 #[path = "audio/kws.rs"]
 mod kws;
 #[path = "audio/pcm.rs"]
-mod pcm;
+pub(crate) mod pcm;
 #[cfg(target_os = "ios")]
 use ios as platform;
 #[cfg(target_os = "android")]

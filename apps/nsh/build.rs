@@ -119,31 +119,19 @@ fn main() {
         assert!(status.success(), "Cannot thin Clang builtins");
         println!("cargo:rustc-link-search=native={}", output.display());
         println!("cargo:rustc-link-lib=static={runtime}");
-        let base = cache.join("ios/build-ios-no-tts");
         let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-        let derived = cache.join("ios/derived").join(format!(
-            "{}-sim",
-            if arch == "x86_64" { "x86_64" } else { "arm64" }
-        ));
-        println!(
-            "cargo:rustc-link-search=native={}",
-            if simulator {
-                derived.clone()
-            } else {
-                base.join("sherpa-onnx.xcframework/ios-arm64")
-            }
-            .display()
-        );
+        let sherpa_dir = cache.join("ios/derived").join(if simulator {
+            format!("{}-sim", if arch == "x86_64" { "x86_64" } else { "arm64" })
+        } else {
+            "arm64-device".to_string()
+        });
+        for lib in ["libsherpa-onnx.a", "libonnxruntime.a"] {
+            let path = sherpa_dir.join(lib);
+            assert!(path.is_file(), "Missing iOS sherpa archive: {}", path.display());
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+        println!("cargo:rustc-link-search=native={}", sherpa_dir.display());
         println!("cargo:rustc-link-lib=static=sherpa-onnx");
-        println!(
-            "cargo:rustc-link-search=native={}",
-            if simulator {
-                derived
-            } else {
-                base.join("ios-onnxruntime/1.17.1/onnxruntime.xcframework/ios-arm64")
-            }
-            .display()
-        );
         println!("cargo:rustc-link-lib=static=onnxruntime");
         println!("cargo:rustc-link-lib=c++");
         println!("cargo:rustc-link-lib=framework=Foundation");
