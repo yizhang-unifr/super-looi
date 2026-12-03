@@ -13,6 +13,7 @@ import {
 import { Button, Input, Switch } from "nsh/base";
 import type { createAppStore } from "../store";
 import { ActionButton, ExternalLink, SelectField } from "./Controls";
+import { LocalTtsSection } from "./LocalTtsSection";
 import {
   VOICE_PROVIDERS,
   type VoiceProviderId,
@@ -1115,6 +1116,9 @@ export function VoiceSpaceView(props: {
           />
         </View>
       </View>
+
+      {/* Section 4: On-device Local TTS Engine */}
+      <LocalTtsSection store={props.store} />
     </View>
   );
 

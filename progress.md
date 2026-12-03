@@ -12,7 +12,10 @@
   - [x] 按 TDD 编写覆盖 7 语种×2男2女+`looi-vits-zh` 目录、多语种分句、单模型切换、5s 背压队列、句中取消与并发抢占、结构化错误保留与偏好持久化的 `apps/nsh/tests/local-tts.node.ts`（9/9 通过）。
   - [x] 实现 `apps/nsh/runtime/local-tts.ts` 并导出至 `apps/nsh/scripts/build-runtime.ts`（同步 `.d.ts`）与 `apps/nsh/package.json`。
   - [x] 完成独立子 agent review 并修复全部阻塞与高优先级问题（`LocalTtsStoragePort` 脱离 `CredentialVault` 槽位限制、`Option<T>` 补齐 `| null` 契约、音频启动失败恢复、`manifestError` 与外部停止错误保留、并发下载轮询器引用计数及中日法引号与代理对分句边界）。
-- [ ] Step 3 — PR 3：横屏 UI 面板、`store.ts` 朗读接线、无头 UI 回归与架构文档更新（分支 `features/local-tts-ui`）。
+- [x] Step 3 — PR 3：横屏 UI 面板、`store.ts` 朗读接线、无头 UI 回归与架构文档更新（分支 `features/local-tts-ui`）。
+  - [x] 在 `apps/nsh/store.ts` 接入 `LocalTtsHost` + `LocalTtsRuntime`，与 `VoiceRuntime` 共享单一 `VoiceAudio` 并通过 `isLocalTtsActive()` 协调唤醒待机互斥与前台 LLM 文字回复朗读开关。
+  - [x] 新增 `apps/nsh/ui/LocalTtsSection.tsx` 挂载至横屏 `VoiceSpaceView.tsx`，补齐中英 `i18n` 文案（模型包下载/进度/取消/删除/刷新、7 语种×2男2女+`looi-vits-zh` 槽位、自定义中文说话人编号、语速、试听、首包耗时/RTF 读数与结构化错误提示）。
+  - [x] 在 `apps/nsh/tests/app_ui.rs` 新增横屏无头 UI 回归，并同步更新 `docs/arch/architecture.js` 与 `docs/arch/sources.js`。
 
 ## 一等 xAI 品牌与 Grok Voice 接入（2026-12-03）
 
