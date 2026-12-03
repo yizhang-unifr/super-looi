@@ -20,6 +20,7 @@ import {
   type ModelVaultEnvelope,
 } from "../src/agent/llm-providers.js";
 import { PiAgentExecutor } from "../src/agent/core/pi-executor.js";
+import { hasOpenAIWebSearch } from "../src/agent/core/openai-web-search.js";
 
 test("1. LLM Provider Catalog integrity and Zhipu/Z.AI endpoint distinction", () => {
   const brandIds = LLM_PROVIDER_CATALOG.map((b) => b.brandId);
@@ -29,8 +30,20 @@ test("1. LLM Provider Catalog integrity and Zhipu/Z.AI endpoint distinction", ()
     "minimax",
     "xiaomi",
     "zai",
+    "xai",
     "custom",
   ]);
+
+  const xaiBrand = LLM_PROVIDER_CATALOG.find((b) => b.brandId === "xai");
+  assert.ok(xaiBrand);
+  assert.equal(xaiBrand.label, "xAI / Grok");
+  assert.equal(xaiBrand.shortLabel, "xAI");
+  assert.equal(xaiBrand.channels.length, 1);
+  assert.equal(xaiBrand.channels[0].providerId, "xai");
+  assert.equal(xaiBrand.channels[0].baseUrl, "https://api.x.ai/v1");
+  assert.equal(xaiBrand.channels[0].protocolLabel, "OpenAI Responses");
+  assert.deepEqual(xaiBrand.channels[0].authTypes, ["oauth", "api_key"]);
+  assert.equal(xaiBrand.channels[0].defaultModelId, "grok-4.7");
 
   const zaiBrand = LLM_PROVIDER_CATALOG.find((b) => b.brandId === "zai");
   assert.ok(zaiBrand);
@@ -99,6 +112,7 @@ test("1. LLM Provider Catalog integrity and Zhipu/Z.AI endpoint distinction", ()
     resolveProviderBaseUrl("xiaomi"),
     "https://api.xiaomimimo.com/v1",
   );
+  assert.equal(resolveProviderBaseUrl("xai"), "https://api.x.ai/v1");
   assert.equal(resolveProviderBaseUrl("custom"), undefined);
 
   // Verify registry contains correctly configured models
@@ -121,6 +135,20 @@ test("1. LLM Provider Catalog integrity and Zhipu/Z.AI endpoint distinction", ()
     "https://open.bigmodel.cn/api/coding/paas/v4",
   );
   assert.equal(zaiCodingCnModel.provider, "zai-coding-cn");
+
+  const grok47 = models.getModel("xai", "grok-4.7");
+  assert.ok(grok47);
+  assert.equal(grok47.provider, "xai");
+  assert.equal(grok47.api, "openai-responses");
+  assert.equal(grok47.baseUrl, "https://api.x.ai/v1");
+  assert.equal(grok47.contextWindow, 500000);
+  assert.equal(grok47.reasoning, true);
+  assert.equal(hasOpenAIWebSearch(grok47), false);
+
+  const grok43 = models.getModel("xai", "grok-4.3");
+  assert.ok(grok43);
+  assert.equal(grok43.contextWindow, 1000000);
+  assert.equal(grok43.reasoning, true);
 });
 
 test("2. Legacy envelope migration, mirror fields preservation, and vault failure rollback", async () => {
@@ -462,5 +490,94 @@ test("5. PiAgentExecutor execution with modelsRegistry and providerId", async ()
     await executorBadModel.close();
     await executor.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("6. First-class xAI provider API key, device-code OAuth persistence, and envelope mirror", async () => {
+  registerLooiBundledOAuthFlows();
+
+  let vaultData = "";
+  const vault: BackingVault = {
+    get: (key) => (key === "model" ? vaultData : ""),
+    set: (_key, val) => {
+      vaultData = val;
+    },
+  };
+  const store = new VaultCredentialStore(vault);
+  const models = createLooiModelsRegistry(store);
+
+  await store.modify("xai", async () => ({
+    type: "api_key",
+    key: "xai-test-api-key",
+  }));
+  const keyAuth = await models.getAuth("xai");
+  assert.equal(keyAuth?.auth?.apiKey, "xai-test-api-key");
+  assert.equal(keyAuth?.source, "stored credential");
+
+  const activeEnvelope = store.updateEnvelope((draft) => ({
+    ...draft,
+    active: { providerId: "xai", modelId: "grok-4.7", authType: "api_key" },
+  }));
+  const mirrored = JSON.parse(serializeModelVaultEnvelope(activeEnvelope));
+  assert.equal(mirrored.baseUrl, "https://api.x.ai/v1");
+  assert.equal(mirrored.model, "grok-4.7");
+
+  const originalFetch = globalThis.fetch;
+  let deviceAuthCalled = false;
+  let tokenCalled = false;
+
+  globalThis.fetch = (async (url: any, init: any) => {
+    const urlStr = String(url);
+    if (urlStr === "https://auth.x.ai/oauth2/device/code") {
+      deviceAuthCalled = true;
+      return new Response(
+        JSON.stringify({
+          device_code: "xai_dev_code_123",
+          user_code: "GROK-ABCD",
+          verification_uri: "https://auth.x.ai/device",
+          verification_uri_complete: "https://auth.x.ai/device?code=GROK-ABCD",
+          interval: 0.01,
+          expires_in: 300,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (urlStr === "https://auth.x.ai/oauth2/token") {
+      tokenCalled = true;
+      return new Response(
+        JSON.stringify({
+          access_token: "xai_access_token_mock",
+          refresh_token: "xai_refresh_token_mock",
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return originalFetch(url, init);
+  }) as typeof fetch;
+
+  try {
+    let notifiedUserCode = "";
+    const credential = await models.login("xai", "oauth", {
+      signal: new AbortController().signal,
+      prompt: async () => "",
+      notify: (event: any) => {
+        if (event.type === "device_code") {
+          notifiedUserCode = event.userCode;
+        }
+      },
+    });
+    assert.ok(deviceAuthCalled);
+    assert.ok(tokenCalled);
+    assert.equal(notifiedUserCode, "GROK-ABCD");
+    assert.equal(credential.type, "oauth");
+    assert.equal(credential.access, "xai_access_token_mock");
+    assert.equal(credential.refresh, "xai_refresh_token_mock");
+
+    const stored = await store.read("xai");
+    assert.equal(stored?.type, "oauth");
+    assert.equal((stored as any)?.access, "xai_access_token_mock");
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

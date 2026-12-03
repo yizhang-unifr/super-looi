@@ -125,7 +125,7 @@ function setupStandaloneAgent(
   };
 }
 
-test("AgentRuntime standalone: 6-brand catalog, CRUD, custom model injection, and vault failure rollback across all mutations", async (t) => {
+test("AgentRuntime standalone: 7-brand catalog, CRUD, custom model injection, and vault failure rollback across all mutations", async (t) => {
   let failWrites = false;
   const initialConfig = {
     baseUrl: "https://mock-agent.local/v1",
@@ -139,13 +139,28 @@ test("AgentRuntime standalone: 6-brand catalog, CRUD, custom model injection, an
     },
   });
 
-  // 1. 6-brand catalog & CRUD
+  // 1. 7-brand catalog & CRUD
   const snap0 = agent.models.snapshot();
   assert.deepEqual(
     snap0.brands.map((b) => b.brandId),
-    ["openai", "kimi", "minimax", "xiaomi", "zai", "custom"],
+    ["openai", "kimi", "minimax", "xiaomi", "zai", "xai", "custom"],
   );
   assert.equal(agent.models.configuration().model, "model-initial");
+
+  const snapXai = await agent.models.saveApiKey(
+    { providerId: "xai", apiKey: "xai-test-1", modelId: "grok-4.7" },
+    action(),
+  );
+  assert.equal(snapXai.active?.brandId, "xai");
+  assert.equal(snapXai.active?.providerId, "xai");
+  assert.equal(snapXai.active?.modelId, "grok-4.7");
+  const xaiModel = snapXai.brands
+    .find((b) => b.brandId === "xai")!
+    .channels.find((c) => c.providerId === "xai")!
+    .models.find((m) => m.id === "grok-4.7");
+  assert.equal(xaiModel?.contextWindow, 500000);
+  assert.equal(xaiModel?.reasoning, true);
+  assert.equal(xaiModel?.isCustom, false);
 
   const snap1 = await agent.models.saveApiKey(
     { providerId: "zai-cn", apiKey: "sk-zai-1", modelId: "glm-custom-alpha" },

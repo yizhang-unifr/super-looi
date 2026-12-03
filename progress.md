@@ -1,3 +1,12 @@
+## 一等 xAI 品牌与 Grok Voice 接入（2026-12-03）
+
+方案见 [xai-brand-and-grok-voice-plan.md](docs/plans/xai-brand-and-grok-voice-plan.md)。
+
+- [x] Step 1 — PR 1：一等 xAI 品牌与模型目录（分支 `features/xai-brand`）。
+  - [x] 在 `packages/looi-runtime/src/agent/llm-providers.ts` 注册 `xai` 品牌与 `xaiProvider()`（`https://api.x.ai/v1`、OpenAI Responses、`grok-4.7` 500k 上下文与推理能力、RFC 8628 设备码 OAuth 与 API Key）。
+  - [x] 同步更新 `apps/nsh/scripts/build-runtime.ts`、`apps/nsh/store.ts`、`apps/nsh/ui/ModelsSpaceView.tsx`、`apps/nsh/i18n/` 与 `apps/nsh/tests/app_ui.rs`。
+- [ ] Step 2 — PR 2：Grok Voice 实时语音服务（`wss://api.x.ai/v1/realtime`）。
+
 ## 学术检索、Yahoo 行情与 Deezer 打开（2026-12-01）
 
 - [x] Step 1 — 建立并验证 GitHub Actions CI（TS & Node、QuickJS & Rust Compat、NSH Check & Headless UI 全绿合入 `main`）。

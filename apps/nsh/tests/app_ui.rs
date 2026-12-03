@@ -36,6 +36,7 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
         "MiniMax",
         "小米 MiMo",
         "智谱 / Z.AI",
+        "xAI / Grok",
         "+ 兼容 API",
         "模型",
         "语音",
@@ -58,6 +59,14 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
             .texts()
             .iter()
             .any(|text| text.contains("api/coding/paas/v4"))
+    );
+    app.press("brand-xai")?;
+    app.wait_for("使用 SuperGrok / X 订阅登录")?;
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("https://api.x.ai/v1"))
     );
     app.press("brand-custom")?;
     for label in [

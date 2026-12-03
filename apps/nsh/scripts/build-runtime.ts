@@ -217,7 +217,7 @@ export class MiotLoginFlow {
  start(region:HomeConfiguration["region"],action:UiAction):Promise<HomeConnection>;
  cancel():void;
 }
-export type LlmBrandId = "openai" | "kimi" | "minimax" | "xiaomi" | "zai" | "custom";
+export type LlmBrandId = "openai" | "kimi" | "minimax" | "xiaomi" | "zai" | "xai" | "custom";
 export type CompatibleApiProtocol = "openai-completions" | "openai-responses" | "anthropic-messages";
 export interface CustomEndpointConfig {api:CompatibleApiProtocol;baseUrl:string;modelId:string}
 export interface LlmModelItem {id:string;name:string;reasoning:boolean;contextWindow:number;isCustom:boolean}

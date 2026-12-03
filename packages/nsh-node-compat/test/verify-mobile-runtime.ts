@@ -488,12 +488,16 @@ const llmAction = () => ({
 });
 
 try {
-  // 1. llm.snapshot() has 6 brands (including zai-cn standard endpoint vs zai-coding-cn)
+  // 1. llm.snapshot() has 7 brands (including zai-cn standard endpoint, zai-coding-cn, and xai)
   const snapshot = llmMobile.agent.models.snapshot();
-  equal(snapshot.brands.length, 6);
+  equal(snapshot.brands.length, 7);
   const brandIds = snapshot.brands.map((b) => b.brandId);
-  equal(brandIds, ["openai", "kimi", "minimax", "xiaomi", "zai", "custom"]);
+  equal(brandIds, ["openai", "kimi", "minimax", "xiaomi", "zai", "xai", "custom"]);
   equal(snapshot.active, null);
+
+  const xaiBrand = snapshot.brands.find((b) => b.brandId === "xai");
+  assert(Boolean(xaiBrand), "xAI brand must be present");
+  equal(xaiBrand!.channels[0]?.baseUrl, "https://api.x.ai/v1");
 
   const zaiBrand = snapshot.brands.find((b) => b.brandId === "zai");
   assert(Boolean(zaiBrand), "Zai brand must be present");
@@ -678,5 +682,5 @@ try {
   await llmMobile.close();
 }
 console.log(
-  "PASS mobile LLM catalog: 6 brands, zai standard/coding distinction, api-key save/switch/remove, and kimi-coding OAuth flow",
+  "PASS mobile LLM catalog: 7 brands, zai standard/coding distinction, xai, api-key save/switch/remove, and kimi-coding OAuth flow",
 );

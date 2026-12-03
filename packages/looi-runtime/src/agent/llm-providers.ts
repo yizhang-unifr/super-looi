@@ -28,6 +28,7 @@ import { zaiCodingCnProvider } from "@earendil-works/pi-ai/providers/zai-coding-
 import { ZAI_CODING_CN_MODELS } from "@earendil-works/pi-ai/providers/zai-coding-cn.models";
 import { zaiProvider } from "@earendil-works/pi-ai/providers/zai";
 import { ZAI_MODELS } from "@earendil-works/pi-ai/providers/zai.models";
+import { xaiProvider } from "@earendil-works/pi-ai/providers/xai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
@@ -51,6 +52,7 @@ export type LlmBrandId =
   | "minimax"
   | "xiaomi"
   | "zai"
+  | "xai"
   | "custom";
 
 export type CompatibleApiProtocol =
@@ -220,6 +222,21 @@ export const LLM_PROVIDER_CATALOG: readonly LlmBrandSpec[] = [
         protocolLabel: "OpenAI Chat Completions",
         authTypes: ["api_key"],
         defaultModelId: "glm-5.3-flash",
+      },
+    ],
+  },
+  {
+    brandId: "xai",
+    label: "xAI / Grok",
+    shortLabel: "xAI",
+    channels: [
+      {
+        providerId: "xai",
+        label: "官方 API / SuperGrok 订阅",
+        baseUrl: "https://api.x.ai/v1",
+        protocolLabel: "OpenAI Responses",
+        authTypes: ["oauth", "api_key"],
+        defaultModelId: "grok-4.7",
       },
     ],
   },
@@ -598,6 +615,8 @@ function getPresetProvider(providerId: string): Provider | undefined {
       return zaiCodingCnProvider();
     case "zai":
       return zaiProvider();
+    case "xai":
+      return xaiProvider();
     default:
       return undefined;
   }
@@ -618,6 +637,7 @@ const PRESET_PROVIDER_IDS = [
   "zai-intl",
   "zai-coding-cn",
   "zai",
+  "xai",
 ] as const;
 
 function wrapProviderWithCustomModels(
