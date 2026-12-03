@@ -6,8 +6,8 @@
 
 方案见 [iOS 本地 TTS 引擎闭环实施方案](docs/plans/local-tts-engine-plan.md)。Grok Voice 暂缓；本地 LLM 后续单独接入且仅用于推理；自定义学生音色训练归属独立项目 `/Users/justin/Projects/mac_app/sherpa-voice-student`，App 只加载导出的 `looi-vits-zh/` 模型包。
 
-- [ ] PR 1（`features/local-tts-native`）：升级 `sherpa-onnx` 至 `v2.0.3` 并实现原生 `LocalTtsHost`。
-- [ ] PR 2（`features/local-tts-runtime`）：实现 `LocalTtsRuntime`、7 语种×2男2女+`looi-vits-zh` 目录、分句与 `VoiceAudio` 24 kHz 队列背压调度。
+- [x] PR 1（`features/local-tts-native`）：升级 `sherpa-onnx` 至 `v2.0.3` 并实现原生 `LocalTtsHost`。
+- [x] PR 2（`features/local-tts-runtime`）：实现 `LocalTtsRuntime`、7 语种×2男2女+`looi-vits-zh` 目录、分句与 `VoiceAudio` 24 kHz 队列背压调度。
 - [ ] PR 3（`features/local-tts-ui`）：接入横屏语音页本地 TTS 模型包管理、试听与 LLM 文本回复朗读，更新 `docs/arch/index.html`。
 - [ ] iOS 真机横屏验收（iPhone 16 Pro Max）：验证 `vits-zh-hf-theresa`、`sherpa-onnx-supertonic-3-tts-int8` 与导入的 `looi-vits-zh/` 在真机下载/加载、按句出声、句中打断及现有 Zipformer 唤醒词无回归，记录首包时间与实时因子（RTF）。
 

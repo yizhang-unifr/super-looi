@@ -8,7 +8,10 @@
   - [x] 扩展 `apps/nsh/src/audio/pcm.rs` 支持任意采样率到 24 kHz 重采样。
   - [x] 实现并注册 `LocalTtsHost`（`apps/nsh/src/local_tts.rs`、`ffi.rs`、`pack.rs`），支持流式下载校验解压（含 `MultiBzDecoder`、30s 读超时与即时取消）、单模型驻留（VITS / Supertonic 3 / `looi-vits-zh`）、可取消合成与非 iOS 结构化不可用错误。
   - [x] 完成独立子 agent review 并修复全部阻塞与并发/警告问题，等待 CI 绿灯验收。
-- [ ] Step 2 — PR 2：TypeScript `LocalTtsRuntime` 与分句流水线（分支 `features/local-tts-runtime`）。
+- [x] Step 2 — PR 2：TypeScript `LocalTtsRuntime` 与分句流水线（分支 `features/local-tts-runtime`）。
+  - [x] 按 TDD 编写覆盖 7 语种×2男2女+`looi-vits-zh` 目录、多语种分句、单模型切换、5s 背压队列、句中取消与并发抢占、结构化错误保留与偏好持久化的 `apps/nsh/tests/local-tts.node.ts`（9/9 通过）。
+  - [x] 实现 `apps/nsh/runtime/local-tts.ts` 并导出至 `apps/nsh/scripts/build-runtime.ts`（同步 `.d.ts`）与 `apps/nsh/package.json`。
+  - [x] 完成独立子 agent review 并修复全部阻塞与高优先级问题（`LocalTtsStoragePort` 脱离 `CredentialVault` 槽位限制、`Option<T>` 补齐 `| null` 契约、音频启动失败恢复、`manifestError` 与外部停止错误保留、并发下载轮询器引用计数及中日法引号与代理对分句边界）。
 - [ ] Step 3 — PR 3：横屏 UI 面板、`store.ts` 朗读接线、无头 UI 回归与架构文档更新（分支 `features/local-tts-ui`）。
 
 ## 一等 xAI 品牌与 Grok Voice 接入（2026-12-03）
