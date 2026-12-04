@@ -499,3 +499,52 @@ fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() 
     restored.wait_for("F1")?;
     Ok(())
 }
+
+#[test]
+fn local_voice_mode_persists_shows_readiness_card_and_jumps_to_models() -> Result<(), String> {
+    let data = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let storage = MemoryStorage::new([]);
+    let mut app = open_app(data.path(), storage.clone(), "zh-CN")?;
+    app.set_viewport(size(Points(844.0), Points(390.0)))?;
+    app.wait_for("陪伴待机")?;
+    app.press("connection-settings")?;
+    app.wait_for("nav-voice")?;
+    app.press("nav-voice")?;
+    app.wait_for("语音服务")?;
+
+    // Switch to first-class Local Voice provider.
+    app.press("voice-provider-local")?;
+    app.wait_for("local-voice-readiness-card")?;
+    app.wait_for("本地识别模型（SenseVoice + Silero VAD）")?;
+    app.wait_for("文字推理模型（LLM）")?;
+    app.wait_for("本地语音合成（TTS）")?;
+    app.wait_for("本地语音 · 待配置")?;
+    app.wait_for("本地语音待就绪")?;
+
+    // Cloud API key and cloud speaker controls must stay hidden in local mode.
+    assert!(!app.shows("edit-voice-key"));
+    assert!(!app.shows("voice-preset-select"));
+
+    // Preference persisted to storage.
+    app.wait_until("local voice mode saved", Duration::from_secs(5), |_| {
+        storage.entries().get("voice-mode-v1").map(String::as_str) == Some("local")
+    })?;
+
+    // Tap "去配置" on LLM row -> navigates to Models space.
+    app.press("local-voice-goto-models")?;
+    app.wait_for("xAI / Grok")?;
+    drop(app);
+
+    // Reopen app at landscape 844x390 and confirm local voice mode survives restart.
+    let mut restored = open_app(data.path(), storage, "zh-CN")?;
+    restored.set_viewport(size(Points(844.0), Points(390.0)))?;
+    restored.wait_for("陪伴待机")?;
+    restored.press("connection-settings")?;
+    restored.wait_for("nav-voice")?;
+    restored.press("nav-voice")?;
+    restored.wait_for("local-voice-readiness-card")?;
+    restored.wait_for("本地语音 · 待配置")?;
+    restored.wait_for("本地语音待就绪")?;
+    assert!(!restored.shows("edit-voice-key"));
+    Ok(())
+}

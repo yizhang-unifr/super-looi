@@ -2,7 +2,7 @@ import type { MessageKey } from "../i18n";
 import { MOSS_DEFAULT_VOICE_ID } from "../voice-defaults";
 export { MOSS_DEFAULT_VOICE_ID };
 
-export type VoiceProviderId = "doubao" | "moss" | "openai";
+export type VoiceProviderId = "doubao" | "moss" | "openai" | "local";
 
 export const VOICE_PROVIDERS: ReadonlyArray<{
   id: VoiceProviderId;
@@ -20,6 +20,10 @@ export const VOICE_PROVIDERS: ReadonlyArray<{
   {
     id: "openai", label: "OpenAI",
     docsUrl: "https://developers.openai.com/api/docs/guides/realtime",
+  },
+  {
+    id: "local", label: "@looi:voiceProviderLocal",
+    docsUrl: "https://k2-fsa.github.io/sherpa/onnx/sense-voice/index.html",
   },
 ];
 

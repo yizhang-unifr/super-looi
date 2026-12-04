@@ -200,6 +200,7 @@ impl InnerState {
     }
 }
 
+/// App-owned iOS offline ASR + VAD host backed by `sherpa-onnx` v2.0.3 (SenseVoice int8 + Silero VAD).
 #[class]
 pub struct LocalAsrHost {
     inner: Arc<InnerState>,
