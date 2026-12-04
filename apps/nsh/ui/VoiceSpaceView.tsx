@@ -1,3 +1,7 @@
+import {
+  LOCAL_ASR_PACK,
+  localTtsVoiceById,
+} from "../generated/looi-runtime.js";
 import { t, translateMessage } from "../i18n";
 import {
   Canvas,
@@ -26,6 +30,11 @@ const STAGE_WAVE_RATIOS = [
   0.14, 0.14, 0.24, 0.52, 0.34, 0.82, 0.56, 1, 0.56, 0.82, 0.34, 0.52, 0.24,
   0.14, 0.14,
 ];
+
+function formatMegabytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function VoiceInlineIcon(props: {
   kind: "mic" | "mic_off" | "stop" | "play" | "check";
@@ -140,6 +149,8 @@ export function VoiceSpaceView(props: {
   const voiceError = signal("");
 
   const state = () => props.store.voiceState();
+  const isLocalProvider = () => props.store.voiceProviderId() === "local";
+  const localAsr = () => props.store.localAsrState();
   const isPreviewing = () => state().purpose === "preview";
   const active = () =>
     ["connecting", "listening", "speaking"].includes(state().phase);
@@ -249,7 +260,9 @@ export function VoiceSpaceView(props: {
       case "permission":
         return t("voiceAwaitingMicrophone");
       case "connecting":
-        return t("voiceConnectingStatus");
+        return isLocalProvider()
+          ? t("localVoiceLoadingModelStatus")
+          : t("voiceConnectingStatus");
       case "speaking":
         return t("voiceSpeakingStatus");
       case "listening":
@@ -261,7 +274,9 @@ export function VoiceSpaceView(props: {
       default:
         return props.store.voiceConfigured()
           ? t("voiceReadyToTalk")
-          : t("voiceNeedsCredentials");
+          : isLocalProvider()
+            ? t("localVoiceNeedsSetup")
+            : t("voiceNeedsCredentials");
     }
   };
 
@@ -269,11 +284,19 @@ export function VoiceSpaceView(props: {
     const current = state();
     if (current.phase === "permission") return t("voicePermissionHint");
     if (current.error || current.phase === "error") return "";
-    if (current.phase === "connecting") return t("voiceConnectingHint");
+    if (current.phase === "connecting") {
+      return isLocalProvider()
+        ? t("localVoiceLoadingModelHint")
+        : t("voiceConnectingHint");
+    }
     if (connected()) {
       return t(current.muted ? "voiceUnmuteHint" : "voiceConversationLive");
     }
-    if (!props.store.voiceConfigured()) return t("voiceSaveKeyToStart");
+    if (!props.store.voiceConfigured()) {
+      return isLocalProvider()
+        ? t("localVoiceSetupHint")
+        : t("voiceSaveKeyToStart");
+    }
     return t(
       current.phase === "standby" ? "voiceStartOrWake" : "voiceTapToStart",
     );
@@ -653,7 +676,239 @@ export function VoiceSpaceView(props: {
           })}
         </View>
 
-        {/* Active Provider Credential Status Bar */}
+        {/* Active Provider Status & Credentials (Cloud) vs Local Readiness Card */}
+        <If
+          when={!isLocalProvider()}
+          else={(() => {
+            const asrPackInstalled = () =>
+              Boolean(localAsr().pack.installed && localAsr().pack.complete);
+            const asrDownloading = () => localAsr().download.active;
+            const asrSubtitle = () => {
+              const current = localAsr();
+              if (current.download.active) {
+                if (current.download.stage === "extracting") {
+                  return t("localAsrExtractingStage");
+                }
+                if (current.download.totalBytes > 0) {
+                  const pct = Math.min(
+                    100,
+                    Math.round(
+                      (current.download.downloadedBytes / current.download.totalBytes) * 100,
+                    ),
+                  );
+                  return `${pct}% · ${formatMegabytes(current.download.downloadedBytes)}`;
+                }
+                return current.download.downloadedBytes > 0
+                  ? formatMegabytes(current.download.downloadedBytes)
+                  : t("localAsrDownloadingStage");
+              }
+              const sizeText =
+                current.pack.installed && current.pack.bytesOnDisk > 0
+                  ? formatMegabytes(current.pack.bytesOnDisk)
+                  : `~${formatMegabytes(LOCAL_ASR_PACK.approxBytes)}`;
+              if (!current.supported) {
+                return `${t("localTtsIosOnlyBadge")} · ${sizeText}`;
+              }
+              return `${t("localAsrPackLangs")} · ${sizeText}`;
+            };
+            const activeLlm = () => props.store.llm().active;
+            const ttsSnap = () => props.store.localTtsState();
+            const activeTtsVoice = () =>
+              localTtsVoiceById(ttsSnap().preferences.voiceId);
+            const activeTtsPackReady = () => {
+              const voice = activeTtsVoice();
+              if (!voice) return false;
+              const pack = ttsSnap().packs.find((item) => item.id === voice.packId);
+              return Boolean(pack?.installed && pack?.complete);
+            };
+            return (
+              <View testID="local-voice-readiness-card" class="gap-2">
+                <View class="rounded-xl border border-border bg-background overflow-hidden">
+                  {/* Row 1: SenseVoice int8 + Silero VAD */}
+                  <View
+                    testID="local-asr-pack-row"
+                    class="px-3 py-2 flex-row items-center justify-between gap-2"
+                  >
+                    <View class="flex-1 min-w-0 gap-0.5">
+                      <Text
+                        class="text-foreground text-xs font-semibold"
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {t("localAsrPackTitle")}
+                      </Text>
+                      <Text
+                        class="text-muted-foreground text-xs font-mono"
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {asrSubtitle()}
+                      </Text>
+                    </View>
+                    <If
+                      when={asrDownloading()}
+                      else={
+                        <If
+                          when={asrPackInstalled()}
+                          else={
+                            <ActionButton
+                              testID="local-asr-download-btn"
+                              label={t("localTtsDownloadBtn")}
+                              compact={true}
+                              disabled={!props.store.ready() || asrDownloading()}
+                              onPress={() => void props.store.installLocalAsrPack()}
+                            />
+                          }
+                        >
+                          <View class="flex-row items-center gap-2 shrink-0">
+                            <Text class="text-verified text-xs font-medium">
+                              {t("localTtsInstalledBadge")}
+                            </Text>
+                            <ActionButton
+                              testID="local-asr-remove-btn"
+                              label={t("localTtsRemoveBtn")}
+                              kind="danger"
+                              compact={true}
+                              disabled={!props.store.ready() || asrDownloading()}
+                              onPress={() => void props.store.removeLocalAsrPack()}
+                            />
+                          </View>
+                        </If>
+                      }
+                    >
+                      <ActionButton
+                        testID="local-asr-cancel-download"
+                        label={t("cancel")}
+                        kind="danger"
+                        compact={true}
+                        onPress={() => props.store.cancelLocalAsrDownload()}
+                      />
+                    </If>
+                  </View>
+
+                  {/* Row 2: Active Text LLM */}
+                  <View
+                    testID="local-voice-llm-row"
+                    class="px-3 py-2 border-t border-border flex-row items-center justify-between gap-2"
+                  >
+                    <View class="flex-1 min-w-0 gap-0.5">
+                      <Text
+                        class="text-foreground text-xs font-semibold"
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {t("localVoiceLlmTitle")}
+                      </Text>
+                      <Text
+                        class={
+                          activeLlm()
+                            ? "text-muted-foreground text-xs font-mono"
+                            : "text-muted-foreground text-xs"
+                        }
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {activeLlm()
+                          ? `${activeLlm()!.providerId} · ${activeLlm()!.modelId}`
+                          : t("localVoiceLlmMissing")}
+                      </Text>
+                    </View>
+                    <If
+                      when={Boolean(activeLlm())}
+                      else={
+                        <ActionButton
+                          testID="local-voice-goto-models"
+                          label={t("localVoiceGotoModelsBtn")}
+                          compact={true}
+                          onPress={() => props.store.openSpace("models")}
+                        />
+                      }
+                    >
+                      <Text class="text-verified text-xs font-medium shrink-0">
+                        {t("localTtsInstalledBadge")}
+                      </Text>
+                    </If>
+                  </View>
+
+                  {/* Row 3: Active Local TTS Output */}
+                  <View
+                    testID="local-voice-tts-row"
+                    class="px-3 py-2 border-t border-border flex-row items-center justify-between gap-2"
+                  >
+                    <View class="flex-1 min-w-0 gap-0.5">
+                      <Text
+                        class="text-foreground text-xs font-semibold"
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {t("localVoiceTtsTitle")}
+                      </Text>
+                      <Text
+                        class="text-muted-foreground text-xs"
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {activeTtsPackReady()
+                          ? activeTtsVoice()?.label || ttsSnap().preferences.voiceId
+                          : t("localVoiceTtsMissingHint")}
+                      </Text>
+                    </View>
+                    <Text
+                      class={
+                        activeTtsPackReady()
+                          ? "text-verified text-xs font-medium shrink-0"
+                          : "text-warning text-xs font-medium shrink-0"
+                      }
+                    >
+                      {activeTtsPackReady()
+                        ? t("localTtsInstalledBadge")
+                        : t("voiceUnconfiguredBadge")}
+                    </Text>
+                  </View>
+                </View>
+
+                {/* Last ASR Decode Readout */}
+                <If when={localAsr().lastDecodeMs !== null}>
+                  <Text
+                    testID="local-asr-metrics"
+                    class="text-muted-foreground text-xs font-mono"
+                  >
+                    {t("localAsrMetricsLine", {
+                      decodeMs: Math.round(localAsr().lastDecodeMs ?? 0),
+                      rtf: (localAsr().lastRtf ?? 0).toFixed(2),
+                    })}
+                  </Text>
+                </If>
+
+                {/* Resident ASR Model Unload Footer */}
+                <If when={localAsr().model.loaded}>
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text
+                      class="text-muted-foreground text-xs font-mono flex-1 min-w-0"
+                      style={{ numberOfLines: 1 }}
+                    >
+                      {t("localAsrLoadedInfo", {
+                        packId: localAsr().model.packId || LOCAL_ASR_PACK.id,
+                      })}
+                    </Text>
+                    <ActionButton
+                      testID="local-asr-unload-btn"
+                      label={t("localTtsUnloadBtn")}
+                      compact={true}
+                      disabled={!props.store.ready() || localAsr().model.recognizing}
+                      onPress={() => void props.store.unloadLocalAsrModel()}
+                    />
+                  </View>
+                </If>
+
+                {/* Structured Local ASR Error Banner */}
+                <If when={Boolean(localAsr().error)}>
+                  <Text
+                    testID="local-asr-error"
+                    role="alert"
+                    class="text-destructive text-xs"
+                  >
+                    {`[${localAsr().error?.code ?? "ERR"}] ${localAsr().error?.reason ?? ""}`}
+                  </Text>
+                </If>
+              </View>
+            );
+          })()}
+        >
         <View class="min-h-9 rounded-xl border border-border bg-muted px-3 py-1 flex-row items-center justify-between gap-2">
           <View class="flex-row items-center gap-2 flex-1 min-w-0">
             <View
@@ -845,9 +1100,11 @@ export function VoiceSpaceView(props: {
             </If>
           </View>
         </If>
+        </If>
       </View>
 
-      {/* Section 2: Voice Timbre & Inline Audition */}
+      {/* Section 2: Voice Timbre & Inline Audition (Cloud providers only; Local Voice uses Section 4 Local TTS) */}
+      <If when={!isLocalProvider()}>
       <View class="border-t border-border pt-2 gap-1.5">
         <View class="flex-row items-center justify-between gap-2">
           <Text role="header" class="text-foreground text-sm font-bold">
@@ -1091,6 +1348,7 @@ export function VoiceSpaceView(props: {
           </View>
         </If>
       </View>
+      </If>
 
       {/* Section 3: Wake-up */}
       <View class="border-t border-border pt-2 gap-1.5">

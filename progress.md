@@ -10,7 +10,11 @@
   - [x] 实现 `apps/nsh/runtime/local-voice-cascade.ts`（`Hey LOOI` 唤醒待机 → Silero VAD 采集判停 → SenseVoice int8 转写 → 已配置 LLM 推理 → `LocalTtsRuntime` 播报 → 多轮续说 / 12 秒静默回待机、结构化错误保留、ASR 模型包下载管理）。
   - [x] 导出至 `apps/nsh/scripts/build-runtime.ts`（同步 `.d.ts`）与 `apps/nsh/package.json`，编写 16 项 TDD Node 测试（`apps/nsh/tests/local-voice-cascade.node.ts`）。
   - [x] 完成独立子 agent review 并修复全部 6 项阻断问题与 6 项非阻断建议（外部取消 TTS 防死锁、`start()` 取消在途 `startWake` 与共享 TTS、`interrupt()` 等待在途 SenseVoice 解码防 `ERR_LOCAL_ASR_BUSY` 及停流重启、`requestPermission` 异常捕获、`removeAsrPack` 取消待机准备、定时器句柄清理与幂等静音）。
-- [ ] Step 3 — PR 3：`local` 一等语音模式 UI、状态路由、无头 UI 回归、架构图同步与 iPhone 16 Pro Max 真机实测（分支 `features/local-voice-cascade-ui`）。
+- [x] Step 3 — PR 3：`local` 一等语音模式 UI、状态路由、无头 UI 回归、架构图同步与 iPhone 16 Pro Max 真机实测（分支 `features/local-voice-cascade-ui`）。
+  - [x] 在 `apps/nsh/store.ts` 接入 `LocalAsrHost` + `LocalVoiceCascadeRuntime`，新增持久化 `voice-mode-v1`，与云端 `VoiceRuntime` 严格互斥、共享单一 `VoiceAudio` 与 `LocalTtsRuntime`（含 `localVoiceDrivingTts` 协同防自掐断），并路由 `Hey LOOI` 唤醒、首页胶囊、LLM 凭证变更同步与工具调用。
+  - [x] 在 `apps/nsh/ui/doubao-voices.ts` 与 `VoiceSpaceView.tsx` 增加一等「本地语音」服务商与三行平面就绪卡（SenseVoice + Silero VAD 模型管理、当前文字 LLM 与跳转配置、当前本地 TTS 状态），补齐对称中英 `i18n` 文案。
+  - [x] 扩展 `apps/nsh/tests/app_ui.rs` 横屏 `844 × 390` 无头 UI 回归（`local_voice_mode_persists_shows_readiness_card_and_jumps_to_models`）与 `voice_failure_ui.rs`，同步 `apps/nsh/DESIGN.md` 与 `docs/arch/`。
+  - [ ] iPhone 16 Pro Max 真机横屏端到端实测（`Hey LOOI` → 说话 → SenseVoice → xAI → 本地 TTS）。
 
 ## iOS 本地 TTS 引擎闭环（2026-12-03）
 

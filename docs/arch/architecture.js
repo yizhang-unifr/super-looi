@@ -5,7 +5,7 @@ globalThis.LOOI_ARCH = {
   views: [
     { id: "all", label: "架构总览", description: "手机本地运行 Agent，直接连接模型、语音、具身底座与家居服务。", nodes: [] },
     { id: "agent", label: "任务执行", description: "Pi AgentSession 管理模型轮次、压缩、重试和消息队列；标准扩展接入 MCP、工具发现与 codemode，App 提供原生交互和手机 Shell。", nodes: ["app", "store", "runtime", "agent", "models", "compat", "native", "contracts", "body"] },
-    { id: "voice", label: "语音唤醒与本地 TTS", description: "Rust 本地 KWS 待机与 iOS 本地离线 TTS（sherpa-onnx v2.0.3，单模型驻留，24 kHz PCM 复用到 VoiceAudio 队列）；语音委派立即受理，结果空闲时交付；后台 LLM 在 15 分钟活跃窗口内复用上下文，待交付结果跨语音连接保留。", nodes: ["app", "store", "runtime", "agent", "models", "voice", "audio", "doubao", "native", "body"] },
+    { id: "voice", label: "语音唤醒与本地级联", description: "Rust 本地 KWS 待机与 iOS 离线 ASR/VAD（LocalAsrHost：Silero VAD + SenseVoice int8）+ 离线 TTS（LocalTtsHost：sherpa-onnx v2.0.3 单模型驻留）；LocalVoiceCascadeRuntime 驱动免云端语音密钥的完整语音级联闭环，与云端 VoiceRuntime 互斥共享 VoiceAudio；后台 LLM 在 15 分钟活跃窗口内复用上下文。", nodes: ["app", "store", "runtime", "agent", "models", "voice", "audio", "doubao", "native", "body"] },
     { id: "telemetry", label: "可观测性", description: "Voice Socket、Agent Loop 与模型请求共用 observation；开始和结束写入本机 SQLite，同一 trace/span ID 可导出至 Langfuse，任务页展示真实输入、工具回执与跨连接语音交付。", nodes: ["voice", "store", "runtime", "agent", "doubao"] },
     { id: "home", label: "家居控制", description: "管理界面与 Agent 家居工具共用 HomeRuntime，经网关访问 HA 或 MIoT。", nodes: ["app", "store", "runtime", "agent", "home", "gateway", "services", "contracts"] },
     { id: "plugins", label: "具身插件生态", description: "PluginHost v2 按 DAG 拓扑编排插件；PluginStageManager 通过 resumableSessions 支撑舞台双按返回收起与重入，vision-person-tracker 提供按需引用计数追人服务，werewolf-judge 结合 match_checkpoint_v1 断点续局、JudgeSpeechCoordinator 闭麦原词播报／字幕降级与 LanRoomHost preferred_port 重连恢复完成 6–12 人狼人杀主持。", nodes: ["app", "store", "runtime", "voice", "face", "native", "body"] },
@@ -107,8 +107,8 @@ globalThis.LOOI_ARCH = {
       ],
     },
     {
-      id: "voice", x: 280, y: 274, title: "VoiceRuntime", symbol: "wave", category: "TypeScript · 语音编排", detail: "待机唤醒 / 会话对象 / 异步协同", path: "apps/nsh/runtime/voice/runtime.ts",
-      description: "VoiceRuntime 负责麦克风权限、本地 KWS 待机、muted_broadcast 闭麦播报（verbatim 原词朗读与完成后自动回退待机）及 error 态自愈恢复与跨连接待交付通知；RealtimeSession 管理工具执行、去重与历史，NativeRealtimeTransport 接三家协议和原生 WebSocket；LiveVoiceSession 驱动原生播放、回执与空闲播报。VoiceTaskCoordinator 立即受理委派，统一回传结果；VoiceConversationWindow 让后台 LLM 在 15 分钟活跃窗口内复用历史，运行中保留，结束后续期。",
+      id: "voice", x: 280, y: 274, title: "VoiceRuntime / 本地级联", symbol: "wave", category: "TypeScript · 语音编排", detail: "待机唤醒 / 云端会话 / 本地级联", path: "apps/nsh/runtime/voice/runtime.ts",
+      description: "VoiceRuntime 负责云端 Realtime 语音（豆包 / MOSS-Live / OpenAI）、麦克风权限、本地 KWS 待机、muted_broadcast 闭麦播报与跨连接待交付通知；LocalVoiceCascadeRuntime 在「本地语音」模式下与 VoiceRuntime 互斥，串联 Hey LOOI KWS、LocalAsrHost（Silero VAD + SenseVoice int8）、已配置文字 LLM 与 LocalTtsRuntime，完整保留工具执行与多轮续说；VoiceTaskCoordinator 负责异步委派与 15 分钟对话窗口。",
       files: [
         { path: "apps/nsh/runtime/voice.ts", entry: "export { VoiceRuntime }" },
         { path: "apps/nsh/runtime/voice/runtime.ts", entry: "export class VoiceRuntime", anchors: [{ label: "语音监管", match: "export class VoiceRuntime" }, { label: "本地待机", match: "async enterStandby(" }, { label: "建立会话", match: "async start(" }, { label: "休眠收尾", match: "endSession()" }] },
@@ -129,17 +129,21 @@ globalThis.LOOI_ARCH = {
         { path: "packages/looi-runtime/src/telemetry/realtime-observer.ts", entry: "export function observeVoiceSocket" },
         { path: "apps/nsh/runtime/voice/types.ts", entry: "export interface VoiceAudioPort" },
         { path: "apps/nsh/runtime/local-tts.ts", entry: "export class LocalTtsRuntime", anchors: [{ label: "本地 TTS 运行时", match: "export class LocalTtsRuntime" }, { label: "多语种分句", match: "export function splitTtsSentences" }] },
+        { path: "apps/nsh/runtime/local-voice-cascade.ts", entry: "export class LocalVoiceCascadeRuntime", anchors: [{ label: "本地语音级联", match: "export class LocalVoiceCascadeRuntime" }] },
         { path: "apps/nsh/ui/VoiceSpaceView.tsx", entry: "export function VoiceSpaceView" },
         { path: "apps/nsh/ui/LocalTtsSection.tsx", entry: "export function LocalTtsSection" },
       ],
     },
     {
-      id: "audio", x: 535, y: 274, title: "原生音频 + KWS + TTS", symbol: "mic", category: "Rust · iOS / Android", detail: "本地唤醒 / 单流采集 / iOS 本地 TTS", path: "apps/nsh/src/audio.rs",
-      description: "VoiceAudio 在同一硬件流中切换本地唤醒与 Realtime 采集，PCM 经有界队列送到独立 KWS 线程，sherpa-onnx v2.0.3 在本机识别 Hey LOOI。iOS 端 LocalTtsHost 复用同一 sherpa-onnx v2.0.3 静态库，严格单模型驻留加载 zh-vits-theresa、Supertonic 3 int8（6 语种共用）与 looi-vits-zh 学生音色槽，支持后台流式下载校验和多流 .tar.bz2 解压、进度回调句中取消与 24 kHz 重采样，直接喂入共享 VoiceAudio 播放队列。",
+      id: "audio", x: 535, y: 274, title: "原生音频 + KWS + ASR + TTS", symbol: "mic", category: "Rust · iOS / Android", detail: "本地唤醒 / VAD+ASR / 本地 TTS", path: "apps/nsh/src/audio.rs",
+      description: "VoiceAudio 在同一硬件流中切换本地唤醒与 Realtime 采集，PCM 经有界队列送到独立 KWS 线程，sherpa-onnx v2.0.3 在本机识别 Hey LOOI。iOS 端 LocalAsrHost 与 LocalTtsHost 复用同一 sherpa-onnx v2.0.3 静态库：LocalAsrHost 加载 Silero VAD + SenseVoice int8 实现离线人声判停与中/英/日/韩/粤转写，经 LocalVoiceCascadeRuntime 驱动已配置文字 LLM 与本地 TTS 完成免云端语音密钥的完整对话闭环；LocalTtsHost 严格单模型驻留加载 zh-vits-theresa、Supertonic 3 int8（6 语种共用）与 looi-vits-zh 学生音色槽，支持后台流式下载校验、句中取消与 24 kHz 播放。",
       files: [
         { path: "apps/nsh/src/audio.rs", entry: "pub struct VoiceAudio", anchors: [{ label: "原生类", match: "pub struct VoiceAudio" }, { label: "KWS 工作线程", match: "struct KwsWorker" }, { label: "单流切换", match: "pub fn set_capture_mode(" }, { label: "就绪提示", match: "pub fn play_ready_cue(" }] },
         { path: "apps/nsh/src/audio/kws.rs", entry: "pub struct KeywordSpotter" },
         { path: "apps/nsh/src/audio/pcm.rs", entry: "pub fn resample_to_pcm16" },
+        { path: "apps/nsh/src/local_asr.rs", entry: "pub struct LocalAsrHost", anchors: [{ label: "本地 ASR/VAD 宿主", match: "pub struct LocalAsrHost" }, { label: "VAD 喂帧", match: "pub fn feed_audio(" }, { label: "离线转写", match: "pub async fn flush_and_transcribe(" }] },
+        { path: "apps/nsh/src/local_asr/ffi.rs", entry: "pub struct OfflineAsrEngine" },
+        { path: "apps/nsh/src/local_asr/pack.rs", entry: "pub async fn download_and_stage_pack" },
         { path: "apps/nsh/src/local_tts.rs", entry: "pub struct LocalTtsHost", anchors: [{ label: "本地 TTS 宿主", match: "pub struct LocalTtsHost" }, { label: "单模型加载", match: "pub async fn load_model(" }, { label: "句中可取消合成", match: "pub async fn synthesize(" }] },
         { path: "apps/nsh/src/local_tts/ffi.rs", entry: "pub struct OfflineTtsEngine" },
         { path: "apps/nsh/src/local_tts/pack.rs", entry: "pub fn extract_tar_bz2_to_staging" },
@@ -213,9 +217,10 @@ globalThis.LOOI_ARCH = {
     },
     {
       id: "native", x: 28, y: 676, compact: true, title: "NSH 原生宿主", symbol: "chip", category: "Rust · 原生模块注册", detail: "src/lib.rs", path: "apps/nsh/src/lib.rs",
-      description: "原生模块注册入口 super-looi/native。向 TSX 暴露 NodeCompat、CredentialVault、VoiceAudio、LocalTtsHost（iOS 离线 TTS 引擎与模型包下载解压）、UrlOpener、MiotLoginBrowser、LooiBle、本机前／后置摄像头 DeviceCameraHost（含硬件 ISP 横屏归一化人脸框与 looi.DeviceCameraPreview）以及进程内局域网／热点 HTTP 房间服务 LanRoomHost（含 /api/wait 零轮询即时唤醒），供 store 完成接线。",
+      description: "原生模块注册入口 super-looi/native。向 TSX 暴露 NodeCompat、CredentialVault、VoiceAudio、LocalAsrHost（iOS 离线 Silero VAD + SenseVoice int8 识别引擎与双资产下载校验）、LocalTtsHost（iOS 离线 TTS 引擎与模型包下载解压）、UrlOpener、MiotLoginBrowser、LooiBle、本机前／后置摄像头 DeviceCameraHost（含硬件 ISP 横屏归一化人脸框与 looi.DeviceCameraPreview）以及进程内局域网／热点 HTTP 房间服务 LanRoomHost（含 /api/wait 零轮询即时唤醒），供 store 完成接线。",
       files: [
         { path: "apps/nsh/src/lib.rs", entry: 'fn native(' },
+        { path: "apps/nsh/src/local_asr.rs", entry: "pub struct LocalAsrHost" },
         { path: "apps/nsh/src/local_tts.rs", entry: "pub struct LocalTtsHost" },
         { path: "apps/nsh/src/url_opener.rs", entry: "pub struct UrlOpener" },
         { path: "apps/nsh/src/device_camera/mod.rs", entry: "pub struct DeviceCameraHost" },
