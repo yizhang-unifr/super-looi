@@ -53,6 +53,7 @@ export async function buildRuntime(options: { release?: boolean; debugTelemetry?
     export {utf8Tail} from "@super-looi/runtime/agent/shell-output";
     export {VoiceRuntime, VoiceTaskCoordinator} from "./runtime/voice.ts";
     export {LocalTtsRuntime, LOCAL_TTS_LANGUAGES, LOCAL_TTS_PACKS, LOCAL_TTS_VOICES, LOCAL_TTS_SAMPLE_RATE, localTtsVoicesForLanguage, localTtsVoiceById, localTtsPackById, localTtsPreviewSample, splitTtsSentences} from "./runtime/local-tts.ts";
+    export {LocalVoiceCascadeRuntime, LOCAL_ASR_PACK, LOCAL_ASR_PACK_ID, LOCAL_ASR_SAMPLE_RATE, formatLocalVoiceFailure} from "./runtime/local-voice-cascade.ts";
     export {MiotLoginFlow} from "./runtime/miot-login.ts";
     export {resolveApplianceCardView, packBentoTiles} from "@super-looi/home-devices";
     export {RobotFaceController, FACE_EXPRESSION_IDS, FACE_PRIORITY, isFaceExpression, getFaceExpressionBehavior} from "@super-looi/runtime/face";
@@ -187,6 +188,29 @@ export function splitTtsSentences(raw:string,maxChars?:number):string[];
 export class LocalTtsRuntime {
  constructor(options:{readonly host:LocalTtsNativePort;readonly audio:LocalTtsAudioPort;readonly storage?:LocalTtsStoragePort;readonly onState?:(snapshot:LocalTtsSnapshot)=>void;readonly beforeStartAudio?:()=>void;readonly pollIntervalMs?:number;readonly highWaterMs?:number;readonly maxWaitMs?:number});
  snapshot():LocalTtsSnapshot;refresh():LocalTtsSnapshot;configure(patch:Partial<LocalTtsPreferences>):LocalTtsSnapshot;installPack(packId:LocalTtsPackId,options?:{url?:string;sha256?:string}):Promise<LocalTtsOpResult>;cancelDownload():void;removePack(packId:LocalTtsPackId):Promise<LocalTtsOpResult>;unloadModel():Promise<LocalTtsSnapshot>;stop():void;dispose():void;preview(options?:LocalTtsSpeakOptions&{sampleText?:string}):Promise<LocalTtsSpeakResult>;speak(text:string,options?:LocalTtsSpeakOptions):Promise<LocalTtsSpeakResult>;
+}
+export const LOCAL_ASR_PACK_ID: "sense-voice-int8";
+export const LOCAL_ASR_SAMPLE_RATE: 16000;
+export interface LocalAsrPackSpec {readonly id:"sense-voice-int8";readonly asrUrl:string;readonly asrSha256:string;readonly vadUrl:string;readonly vadSha256:string;readonly approxBytes:number}
+export const LOCAL_ASR_PACK: LocalAsrPackSpec;
+export interface LocalAsrFailure {readonly stage:string;readonly code:string;readonly reason:string}
+export interface LocalAsrPackStatus {readonly id:string;readonly installed:boolean;readonly complete:boolean;readonly missingFiles:string[];readonly bytesOnDisk:number}
+export interface LocalAsrDownloadStatus {readonly active:boolean;readonly packId:string;readonly stage:string;readonly downloadedBytes:number;readonly totalBytes:number;readonly errorCode:string;readonly errorReason:string}
+export interface LocalAsrOpResult {readonly ok:boolean;readonly failure?:LocalAsrFailure|null}
+export interface LocalAsrModelStatus {readonly loaded:boolean;readonly vadReady:boolean;readonly recognizing:boolean;readonly packId:string}
+export interface LocalAsrLoadResult {readonly ok:boolean;readonly packId:string;readonly vadReady:boolean;readonly failure?:LocalAsrFailure|null}
+export interface LocalAsrVadPollResult {readonly ok:boolean;readonly speechDetected:boolean;readonly hasSegment:boolean;readonly bufferedSamples:number;readonly failure?:LocalAsrFailure|null}
+export interface LocalAsrTranscribeResult {readonly ok:boolean;readonly text:string;readonly lang:string;readonly durationMs:number;readonly decodeMs:number;readonly rtf:number;readonly failure?:LocalAsrFailure|null}
+export interface LocalAsrNativePort {supported():boolean;storageDir():string;packStatus():LocalAsrPackStatus;downloadStatus():LocalAsrDownloadStatus;cancelDownload():void;installPack(asrUrl:string,asrSha256:string|null|undefined,vadUrl:string,vadSha256:string|null|undefined):Promise<LocalAsrOpResult>;removePack():Promise<LocalAsrOpResult>;modelStatus():LocalAsrModelStatus;loadModel():Promise<LocalAsrLoadResult>;unloadModel():Promise<LocalAsrModelStatus>;resetVad():void;feedAudio(pcm16k:Uint8Array):LocalAsrVadPollResult;flushAndTranscribe(flush?:boolean|null,language?:string|null):Promise<LocalAsrTranscribeResult>}
+export interface LocalCascadeAudioPort {requestPermission():string;start(capture:boolean):void;beginWake():number;startWake(ticket:number,resumeFocus?:boolean):Promise<boolean>;stop():void;setCaptureMode(mode:string):void;playReadyCue():void;setMuted(muted:boolean):void;clearPlayback():void;drainCapture():Array<{readonly pcm:Uint8Array;readonly timestampMs:number;readonly sampleRate:number}>;status():{readonly state:string;readonly permission:string;readonly capture?:boolean;readonly error:string;readonly errorCode?:string;readonly wakeFocus?:string;readonly queuedPlaybackMs:number;readonly captureMode:string;readonly wakeWord:string;readonly kwsReady:boolean}}
+export interface LocalCascadeTtsPort {speak(text:string):Promise<LocalTtsSpeakResult>;stop():void}
+export interface LocalCascadeLlmPort {isConfigured():boolean;sendTurn(text:string,signal:AbortSignal):Promise<{readonly answer:string}>;cancelTurn?():void}
+export interface LocalAsrSnapshot {readonly supported:boolean;readonly storageDir:string;readonly pack:LocalAsrPackStatus;readonly download:LocalAsrDownloadStatus;readonly model:LocalAsrModelStatus;readonly lastLang:string;readonly lastDurationMs:number|null;readonly lastDecodeMs:number|null;readonly lastRtf:number|null;readonly error:LocalAsrFailure|null}
+export interface LocalVoiceCascadeOptions {readonly asr:LocalAsrNativePort;readonly audio:LocalCascadeAudioPort;readonly tts:LocalCascadeTtsPort;readonly llm:LocalCascadeLlmPort;readonly wakeEnabled?:boolean;readonly canAutoStandby?:()=>boolean;readonly onState?:(state:VoiceState)=>void;readonly onAsrState?:(snapshot:LocalAsrSnapshot)=>void;readonly onAudioLevel?:(level:number)=>void;readonly onConversationActivity?:()=>void;readonly onSessionEnd?:()=>void;readonly capturePollMs?:number;readonly standbyPollMs?:number;readonly permissionPollMs?:number;readonly downloadPollMs?:number;readonly idleSleepMs?:number;readonly now?:()=>number}
+export function formatLocalVoiceFailure(failure:LocalAsrFailure):string;
+export class LocalVoiceCascadeRuntime {
+ constructor(options:LocalVoiceCascadeOptions);
+ snapshot():VoiceState;asrSnapshot():LocalAsrSnapshot;refreshAsr():LocalAsrSnapshot;isReadyForConversation():boolean;installAsrPack(options?:{asrUrl?:string;asrSha256?:string|null;vadUrl?:string;vadSha256?:string|null}):Promise<LocalAsrOpResult>;cancelAsrDownload():void;removeAsrPack():Promise<LocalAsrOpResult>;unloadAsrModel():Promise<LocalAsrSnapshot>;setWakeEnabled(enabled:boolean,options?:{autoStandby?:boolean}):void;enterStandby():Promise<void>;start(options?:{fromWakeWord?:boolean}):Promise<void>;mute(value:boolean):void;interrupt():void;endSession(preserveError?:string):void;stopStandby():void;stop(error?:string):void;dispose():void;
 }
 export interface VoiceYahooStream {subscribe(symbol:string):string[];unsubscribe(symbol:string):string[];subscribed():string[]}
 export class VoiceRuntime {
