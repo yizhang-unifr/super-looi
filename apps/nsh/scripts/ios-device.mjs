@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 
@@ -5,16 +6,30 @@ import { resolve } from "node:path";
 export async function runIosDevice({ binary, app, entry, device, env, config, probe }) {
   const identity = config.IOS_SIGN_IDENTITY ?? process.env.IOS_SIGN_IDENTITY;
   const profile = config.IOS_PROVISIONING_PROFILE ?? process.env.IOS_PROVISIONING_PROFILE;
+  const bundleId = config.IOS_BUNDLE_ID?.trim() || process.env.IOS_BUNDLE_ID?.trim() || "";
   if (!identity || !profile) throw new Error("Set IOS_SIGN_IDENTITY and IOS_PROVISIONING_PROFILE in .env for iPhone device builds");
   const invoke = (command, args) => {
     const result = spawnSync(command, args, { cwd: app, env, stdio: "inherit" });
     if (result.status !== 0) throw new Error(`iPhone device command failed: ${command}`);
   };
   const out = resolve(app, ".nsh/ios-device");
-  invoke(binary, ["package", entry ?? app, "--target", "ios", "--out", out,
-    "--sign", identity, "--profile", resolve(profile)]);
+  const manifest = JSON.parse(readFileSync(resolve(app, "nsh.json"), "utf8"));
+  const effectiveBundleId = bundleId || manifest.id || "com.superlooi.app";
+  invoke(binary, [
+    "package",
+    entry ?? app,
+    "--target",
+    "ios",
+    "--out",
+    out,
+    ...(bundleId ? ["--id", bundleId] : []),
+    "--sign",
+    identity,
+    "--profile",
+    resolve(profile),
+  ]);
   invoke("xcrun", ["devicectl", "device", "install", "app", "--device", device, resolve(out, "Super LOOI.app")]);
-  const args = ["devicectl", "device", "process", "launch", "--device", device, "--terminate-existing", "--console", "com.superlooi.app"];
+  const args = ["devicectl", "device", "process", "launch", "--device", device, "--terminate-existing", "--console", effectiveBundleId];
   if (!probe) { invoke("xcrun", args); return; }
   await new Promise((resolve, reject) => {
     const child = spawn("xcrun", args, { cwd: app, env, stdio: ["ignore", "pipe", "pipe"] });

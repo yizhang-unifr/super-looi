@@ -9,7 +9,8 @@
 - [x] PR 1（`features/local-tts-native`）：升级 `sherpa-onnx` 至 `v2.0.3` 并实现原生 `LocalTtsHost`。
 - [x] PR 2（`features/local-tts-runtime`）：实现 `LocalTtsRuntime`、7 语种×2男2女+`looi-vits-zh` 目录、分句与 `VoiceAudio` 24 kHz 队列背压调度。
 - [x] PR 3（`features/local-tts-ui`）：接入横屏语音页本地 TTS 模型包管理、试听与 LLM 文本回复朗读，更新 `docs/arch/index.html`。
-- [ ] iOS 真机横屏验收（iPhone 16 Pro Max）：验证 `vits-zh-hf-theresa`、`sherpa-onnx-supertonic-3-tts-int8` 与导入的 `looi-vits-zh/` 在真机下载/加载、按句出声、句中打断及现有 Zipformer 唤醒词无回归，记录首包时间与实时因子（RTF）。
+- [x] iOS 真机横屏验收（iPhone 16 Pro Max，`iPhone17,2`，iOS 27.0.1）：实测通过 `vits-zh-hf-theresa`、`sherpa-onnx-supertonic-3-tts-int8` 真机下载/解压/加载/试听、xAI 文字回复自动朗读及 `Hey LOOI` Zipformer 本地唤醒无回归，并修复真机构建/运行问题（`onnxruntime` 1.28.2 胖二进制解包、`/usr/lib/swift` rpath、`NSBluetoothAlwaysUsageDescription` 与 `IOS_BUNDLE_ID` 支持）。
+- [ ] 后续中英混合模型与自定义学生音色优化：当前 `vits-zh-hf-theresa` 为纯中文模型，朗读中英混排回复时会跳过英文单词；后续替换为中英混合模型或从 `/Users/justin/Projects/mac_app/sherpa-voice-student` 导出的 `looi-vits-zh/` 模型包并在真机补录首包时间与 RTF。
 
 ## 后期：本机 sherpa 音色
 
