@@ -12,6 +12,7 @@ mod lan_room;
 mod application_lifecycle;
 #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
 mod linux_shell;
+mod local_asr;
 mod local_tts;
 mod login_browser;
 mod schedule_native;
@@ -20,6 +21,7 @@ use audio::VoiceAudio;
 use ble::LooiBle;
 use compat::NodeCompat;
 use credentials::CredentialVault;
+use local_asr::LocalAsrHost;
 use local_tts::LocalTtsHost;
 use login_browser::MiotLoginBrowser;
 use schedule_native::ScheduleHost;
@@ -56,6 +58,7 @@ fn native(registry: &mut Registry) {
         .class::<LooiBle>()
         .class::<MiotLoginBrowser>()
         .class::<UrlOpener>()
+        .class::<LocalAsrHost>()
         .class::<LocalTtsHost>()
         .class::<camera::XiaomiCameraHost>()
         .class::<device_camera::DeviceCameraHost>()
