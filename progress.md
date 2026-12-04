@@ -6,7 +6,10 @@
   - [x] 写入 `docs/plans/local-asr-voice-pipeline-plan.md`，更新 `progress.md` 与 `todo.md`。
   - [x] 实现 `apps/nsh/src/local_asr/`（`pack.rs` 双文件 SHA256 流式下载与 `.tar.bz2` 安全原子解压、`ffi.rs` v2.0.3 Silero VAD + SenseVoice 绑定、`local_asr.rs` `LocalAsrHost` 宿主注册与单测）。
   - [x] 完成独立子 agent review 并修复全部阻塞与并发/告警问题，提交 PR 验收。
-- [ ] Step 2 — PR 2：`LocalVoiceCascadeRuntime` 编排与 TDD Node 回归（分支 `features/local-voice-cascade-runtime`）。
+- [x] Step 2 — PR 2：`LocalVoiceCascadeRuntime` 编排与 TDD Node 回归（分支 `features/local-voice-cascade-runtime`）。
+  - [x] 实现 `apps/nsh/runtime/local-voice-cascade.ts`（`Hey LOOI` 唤醒待机 → Silero VAD 采集判停 → SenseVoice int8 转写 → 已配置 LLM 推理 → `LocalTtsRuntime` 播报 → 多轮续说 / 12 秒静默回待机、结构化错误保留、ASR 模型包下载管理）。
+  - [x] 导出至 `apps/nsh/scripts/build-runtime.ts`（同步 `.d.ts`）与 `apps/nsh/package.json`，编写 16 项 TDD Node 测试（`apps/nsh/tests/local-voice-cascade.node.ts`）。
+  - [x] 完成独立子 agent review 并修复全部 6 项阻断问题与 6 项非阻断建议（外部取消 TTS 防死锁、`start()` 取消在途 `startWake` 与共享 TTS、`interrupt()` 等待在途 SenseVoice 解码防 `ERR_LOCAL_ASR_BUSY` 及停流重启、`requestPermission` 异常捕获、`removeAsrPack` 取消待机准备、定时器句柄清理与幂等静音）。
 - [ ] Step 3 — PR 3：`local` 一等语音模式 UI、状态路由、无头 UI 回归、架构图同步与 iPhone 16 Pro Max 真机实测（分支 `features/local-voice-cascade-ui`）。
 
 ## iOS 本地 TTS 引擎闭环（2026-12-03）
