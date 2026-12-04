@@ -25,6 +25,7 @@
   },
   "ios": {
     "localNetworkUsageDescription": "连接同一网络中的米家摄像头，用于实时预览和按需查看画面。",
-    "cameraUsageDescription": "授权 LOOI 调用手机前／后置摄像头，为已启用的视觉与桌面交互插件提供本地实时感知。"
+    "cameraUsageDescription": "授权 LOOI 调用手机前／后置摄像头，为已启用的视觉与桌面交互插件提供本地实时感知。",
+    "bluetoothAlwaysUsageDescription": "授权 LOOI 通过蓝牙扫描并连接 LOOI 机器人底座，用于移动、云台俯仰与补光灯控制。"
   }
 }

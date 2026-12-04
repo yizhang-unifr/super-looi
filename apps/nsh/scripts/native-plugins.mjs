@@ -39,7 +39,20 @@ export function nativePluginEnvironment(buildVariables = {}, targets = {}) {
   const env = { ...process.env, ...buildVariables, LOOI_SHERPA_CACHE_DIR: sherpaCache, LOOI_LINUX_CACHE_DIR: linuxCache };
   if (env.JAVA_HOME)
     env.PATH = join(env.JAVA_HOME, "bin") + delimiter + env.PATH;
-  if (targets.ios) env.PATH = bin + delimiter + env.PATH;
+  if (targets.ios || targets.iosSimulator) {
+    env.PATH = bin + delimiter + env.PATH;
+    // Xcode 27+ iOS SDK links CoreMedia via @rpath/libswiftCoreMedia.dylib,
+    // which requires /usr/lib/swift in LC_RPATH on iOS devices and simulators.
+    const rpathFlag = "-Clink-arg=-Wl,-rpath,/usr/lib/swift";
+    for (const key of [
+      "CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS",
+      "CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS",
+    ]) {
+      if (!env[key]?.includes(rpathFlag)) {
+        env[key] = [env[key], rpathFlag].filter(Boolean).join(" ");
+      }
+    }
+  }
   if (targets.iosSimulator) {
     env.PATH = bin + delimiter + env.PATH;
     if (targets.iosDevelopment) {
@@ -175,6 +188,7 @@ export function patchIosApp(target) {
   cpSync(join(app,"native/licenses/xiaomi-camera"),join(target,"ThirdPartyLicenses/XiaomiCamera"),{recursive:true});
   run("plutil", ["-replace", "NSLocalNetworkUsageDescription", "-string", config.ios.localNetworkUsageDescription, plist]);
   run("plutil", ["-replace", "NSCameraUsageDescription", "-string", config.ios.cameraUsageDescription, plist]);
+  run("plutil", ["-replace", "NSBluetoothAlwaysUsageDescription", "-string", config.ios.bluetoothAlwaysUsageDescription, plist]);
   const orientations = [
     "UIInterfaceOrientationLandscapeLeft",
     "UIInterfaceOrientationLandscapeRight",

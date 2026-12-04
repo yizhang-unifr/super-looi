@@ -16,6 +16,11 @@
   - [x] 在 `apps/nsh/store.ts` 接入 `LocalTtsHost` + `LocalTtsRuntime`，与 `VoiceRuntime` 共享单一 `VoiceAudio` 并通过 `isLocalTtsActive()` 协调唤醒待机互斥与前台 LLM 文字回复朗读开关。
   - [x] 新增 `apps/nsh/ui/LocalTtsSection.tsx` 挂载至横屏 `VoiceSpaceView.tsx`，补齐中英 `i18n` 文案（模型包下载/进度/取消/删除/刷新、7 语种×2男2女+`looi-vits-zh` 槽位、自定义中文说话人编号、语速、试听、首包耗时/RTF 读数与结构化错误提示）。
   - [x] 在 `apps/nsh/tests/app_ui.rs` 新增横屏无头 UI 回归，并同步更新 `docs/arch/architecture.js` 与 `docs/arch/sources.js`。
+- [x] Step 4 — iPhone 16 Pro Max 真机横屏验收与真机修复（分支 `updates/local-tts-ios-device-verify`）。
+  - [x] 修复 `apps/nsh/scripts/prepare-sherpa-kws.mjs`：`onnxruntime-ios-static-xcframework-1.28.2` 的 `ios-arm64` 静态库外层含单架构 Mach-O universal 头，通过 `isArArchive()` 检测并自动 `xcrun lipo -thin arm64` 解包为标准 `ar` 归档。
+  - [x] 修复 `apps/nsh/scripts/native-plugins.mjs` 与 `apps/nsh/native/plugins.json`：为 Xcode 27+ iOS SDK 的 `@rpath/libswiftCoreMedia.dylib` 补充 `-Clink-arg=-Wl,-rpath,/usr/lib/swift`，并补齐 `NSBluetoothAlwaysUsageDescription` 消除真机 `CoreBluetooth` 隐私拦截崩溃。
+  - [x] 增强 `apps/nsh/scripts/ios-device.mjs`：支持从 `.env` 读取可选 `IOS_BUNDLE_ID` 并通过 `nsh package --id` 覆盖打包与 `devicectl` 启动的 Bundle ID（不修改工作区 `nsh.json`）。
+  - [x] iPhone 16 Pro Max（`iPhone17,2`，iOS 27.0.1，横屏）真机实测通过：`vits-zh-hf-theresa`、`sherpa-onnx-supertonic-3-tts-int8` 下载/解压/加载/试听、xAI 文字回复本地语音朗读，以及 `Hey LOOI` Zipformer 本地唤醒无回归；确认纯中文 Theresa 模型会跳过英文单词，后续替换为中英混合或蒸馏 `looi-vits-zh/` 模型包。
 
 ## 一等 xAI 品牌与 Grok Voice 接入（2026-12-03）
 

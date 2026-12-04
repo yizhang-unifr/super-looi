@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { closeSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -61,6 +61,43 @@ function elfAligned(path) {
     if (align < 16384) throw new Error(`Android PT_LOAD is not 16 KB aligned: ${path}`);
   }
 }
+function isArArchive(path) {
+  if (!existsSync(path)) return false;
+  const fd = openSync(path, "r");
+  try {
+    const header = Buffer.alloc(8);
+    const bytes = readSync(fd, header, 0, 8, 0);
+    return bytes === 8 && header.toString("ascii") === "!<arch>\n";
+  } finally {
+    closeSync(fd);
+  }
+}
+function ensureThinArchive(source, outputFile, arch, label) {
+  if (isArArchive(outputFile)) return;
+  const tempFile = `${outputFile}.tmp-${process.pid}`;
+  rmSync(tempFile, { force: true });
+  try {
+    if (isArArchive(source)) {
+      copyFileSync(source, tempFile);
+    } else {
+      const thin = spawnSync("xcrun", ["lipo", "-thin", arch, source, "-output", tempFile], { stdio: "inherit" });
+      if (thin.error) {
+        throw new Error(`Cannot prepare ${label} archive (lipo spawn failed): ${thin.error.message}`);
+      }
+      if (thin.status !== 0) {
+        const detail = thin.signal ? `signal ${thin.signal}` : `exit code ${thin.status}`;
+        throw new Error(`Cannot prepare ${label} archive (lipo -thin ${arch} failed with ${detail}): ${source}`);
+      }
+    }
+    if (!isArArchive(tempFile)) {
+      throw new Error(`Cannot prepare ${label} archive (output is not a valid ar archive): ${outputFile}`);
+    }
+    renameSync(tempFile, outputFile);
+  } catch (error) {
+    rmSync(tempFile, { force: true });
+    throw error;
+  }
+}
 export async function prepareSherpaKws(target = "all") {
   const needed =
     target === "all"
@@ -96,8 +133,7 @@ export async function prepareSherpaKws(target = "all") {
       ["libsherpa-onnx.a", join(cache, "ios/sherpa-onnx.xcframework/ios-arm64/SherpaOnnxC.framework/SherpaOnnxC")],
       ["libonnxruntime.a", join(cache, "iosOnnxruntime/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime")],
     ]) {
-      const outputFile = join(deviceOut, lib);
-      if (!existsSync(outputFile)) copyFileSync(source, outputFile);
+      ensureThinArchive(source, join(deviceOut, lib), "arm64", "arm64 iOS device");
     }
     for (const arch of ["arm64", "x86_64"]) {
       const output = join(cache, "ios/derived", `${arch}-sim`);
@@ -106,10 +142,7 @@ export async function prepareSherpaKws(target = "all") {
         ["libsherpa-onnx.a", join(cache, "ios/sherpa-onnx.xcframework/ios-arm64_x86_64-simulator/SherpaOnnxC.framework/SherpaOnnxC")],
         ["libonnxruntime.a", join(cache, "iosOnnxruntime/onnxruntime.xcframework/ios-arm64_x86_64-simulator/onnxruntime.framework/onnxruntime")],
       ]) {
-        const outputFile = join(output, lib);
-        if (existsSync(outputFile)) continue;
-        const thin = spawnSync("xcrun", ["lipo", "-thin", arch, source, "-output", outputFile], { stdio: "inherit" });
-        if (thin.status !== 0) throw new Error(`Cannot prepare ${arch} iOS simulator archive`);
+        ensureThinArchive(source, join(output, lib), arch, `${arch} iOS simulator`);
       }
     }
   }
