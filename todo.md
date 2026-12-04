@@ -2,6 +2,14 @@
 
 接续顺序、本轮已拍板的边界和计划文件清单见 [交接记录](docs/handoff-2026-12-01.md)。下一件代码是学术、金融、音乐四个 PR。
 
+## iOS 本地语音级联闭环（Hey LOOI → 本地 VAD+ASR → LLM → 本地 TTS）
+
+方案见 [iOS 本地语音级联闭环实施方案](docs/plans/local-asr-voice-pipeline-plan.md)。
+
+- [ ] PR 1（`features/local-asr-native`）：实现并注册原生 `LocalAsrHost`（Silero VAD + SenseVoice int8 下载校验解压、流式 VAD 与离线解码）。
+- [ ] PR 2（`features/local-voice-cascade-runtime`）：实现 `LocalVoiceCascadeRuntime` 与 TDD Node 回归测试。
+- [ ] PR 3（`features/local-voice-cascade-ui`）：在 `store.ts` 与 `VoiceSpaceView.tsx` 接入 `local` 一等语音模式、ASR 模型包管理 UI、横屏无头测试与架构图，并在 iPhone 16 Pro Max 真机横屏实测 `Hey LOOI → SenseVoice → xAI → 本地 TTS`。
+
 ## iOS 本地 TTS 引擎闭环
 
 方案见 [iOS 本地 TTS 引擎闭环实施方案](docs/plans/local-tts-engine-plan.md)。Grok Voice 暂缓；本地 LLM 后续单独接入且仅用于推理；自定义学生音色训练归属独立项目 `/Users/justin/Projects/mac_app/sherpa-voice-student`，App 只加载导出的 `looi-vits-zh/` 模型包。

@@ -1,3 +1,14 @@
+## iOS 本地语音级联闭环：Hey LOOI → 本地 VAD+ASR → LLM → 本地 TTS（2026-12-04）
+
+方案见 [local-asr-voice-pipeline-plan.md](docs/plans/local-asr-voice-pipeline-plan.md)。复用已链接的 `sherpa-onnx` v2.0.3 与现有 `VoiceAudio`，零新增原生依赖。
+
+- [x] Step 1 — PR 1：原生 `LocalAsrHost`（Silero VAD + SenseVoice int8，分支 `features/local-asr-native`）。
+  - [x] 写入 `docs/plans/local-asr-voice-pipeline-plan.md`，更新 `progress.md` 与 `todo.md`。
+  - [x] 实现 `apps/nsh/src/local_asr/`（`pack.rs` 双文件 SHA256 流式下载与 `.tar.bz2` 安全原子解压、`ffi.rs` v2.0.3 Silero VAD + SenseVoice 绑定、`local_asr.rs` `LocalAsrHost` 宿主注册与单测）。
+  - [x] 完成独立子 agent review 并修复全部阻塞与并发/告警问题，提交 PR 验收。
+- [ ] Step 2 — PR 2：`LocalVoiceCascadeRuntime` 编排与 TDD Node 回归（分支 `features/local-voice-cascade-runtime`）。
+- [ ] Step 3 — PR 3：`local` 一等语音模式 UI、状态路由、无头 UI 回归、架构图同步与 iPhone 16 Pro Max 真机实测（分支 `features/local-voice-cascade-ui`）。
+
 ## iOS 本地 TTS 引擎闭环（2026-12-03）
 
 方案见 [local-tts-engine-plan.md](docs/plans/local-tts-engine-plan.md)。Grok Voice 暂缓；本地 LLM 后续单独接入且仅用于推理；学生音色训练归属 `/Users/justin/Projects/mac_app/sherpa-voice-student`。
