@@ -156,10 +156,19 @@ export class VoiceRuntime {
     return this.cascadedModelsCache?.sensevoice.state === "ready";
   }
 
-  configuration(): VoiceConfigurationSnapshot {
-    return this.credentials.configuration(this.providerId, {
+  private isLocalTtsReady(): boolean {
+    return Boolean(this.options.localTts?.()?.isReady());
+  }
+
+  private readinessOptions() {
+    return {
       isLocalAsrReady: this.isLocalAsrReady(),
-    });
+      isLocalTtsReady: this.isLocalTtsReady(),
+    };
+  }
+
+  configuration(): VoiceConfigurationSnapshot {
+    return this.credentials.configuration(this.providerId, this.readinessOptions());
   }
 
   cascadedConfig(): CascadedVoiceConfig {
@@ -280,7 +289,7 @@ export class VoiceRuntime {
     this.stop();
     if (
       this.state.wakeEnabled &&
-      this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() })
+      this.credentials.isProviderReady(this.providerId, this.readinessOptions())
     ) {
       void this.enterStandby();
     }
@@ -345,7 +354,7 @@ export class VoiceRuntime {
     if (
       enabled &&
       options.autoStandby !== false &&
-      this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() }) &&
+      this.credentials.isProviderReady(this.providerId, this.readinessOptions()) &&
       ["idle", "error", "permission"].includes(this.state.phase)
     ) {
       void this.enterStandby();
@@ -454,7 +463,7 @@ export class VoiceRuntime {
     const reason = this.closed ? "voice_closed"
       : permission !== "granted" ? `microphone_permission_${permission}`
       : this.session?.sessionPurpose === "preview" ? "voice_preview_active"
-      : !this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() }) ? "voice_provider_unconfigured"
+      : !this.credentials.isProviderReady(this.providerId, this.readinessOptions()) ? "voice_provider_unconfigured"
       : undefined;
     if (reason) {
       if (onTranscript) throw Object.assign(new Error(reason), { stage: "voice.listen", code: reason });
@@ -534,7 +543,7 @@ export class VoiceRuntime {
 
     const mutedBroadcast = options.capturePolicy === "muted_broadcast";
     if (!this.session || this.session.sessionPurpose !== "conversation" || this.session.isDisposed) {
-      if (!this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() })) {
+      if (!this.credentials.isProviderReady(this.providerId, this.readinessOptions())) {
         return { completed: false, interruptedReason: "voice_provider_unconfigured" };
       }
       if (this.options.audio.status().permission !== "granted") {
@@ -636,7 +645,7 @@ export class VoiceRuntime {
       this.closed ||
       this.options.canAutoStandby?.() === false ||
       this.state.wakeNeedsConfiguration ||
-      !this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() }) ||
+      !this.credentials.isProviderReady(this.providerId, this.readinessOptions()) ||
       !this.state.wakeEnabled
     ) {
       return;
@@ -847,6 +856,7 @@ export class VoiceRuntime {
           credentials: this.credentials,
           vault: this.options.vault,
           llmModelManager: this.options.llmModelManager?.(),
+          localTts: this.options.localTts?.(),
           cascadedModelsDir: this.options.cascadedModelsDir,
           onStatePatch: (patch) => {
             if (this.session === session) {
@@ -938,6 +948,7 @@ export class VoiceRuntime {
           credentials: this.credentials,
           vault: this.options.vault,
           llmModelManager: this.options.llmModelManager?.(),
+          localTts: this.options.localTts?.(),
           cascadedModelsDir: this.options.cascadedModelsDir,
           initialLanguage,
           audio: this.createCascadedAudioObserver(this.options.audio),

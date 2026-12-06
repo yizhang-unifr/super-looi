@@ -1882,6 +1882,7 @@ export function createAppStore() {
         schedule: () => runtime?.schedule.voiceSchedule(),
         openUrl: openExternalUrl,
         yahooStream: () => runtime?.voiceYahooStream(),
+        localTts: () => localTts?.asCascadedTtsPort(),
         isQuietHoursNow: () => Boolean(runtime?.schedule.isQuietHoursNow()),
         onConversationActivity: () => opened.agent.touchVoiceConversation(),
         onSessionEnd: stopVoiceSessionMotion,

@@ -1,3 +1,4 @@
+import { localTtsVoiceById } from "../generated/looi-runtime.js";
 import { MINIMAX_TTS_VOICES } from "../runtime/voice/minimax-voices";
 import { t, translateMessage } from "../i18n";
 import { nativeErrorReason, uiMessage } from "../runtime/messages";
@@ -23,9 +24,10 @@ const MIMO_PROVIDER_IDS = new Set([
 
 const TTS_SOURCES: ReadonlyArray<{
   id: CascadedTtsSource;
-  labelKey: "cascadedTtsAuto" | "cascadedTtsMimo" | "cascadedTtsMinimax" | "cascadedTtsOpenai" | "cascadedTtsCustom" | "cascadedTtsSystem";
+  labelKey: "cascadedTtsAuto" | "cascadedTtsLocal" | "cascadedTtsMimo" | "cascadedTtsMinimax" | "cascadedTtsOpenai" | "cascadedTtsCustom" | "cascadedTtsSystem";
 }> = [
   { id: "auto", labelKey: "cascadedTtsAuto" },
+  { id: "local", labelKey: "cascadedTtsLocal" },
   { id: "mimo", labelKey: "cascadedTtsMimo" },
   { id: "minimax", labelKey: "cascadedTtsMinimax" },
   { id: "openai", labelKey: "cascadedTtsOpenai" },
@@ -63,21 +65,29 @@ export function CascadedTtsSlot(props: {
     (brand) => brand.brandId === "minimax" && brand.channels.some((channel) => channel.hasApiKey),
   );
   const hasOpenAiKey = () => props.store.isVoiceProviderConfigured("openai");
+  const hasLocalTtsReady = () => {
+    const snap = props.store.localTtsState();
+    if (!snap.supported) return false;
+    const voice = localTtsVoiceById(snap.preferences.voiceId);
+    const pack = voice ? snap.packs.find((p) => p.id === voice.packId) : undefined;
+    return Boolean(pack?.installed && pack.complete && !pack.manifestError);
+  };
 
-  const resolvedAutoTtsChannel = (): "mimo" | "minimax" | "openai" | "custom" | "system" => {
+  const resolvedAutoTtsChannel = (): "local" | "mimo" | "minimax" | "openai" | "custom" | "system" => {
     if (hasMimoKey()) return "mimo";
     if (hasOpenAiKey()) return "openai";
     if (hasMinimaxKey()) return "minimax";
     if (cfg().ttsCustomBaseUrl.trim()) return "custom";
+    if (hasLocalTtsReady()) return "local";
     return "system";
   };
 
-  const effectiveTtsChannel = (): "mimo" | "minimax" | "openai" | "custom" | "system" => {
+  const effectiveTtsChannel = (): "local" | "mimo" | "minimax" | "openai" | "custom" | "system" => {
     const source = cfg().ttsSource;
     return source === "auto" ? resolvedAutoTtsChannel() : source;
   };
 
-  const defaultVoiceForChannel = (ch: "mimo" | "minimax" | "openai" | "custom" | "system"): string => {
+  const defaultVoiceForChannel = (ch: "local" | "mimo" | "minimax" | "openai" | "custom" | "system"): string => {
     if (ch === "minimax") return MINIMAX_TTS_VOICES[0].id;
     if (ch === "mimo") return MIMO_TTS_DEFAULT_VOICE_ID;
     if (ch === "openai" || ch === "custom") return OPENAI_TTS_DEFAULT_VOICE_ID;
@@ -86,12 +96,12 @@ export function CascadedTtsSlot(props: {
 
   const presetChannel = (): "mimo" | "minimax" | "openai" | "custom" => {
     const ch = effectiveTtsChannel();
-    return ch === "system" ? "custom" : ch;
+    return ch === "system" || ch === "local" ? "custom" : ch;
   };
 
   const isPresetForOtherChannel = (voiceId: string): boolean => {
     const trimmed = voiceId.trim();
-    if (!trimmed || effectiveTtsChannel() === "custom") return false;
+    if (!trimmed || effectiveTtsChannel() === "custom" || effectiveTtsChannel() === "local") return false;
     return !voicePresetForProvider("cascaded", trimmed, presetChannel()) && Boolean(voicePresetForProvider("cascaded", trimmed));
   };
 
@@ -100,6 +110,8 @@ export function CascadedTtsSlot(props: {
       case "auto":
       case "system":
         return true;
+      case "local":
+        return hasLocalTtsReady();
       case "minimax":
         return hasMinimaxKey();
       case "mimo":
@@ -116,6 +128,7 @@ export function CascadedTtsSlot(props: {
     const currentVoiceId = cfg().ttsVoiceId.trim();
     const keepVoice =
       nextChannel !== "system" &&
+      nextChannel !== "local" &&
       Boolean(currentVoiceId) &&
       (nextChannel === "custom" || Boolean(voicePresetForProvider("cascaded", currentVoiceId, nextChannel)));
     editingVoice.set(false);
@@ -201,6 +214,12 @@ export function CascadedTtsSlot(props: {
       <If when={effectiveTtsChannel() === "system"}>
         <Text class="text-muted-foreground text-xs">{t("cascadedTtsSystemHint")}</Text>
       </If>
+      <If when={effectiveTtsChannel() === "local" && hasLocalTtsReady()}>
+        <Text class="text-muted-foreground text-xs">{t("cascadedTtsLocalReadyHint")}</Text>
+      </If>
+      <If when={cfg().ttsSource === "local" && !hasLocalTtsReady()}>
+        <Text class="text-warning text-xs">{t("cascadedTtsLocalNotReadyHint")}</Text>
+      </If>
       <If when={cfg().ttsSource === "mimo" && !hasMimoKey()}>
         <Text class="text-warning text-xs">{t("cascadedTtsMissingMimoKey")}</Text>
       </If>
@@ -276,7 +295,7 @@ export function CascadedTtsSlot(props: {
       </If>
 
       <View class="flex-row items-center gap-2">
-        <If when={effectiveTtsChannel() !== "system"}>
+        <If when={effectiveTtsChannel() !== "system" && effectiveTtsChannel() !== "local"}>
           <View class="flex-1 min-w-0">
             <SelectField
               accessibilityLabel={t("voiceOutputVoice")}
@@ -334,7 +353,7 @@ export function CascadedTtsSlot(props: {
         </Button>
       </View>
 
-      <If when={editingVoice() && effectiveTtsChannel() !== "system"}>
+      <If when={editingVoice() && effectiveTtsChannel() !== "system" && effectiveTtsChannel() !== "local"}>
         <View class="flex-row items-center gap-2 pt-1">
           <Input
             testID="voice-id"

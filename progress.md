@@ -7,7 +7,7 @@
 - [x] Step 1 — 合并 `upstream/main`（`b79fe00`）并解决全部 26 个文本冲突（按决策 D1=B 移除冗余 `local_asr*` / `local-voice-cascade*`，保留 `LocalTtsHost` / `LocalTtsRuntime` / `LocalTtsSection` 与 `ci.yml`）。
 - [x] Step 2 — 解决语音工具（`arxiv_search` / `yahoo_quote` / `open_deezer` / `yahoo_stream`）、`marketNote`、`local_tts` 重采样、xAI OAuth 文案、架构图（`docs/arch/sources.js`）与无头 UI 测试语义冲突。
 - [x] Step 3 — 全量验证通过（`oxlint` 0 告警、7 个 workspace packages + `apps/nsh` runtime typecheck、`nsh.ts check`、`local_tts` / `voice-cascaded` / `voice-runtime` / 工具 Node 测试、Rust `local_tts` 与 `voice_failure_ui` / `app_ui` / `home_grid` 无头测试）。
-- [ ] Step 4 — 将 `LocalTtsRuntime` 接入上游 `cascaded` 级联语音的 `local` TTS 渠道并补齐单测与 UI。
+- [x] Step 4 — 将 `LocalTtsRuntime` 接入上游 `cascaded` 级联语音的 `local` TTS 渠道并补齐单测与 UI。
 - [ ] Step 5 — 派发独立 `research` 子代理完成代码审查并推送 PR。
 
 ## 邮件连接器插件（mail：Google Gmail OAuth + 自定义 IMAP/SMTP + himalaya CLI）

@@ -170,6 +170,7 @@ export interface VoiceRuntimeOptions {
   schedule?: () => import("./tools/schedule.js").VoiceSchedule | undefined;
   openUrl?: (url: string) => Promise<OpenUrlResult>;
   yahooStream?: () => YahooStreamController | undefined;
+  localTts?: () => import("./cascaded/tts.js").CascadedLocalTtsPort | undefined;
   isQuietHoursNow?: () => boolean;
   vault: Vault;
   /** Shared logical conversation used by the backend task runtime. */

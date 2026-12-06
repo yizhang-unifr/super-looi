@@ -22,6 +22,7 @@ export interface CascadedVoiceSessionOptions {
   readonly credentials: VoiceCredentialStore;
   readonly vault: Vault;
   readonly llmModelManager?: LlmModelManager;
+  readonly localTts?: import("./tts.js").CascadedLocalTtsPort;
   readonly cascadedModelsDir?: string;
   readonly initialLanguage: ConversationLanguage;
   readonly initialContextNote?: string;

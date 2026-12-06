@@ -518,3 +518,91 @@ test("VoiceAudio class this-binding, local ASR standby gating, cross-channel voi
   assert.equal(runtime.snapshot().phase, "idle");
   runtime.close();
 });
+
+test("TtsBackend local offline TTS channel supports auto fallback, PCM24k streaming, abort, and unconfigured errors", async () => {
+  const vault = makeVault();
+  const store = new VoiceCredentialStore(vault);
+  const harness = makeAudioHarness();
+  let localReady = false;
+  const synthesized: string[] = [];
+  const samplePcm = new Uint8Array(4800).fill(7);
+
+  const localTts = {
+    isReady: () => localReady,
+    async synthesizePcm24k(text: string, opts: { readonly lang?: string; readonly signal: AbortSignal }) {
+      synthesized.push(text);
+      if (opts.signal.aborted) return { ok: false as const, cancelled: true };
+      if (text === "FAIL_SYNTH") {
+        return {
+          ok: false as const,
+          cancelled: false,
+          failure: { stage: "local_tts.engine.synthesize", code: "ERR_SYNTH_BOOM", reason: "mock synth failure" },
+        };
+      }
+      return { ok: true as const, pcm24k: samplePcm };
+    },
+  };
+
+  // 1. Explicit local when not ready throws ERR_LOCAL_TTS_UNCONFIGURED.
+  const ttsExplicit = new TtsBackend({
+    audio: harness.audio,
+    vault,
+    credentials: store,
+    config: () => ({ ...store.cascadedConfig, ttsSource: "local" }),
+    localTts,
+  });
+  assert.throws(
+    () => ttsExplicit.resolveTarget(),
+    (error: unknown) => error instanceof CascadedStageError && error.stage === "tts.local" && error.code === "ERR_LOCAL_TTS_UNCONFIGURED",
+  );
+
+  // 2. Auto falls back to system when local is not ready, and upgrades to local once ready.
+  const ttsAuto = new TtsBackend({
+    audio: harness.audio,
+    vault,
+    credentials: store,
+    config: () => ({ ...store.cascadedConfig, ttsSource: "auto" }),
+    localTts,
+  });
+  assert.equal(ttsAuto.resolveTarget().channel, "system");
+  localReady = true;
+  const resolved = ttsAuto.resolveTarget();
+  assert.equal(resolved.channel, "local");
+  assert.equal(resolved.stage, "tts.local");
+  assert.equal(resolved.canDuck, true);
+
+  // 3. Streams 24 kHz PCM into onPcmChunk.
+  const chunks: Uint8Array[] = [];
+  await ttsAuto.synthesizeChunk("你好世界", resolved, {
+    lang: "zh-CN",
+    signal: new AbortController().signal,
+    onPcmChunk: (pcm) => chunks.push(pcm),
+  });
+  assert.deepEqual(synthesized, ["你好世界"]);
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0]?.byteLength, samplePcm.byteLength);
+
+  // 4. Structured failure propagates exact code and reason.
+  await assert.rejects(
+    () =>
+      ttsAuto.synthesizeChunk("FAIL_SYNTH", resolved, {
+        lang: "zh-CN",
+        signal: new AbortController().signal,
+        onPcmChunk: () => {},
+      }),
+    (error: unknown) => error instanceof CascadedStageError && error.stage === "tts.local" && error.code === "ERR_SYNTH_BOOM",
+  );
+
+  // 5. Aborted signal rejects with ERR_TTS_ABORTED.
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () =>
+      ttsAuto.synthesizeChunk("被打断", resolved, {
+        lang: "zh-CN",
+        signal: ac.signal,
+        onPcmChunk: () => {},
+      }),
+    (error: unknown) => error instanceof CascadedStageError && error.stage === "tts.local" && error.code === "ERR_TTS_ABORTED",
+  );
+});
