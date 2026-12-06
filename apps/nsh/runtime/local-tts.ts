@@ -582,6 +582,7 @@ export class LocalTtsRuntime {
   private ownsAudio = false;
   private loadingPackId: string | null = null;
   private activeDownloadCalls = 0;
+  private activeCascadedSynth = 0;
   private disposed = false;
   private downloadPollTimer?: ReturnType<typeof setInterval>;
   private cascadedSynthQueue: Promise<unknown> = Promise.resolve();
@@ -771,7 +772,7 @@ export class LocalTtsRuntime {
 
   stop(): void {
     const hadPlayback = this.ownsAudio || this.phase === "speaking";
-    const hadActivity = hadPlayback || this.phase === "loading";
+    const hadActivity = hadPlayback || this.phase === "loading" || this.activeCascadedSynth > 0;
     this.generation += 1;
     this.loadingPackId = null;
     if (hadActivity) {
@@ -907,6 +908,7 @@ export class LocalTtsRuntime {
           }
         }
         this.model = this.host.modelStatus();
+        this.emit();
         if (this.disposed || options.signal?.aborted) {
           return { ok: false, cancelled: true };
         }
@@ -934,6 +936,7 @@ export class LocalTtsRuntime {
         this.host.cancel();
       };
       options.signal?.addEventListener("abort", onAbort, { once: true });
+      this.activeCascadedSynth += 1;
       try {
         const synthRes = await this.host.synthesize(
           trimmed,
@@ -957,6 +960,7 @@ export class LocalTtsRuntime {
         }
         return { ok: true, pcm24k: synthRes.pcm24k };
       } finally {
+        this.activeCascadedSynth = Math.max(0, this.activeCascadedSynth - 1);
         options.signal?.removeEventListener("abort", onAbort);
       }
     };
@@ -966,7 +970,11 @@ export class LocalTtsRuntime {
     return next;
   }
 
-  /** Adapts this runtime as a CascadedLocalTtsPort for CascadedVoiceSession. */
+  /**
+   * Adapts this runtime as a CascadedLocalTtsPort for CascadedVoiceSession.
+   * Intentionally uses the user's configured local voice pack rather than `opts.lang`
+   * so cascaded synthesis never attempts to load an uninstalled language pack.
+   */
   asCascadedTtsPort() {
     return {
       isReady: () => this.isReadyForSynthesis(),
@@ -1083,6 +1091,21 @@ export class LocalTtsRuntime {
         effectiveSid = packStatus.manifestSid;
       }
 
+      // Preempt any active voice session before loading/switching the single resident TTS model.
+      try {
+        this.beforeStartAudio?.();
+      } catch (cause) {
+        return this.failSpeak(
+          myGen,
+          {
+            stage: "local_tts.playback.start",
+            code: "ERR_LOCAL_TTS_AUDIO_START",
+            reason: cause instanceof Error ? cause.message : String(cause),
+          },
+          touchedAudio,
+        );
+      }
+
       if (!this.model.loaded || this.model.packId !== voice.packId) {
         this.phase = "loading";
         this.loadingPackId = voice.packId;
@@ -1122,7 +1145,6 @@ export class LocalTtsRuntime {
       // Ensure shared VoiceAudio is running in playback-only mode without opening microphone.
       // Always retry `start(false)` when not `"running"` so a prior transient error can recover.
       try {
-        this.beforeStartAudio?.();
         const audioStatus = this.audio.status();
         if (audioStatus.state !== "running") {
           this.audio.start(false);

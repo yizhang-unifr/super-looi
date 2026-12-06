@@ -314,19 +314,33 @@ export class TtsBackend {
         code: "ERR_LOCAL_TTS_UNAVAILABLE",
       });
     }
-    const res = await this.options.localTts.synthesizePcm24k(text, {
-      lang: options.lang,
-      signal: options.signal,
-    });
+    let res: Awaited<ReturnType<CascadedLocalTtsPort["synthesizePcm24k"]>>;
+    try {
+      res = await this.options.localTts.synthesizePcm24k(text, {
+        lang: options.lang,
+        signal: options.signal,
+      });
+    } catch (error) {
+      if (error instanceof CascadedStageError) throw error;
+      if (isAbortError(error) || options.signal.aborted) {
+        throw new CascadedStageError(target.stage, "TTS aborted", { code: "ERR_TTS_ABORTED", cause: error });
+      }
+      const code = error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : "ERR_LOCAL_TTS_SYNTH_FAILED";
+      const message = error instanceof Error ? error.message : String(error);
+      throw new CascadedStageError(target.stage, this.redact(message), { code, cause: error });
+    }
     if (options.signal.aborted || (!res.ok && res.cancelled)) {
       throw new CascadedStageError(target.stage, "TTS aborted", { code: "ERR_TTS_ABORTED" });
     }
     if (!res.ok) {
-      throw new CascadedStageError(
-        target.stage,
-        this.redact(res.failure?.reason || "Local offline TTS synthesis failed"),
-        { code: res.failure?.code || "ERR_LOCAL_TTS_SYNTH_FAILED" },
-      );
+      const stagePrefix = res.failure?.stage ? `[${res.failure.stage}] ` : "";
+      const detail = `${stagePrefix}${res.failure?.reason || "Local offline TTS synthesis failed"}`;
+      throw new CascadedStageError(target.stage, this.redact(detail), {
+        code: res.failure?.code || "ERR_LOCAL_TTS_SYNTH_FAILED",
+        cause: res.failure,
+      });
     }
     if (res.pcm24k.length > 0) {
       options.onPcmChunk(res.pcm24k);

@@ -589,6 +589,14 @@ export function createAppStore() {
   const localTtsActiveCallIds = new Set<number>();
   let localTts: LocalTtsRuntime | undefined;
   let localTtsPendingPatch: Partial<LocalTtsPreferences> | null = null;
+  let lastLocalTtsReady = false;
+  const syncLocalTtsReadiness = () => {
+    const nowReady = Boolean(localTts?.isReadyForSynthesis());
+    if (nowReady === lastLocalTtsReady) return;
+    lastLocalTtsReady = nowReady;
+    const refreshed = voice?.refreshCredentials(canAutoStandby());
+    if (refreshed) syncVoiceConfig(refreshed);
+  };
   const isLocalTtsActive = () =>
     localTtsBusy() ||
     localTtsState().phase === "loading" ||
@@ -1930,7 +1938,9 @@ export function createAppStore() {
             },
           },
           onState: (snap) => {
-            if (alive) localTtsState.set(snap);
+            if (!alive) return;
+            localTtsState.set(snap);
+            syncLocalTtsReadiness();
           },
           beforeStartAudio: () => {
             voice?.stopIdleCue();
@@ -1948,6 +1958,7 @@ export function createAppStore() {
           localTtsPendingPatch = null;
         }
         localTtsState.set(localTtsRuntime.snapshot());
+        lastLocalTtsReady = localTtsRuntime.isReadyForSynthesis();
       } catch (cause) {
         const reason = cause instanceof Error ? cause.message : String(cause);
         localTtsState.update((prev) => ({
