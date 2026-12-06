@@ -1,20 +1,24 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadBuildVariables } from "./build-env.mjs";
 
 const app = resolve(import.meta.dirname, "..");
 export const linuxLock = JSON.parse(readFileSync(join(app, "native/linux/sources.lock.json"), "utf8"));
-export const linuxCache = join(homedir(), "Library/Caches/super-looi-linux");
-const codexDirectory = join(linuxCache, "codex", linuxLock.codex.version);
-export const codexBinary = join(codexDirectory, "package/vendor", linuxLock.codex.target, "bin/codex");
-export const codexCodeModeBinary = join(codexDirectory, "package/vendor", linuxLock.codex.target, "bin/codex-code-mode-host");
+export const linuxCache = join(homedir(), "Library/Caches/super-looi-debian");
+const rootfsBuilder = join(app, "scripts/debian-rootfs.py");
+const rootfsKey = createHash("sha256").update(readFileSync(rootfsBuilder))
+  .update(linuxLock.debian.sha256).update(linuxLock.caCertificates.sha256)
+  .update(JSON.stringify(linuxLock.packages ?? [])).digest("hex").slice(0, 16);
+export const linuxRootfs = join(linuxCache, `debian-${rootfsKey}.tar.gz`);
+export const iosRootfs = join(linuxCache, `ios/debian-${rootfsKey}.tar.gz`);
 const upstream = join(linuxCache, "openminis");
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { stdio: "inherit", ...options });
-  if (result.status !== 0) throw new Error(`Linux Shell preparation failed: ${command}`);
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Linux Shell preparation failed: ${command} ${args.join(" ")} (${result.signal ?? result.status})`);
 }
 async function download(url, path, sha) {
   if (!existsSync(path)) run("curl", ["-fLsS", url, "-o", path]);
@@ -55,15 +59,8 @@ export async function prepareLinuxShell(target, buildEnvironment = process.env) 
     run("git", ["submodule", "update", "--init", `deps/${name}`], { cwd: upstream });
     if (rev(join(upstream, "deps", name)) !== linuxLock[name]) throw new Error(`${name} revision mismatch`);
   }
-  await download(linuxLock.alpine.url, join(linuxCache, "alpine-minirootfs.tar.gz"), linuxLock.alpine.sha256);
-  mkdirSync(codexDirectory, { recursive: true });
-  const codexArchive = join(codexDirectory, "linux-arm64.tgz");
-  await download(linuxLock.codex.url, codexArchive, linuxLock.codex.sha256);
-  if (!existsSync(codexBinary) || !existsSync(codexCodeModeBinary)) {
-    run("tar", ["-xzf", codexArchive, "-C", codexDirectory, ...["codex", "codex-code-mode-host"].map(name => `package/vendor/${linuxLock.codex.target}/bin/${name}`)]);
-  }
-  chmodSync(codexBinary, 0o755);
-  chmodSync(codexCodeModeBinary, 0o755);
+  if (!existsSync(linuxRootfs)) run("python3", [rootfsBuilder, linuxCache, linuxRootfs]);
+  mkdirSync(join(app, ".nsh/linux"), { recursive: true });
   if (android) {
     const destination = join(linuxCache, "android/jniLibs/arm64-v8a");
     mkdirSync(destination, { recursive: true });
@@ -85,14 +82,10 @@ export async function prepareLinuxShell(target, buildEnvironment = process.env) 
     await download(`https://raw.githubusercontent.com/OpenMinis/OpenMinis/${linuxLock.openminis}/${linuxLock.loader.path}`, loader, linuxLock.loader.sha256);
     checkElfAlignment(proot);
     checkElfAlignment(loader);
-    copyFileSync(codexBinary, join(destination, "liblooi-codex.so"));
-    checkElfAlignment(join(destination, "liblooi-codex.so"));
-    copyFileSync(codexCodeModeBinary, join(destination, "liblooi-codex-code-mode-host.so"));
-    checkElfAlignment(join(destination, "liblooi-codex-code-mode-host.so"));
   }
   if (ios) {
     const ish = join(upstream, "deps/ish");
-    for (const name of ["ish-app-process-lifetime.patch", "ish-arm64-halfword-lanes.patch", "ish-parent-death-signal.patch"]) {
+    for (const name of ["ish-app-process-lifetime.patch", "ish-arm64-halfword-lanes.patch", "ish-arm64-smov.patch", "ish-parent-death-signal.patch", "ish-debian-network.patch", "ish-fakefsify-utf8.patch"]) {
       const patch = join(app, "native/linux", name);
       const alreadyApplied = spawnSync("git", ["apply", "--reverse", "--check", patch], { cwd: ish, stdio: "ignore" }).status === 0;
       if (!alreadyApplied) run("git", ["apply", patch], { cwd: ish });
@@ -106,11 +99,17 @@ export async function prepareLinuxShell(target, buildEnvironment = process.env) 
     if (!existsSync(join(ish, "build-native/build.ninja")))
       run("meson", ["setup", "build-native", "--buildtype=release", "-Dlog=", "-Dkernel=ish", "-Dengine=asbestos", "-Dguest_arch=arm64"], { cwd: ish, env });
     run("ninja", ["-C", "build-native", "tools/fakefsify"], { cwd: ish, env });
-    const root = join(linuxCache, "ios/rootfs");
     mkdirSync(join(linuxCache, "ios"), { recursive: true });
-    if (!existsSync(join(linuxCache, "ios/rootfs.tar.gz"))) {
-      run(join(ish, "build-native/tools/fakefsify"), [join(linuxCache, "alpine-minirootfs.tar.gz"), root]);
-      run("tar", ["-czf", join(linuxCache, "ios/rootfs.tar.gz"), "-C", root, "."]);
+    if (!existsSync(iosRootfs)) {
+      const stage = mkdtempSync(join(linuxCache, "ios/stage-"));
+      try {
+        const root = join(stage, "root");
+        run(join(ish, "build-native/tools/fakefsify"), [linuxRootfs, root]);
+        run("tar", ["-czf", join(stage, "root.tar.gz"), "-C", root, "."]);
+        renameSync(join(stage, "root.tar.gz"), iosRootfs);
+      } finally {
+        rmSync(stage, { recursive: true, force: true });
+      }
     }
   }
   return linuxCache;

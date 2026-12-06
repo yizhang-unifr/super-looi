@@ -4,6 +4,9 @@ import type {
   Dispose,
   EffectScope,
   PluginAiCapability,
+  PluginBackgroundTaskOptions,
+  PluginBackgroundTaskResult,
+  PluginLlmCompleteRequest,
   PluginManifest,
   PluginPermission,
   PluginTaskContext,
@@ -17,6 +20,7 @@ export const VOICE_WATERFALL_BUDGET_MS = 80;
 export const TASK_WATERFALL_BUDGET_MS = 1500;
 
 export interface DualLoopAiBusBridge {
+  decide?: (pluginId: string, request: Parameters<PluginAiCapability["decide"]>[0]) => ReturnType<PluginAiCapability["decide"]>;
   speak?: (options: {
     pluginId: string;
     spokenText: string;
@@ -24,15 +28,24 @@ export interface DualLoopAiBusBridge {
     delivery: "when_idle" | "interrupt";
     capturePolicy?: "duplex" | "muted_broadcast";
     verbatim?: boolean;
+    respectQuietHours?: boolean;
     holdAliveMs?: number;
     closeToStandbyOnComplete?: boolean;
     signal?: AbortSignal;
   }) => Promise<{ readonly completed: boolean; readonly interruptedReason?: string }>;
-  listenUntil?: (deadlineMs: number, signal: AbortSignal) => Promise<void>;
+  prepareBroadcast?: (pluginId: string) => Promise<void>;
+  releaseBroadcast?: (pluginId: string) => void;
+  listenUntil?: (deadlineMs: number, signal: AbortSignal, onTranscript?: (text: string) => boolean, pluginId?: string) => Promise<void>;
+  isQuietHoursNow?: () => boolean;
+  complete?: (options: {
+    pluginId: string;
+    request: PluginLlmCompleteRequest;
+  }) => Promise<{ readonly text: string }>;
   runBackgroundTask?: (options: {
     pluginId: string;
     prompt: string;
-  }) => Promise<{ readonly taskId: string; readonly answer: string }>;
+    options?: PluginBackgroundTaskOptions;
+  }) => Promise<PluginBackgroundTaskResult>;
   onVoiceContextUpdated?: (summaryPrompt: string) => void;
   onVoiceToolsUpdated?: () => void;
 }
@@ -67,13 +80,7 @@ interface RegisteredUserGuard {
 
 interface RegisteredToolGuard {
   readonly pluginId: string;
-  readonly fn: (call: {
-    channel: "voice" | "task";
-    toolName: string;
-    approvalMode: string;
-    arguments: Record<string, unknown>;
-    scheduleExecutionPolicy?: "check_only" | "authorized_action";
-  }) => Promise<ToolCallBailResult> | ToolCallBailResult;
+  readonly fn: Parameters<PluginAiCapability["interceptToolCall"]>[0];
 }
 
 interface RegisteredContribution {
@@ -221,6 +228,7 @@ export class DualLoopAiBus {
    */
   async evaluateToolCall(call: {
     channel: "voice" | "task";
+    sessionId?: string;
     toolName: string;
     approvalMode: string;
     arguments: Record<string, unknown>;
@@ -557,6 +565,9 @@ export class DualLoopAiBus {
           delivery: options.delivery ?? "when_idle",
           ...(options.capturePolicy !== undefined ? { capturePolicy: options.capturePolicy } : {}),
           ...(options.verbatim !== undefined ? { verbatim: options.verbatim } : {}),
+          ...(options.respectQuietHours !== undefined
+            ? { respectQuietHours: options.respectQuietHours }
+            : {}),
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.holdAliveMs !== undefined ? { holdAliveMs: options.holdAliveMs } : {}),
           ...(options.closeToStandbyOnComplete !== undefined
@@ -565,14 +576,63 @@ export class DualLoopAiBus {
         });
       },
 
-      listenUntil: async (deadlineMs, signal) => {
+      prepareBroadcast: async () => {
+        assertPermission(manifest, "ai.proactive", "plugin.ai.prepareBroadcast");
+        if (defaultScope.active) await this.bridge.prepareBroadcast?.(manifest.id);
+      },
+      releaseBroadcast: () => {
+        assertPermission(manifest, "ai.proactive", "plugin.ai.releaseBroadcast");
+        this.bridge.releaseBroadcast?.(manifest.id);
+      },
+
+      listenUntil: async (deadlineMs, signal, onTranscript) => {
         assertPermission(manifest, "ai.proactive", "plugin.ai.listenUntil");
         if (defaultScope.active && !signal.aborted) {
-          await this.bridge.listenUntil?.(deadlineMs, signal);
+          if (onTranscript && !this.bridge.listenUntil) {
+            throw new PluginKernelError({ stage: "plugin.ai.listenUntil", code: "ERR_VOICE_BRIDGE_UNAVAILABLE",
+              pluginId: manifest.id, reason: "Host voice capture bridge is unavailable" });
+          }
+          await this.bridge.listenUntil?.(deadlineMs, signal, onTranscript, manifest.id);
         }
       },
 
-      runBackgroundTask: async (prompt: string) => {
+      isQuietHoursNow: () => this.bridge.isQuietHoursNow?.() ?? false,
+
+      decide: async (request) => {
+        const stage = "plugin.ai.decide";
+        assertPermission(manifest, "ai.decision", stage);
+        if (!defaultScope.active || !this.bridge.decide) {
+          throw new PluginKernelError({
+            stage, pluginId: manifest.id,
+            code: defaultScope.active ? "ERR_DECISION_BRIDGE_UNAVAILABLE" : "ERR_PLUGIN_INACTIVE",
+            reason: defaultScope.active ? "Host decision bridge is unavailable" : "Plugin is inactive",
+          });
+        }
+        return this.bridge.decide(manifest.id, request);
+      },
+
+      complete: async (request: PluginLlmCompleteRequest) => {
+        assertPermission(manifest, "ai.llm", "plugin.ai.complete");
+        if (!defaultScope.active) {
+          throw new PluginKernelError({
+            stage: "plugin.ai.complete",
+            code: "ERR_PLUGIN_INACTIVE",
+            pluginId: manifest.id,
+            reason: `Plugin "${manifest.id}" is not active`,
+          });
+        }
+        if (!this.bridge.complete) {
+          throw new PluginKernelError({
+            stage: "plugin.ai.complete",
+            code: "ERR_LLM_BRIDGE_UNAVAILABLE",
+            pluginId: manifest.id,
+            reason: "Host LLM completion bridge is not attached",
+          });
+        }
+        return this.bridge.complete({ pluginId: manifest.id, request });
+      },
+
+      runBackgroundTask: async (prompt: string, options?: PluginBackgroundTaskOptions) => {
         assertPermission(manifest, "ai.proactive", "plugin.ai.runBackgroundTask");
         if (!defaultScope.active) {
           throw new PluginKernelError({
@@ -590,7 +650,11 @@ export class DualLoopAiBus {
             reason: "Host task execution bridge is not attached",
           });
         }
-        return this.bridge.runBackgroundTask({ pluginId: manifest.id, prompt });
+        return this.bridge.runBackgroundTask({
+          pluginId: manifest.id,
+          prompt,
+          ...(options ? { options } : {}),
+        });
       },
     };
   }

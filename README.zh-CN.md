@@ -13,6 +13,10 @@ Super-LOOI 是运行在手机上的个人 AI Agent（智能体）。平时，它
 
 接上 LOOI 底座后，手机上的伙伴有了可以转向、抬头和补光的身体。Agent 与任务运行时在手机本机运行，手机直接连接模型、语音和家居服务；模型推理与实时语音需要对应的云端服务账号。
 
+## 欢迎贡献者
+
+**我们明确欢迎并积极接受社区 PR！** 欢迎大家[提交 Issue](https://github.com/GrinZero/super-looi/issues/new/choose)、分享想法、完善文档或[提交 PR](https://github.com/GrinZero/super-looi/pulls)，共同建设 Super-LOOI。欢迎首次参与开源的贡献者，小型 PR 无需提前获得批准。详见[开放贡献者计划](CONTRIBUTING.md#open-contributor-program--开放贡献者计划)。
+
 ## 它能做什么
 
 | 能力 | 你可以怎样使用 |
@@ -21,7 +25,7 @@ Super-LOOI 是运行在手机上的个人 AI Agent（智能体）。平时，它
 | 🎙️ **唤醒与实时对话** | 前台待机时本地识别「Hey LOOI」，接入豆包 Duplex V3 或 OpenAI Realtime；语音可以发起 Agent 任务并查询进度。 |
 | 🧠 **选择自己的模型** | 接入 OpenAI / ChatGPT、Kimi、MiniMax、小米 MiMo、智谱 / Z.AI，或自定义兼容 API；按服务商选择 API Key 或订阅授权。 |
 | 🛠️ **在手机上完成任务** | Agent 读写工作区文件、运行 Shell、提问并等待你的回答；任务页查看过程、产物、终端输出与历史会话。官方 OpenAI 通道支持联网搜索和可点击来源。 |
-| 🐧 **手机内的 Linux 环境** | 内嵌 Alpine Linux，Android 通过 PRoot、iOS 通过 iSH 执行命令；按需安装 Git、Python、Node.js、pnpm 等工具。 |
+| 🐧 **手机内的 Linux 环境** | 内嵌 Debian Linux，Android 通过 PRoot、iOS 通过 iSH 执行命令；按需安装 Git、Python、Node.js、pnpm 等工具。 |
 | 🏠 **一个家居控制空间** | 接入米家直连与 Home Assistant，按房间聚合设备，以多尺寸卡片控制灯光、开关等能力；没有设备也能体验离线演示。 |
 | 🤖 **连接 LOOI 身体** | 蓝牙连接底座，用方向轮盘、头部滑条与补光滑杆手动控制，也能通过文字或语音调用底座工具。 |
 | 🌗 **适应日常使用** | 管理空间支持浅色 / 深色主题、横屏管理布局和简体中文 / English；模型与语音凭证保存在系统安全存储。 |
@@ -36,11 +40,12 @@ Super-LOOI 是运行在手机上的个人 AI Agent（智能体）。平时，它
 | --- | --- |
 | JavaScript | Node.js **24.9+**，pnpm **9.15.9**（仓库固定版本） |
 | Rust | **1.97+**，以及目标平台的 Rust 编译目标 |
+| Rust 编译缓存 | Kache **2.4.0**。每台开发机安装一次：在仓库外运行 `cargo install kache --version 2.4.0 --locked`。[跨工作树构建与缓存诊断](docs/kache.md) |
 | iOS | macOS、Xcode、已连接的 iPhone，以及开发签名和 provisioning profile（描述文件） |
 | Android | Android SDK / NDK、JDK，以及开启 USB 调试的 Android 手机 |
 | Linux 环境构建 | macOS 上安装 `meson`、`ninja`、`llvm`、`lld`、`libarchive`；详见 [Linux Shell 构建说明](docs/nsh-linux-shell.md#构建) |
 
-构建脚本固定使用 **NSH 0.5.0**，找不到匹配的 CLI 时会构建锁定的源码版本；首次构建还会下载语音唤醒模型与 Linux 依赖。
+构建脚本固定使用 **NSH 0.7.0**，找不到匹配的 CLI 时会构建锁定的源码版本；首次构建还会下载语音唤醒模型与 Linux 依赖。
 
 ### 2. 克隆与安装
 
@@ -93,7 +98,7 @@ pnpm ios --device "<IPHONE_UDID>"
 
 1. **选择模型**：从主页右上角进入管理空间，在「模型」选择服务商与接入渠道，填写 API Key 或完成 OAuth（账号授权），再选择模型。
 2. **发起任务**：回到主页打开文字对话，输入一个任务；在「任务」查看执行过程、终端输出和结果，继续追问或停止任务。
-3. **开启语音**：在「语音」保存实时语音凭证。自动唤醒默认开启，前台待机时说「Hey LOOI」，听到提示音后开始说话；也可点击主页语音入口。回复后继续聆听，静默 12 秒返回待机。
+3. **开启语音**：在「语音」保存实时语音凭证。自动唤醒默认开启，前台待机时说「Hey LOOI」，进入聆听状态后即可说话；也可点击主页语音入口。回复后继续聆听，静默 12 秒返回待机。
 4. **连接家居**：在「家居」绑定米家或 Home Assistant；首次体验可选择「离线演示」。连接方式见 [家居连接说明](apps/nsh/README.md#家居连接)。
 5. **连接底座**：有 LOOI 时，在「底座」扫描并连接蓝牙设备，使用方向轮盘、俯仰和补光控制。
 
@@ -127,10 +132,10 @@ pnpm ios --device "<IPHONE_UDID>"
 
 ### 文件与终端
 
-任务文件与 Shell 共享 `/workspace`。内嵌镜像提供 Alpine / BusyBox 基础命令，需要其他工具时，可以让 Agent 安装，也可以让它执行：
+任务文件与 Shell 共享 `/workspace`。内嵌镜像提供 Debian / GNU 基础命令，需要其他工具时，可以让 Agent 安装，也可以让它执行：
 
 ```sh
-apk add git python3 nodejs npm ripgrep
+apt-get update && apt-get install -y git python3 nodejs npm ripgrep
 npm install -g pnpm
 ```
 
@@ -197,10 +202,17 @@ flowchart TD
 在上述构建环境中运行：
 
 ```sh
+pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
 ```
+
+`pnpm install` 会安装 Git 提交钩子。每次提交时，Oxlint 会检查 `apps/` 和 `packages/` 中已暂存的 JavaScript 和 TypeScript 文件。根据诊断修复问题并重新暂存后即可再次提交。
+
+暂存 `apps/nsh/` 或 `packages/nsh-node-compat/rust/` 下的 Rust 源码、包根目录的 `Cargo.toml` 或 `Cargo.lock` 时，提交钩子会用 rustfmt 检查暂存的 Rust 文件，再用 Clippy 检查对应包在开发机平台上的库、二进制和测试目标。格式差异和 Clippy 错误会阻止提交，警告按工具默认级别报告。使用 rustup 的开发者可运行 `rustup component add rustfmt clippy` 安装这两个组件。
+
+提交标题使用 `type(scope): English summary`，例如 `fix(camera): restore live audio`。标题最多 100 个可打印 ASCII 字符，摘要至少包含一个英文字母。范围使用小写字母、数字和连字符，可在右括号后加 `!` 标记破坏性变更。类型支持 `feat`、`fix`、`docs`、`style`、`refactor`、`perf`、`test`、`build`、`ci`、`chore`、`revert` 和 `design`。标题与正文之间留一行空行，正文可以使用中文。钩子放行常用的 Git 合并、回退和自动压缩提交标题。
 
 平台探针、打包和更多定向验证命令见 [NSH 应用说明](apps/nsh/README.md)。新增原生能力通过 [`native/plugins.json`](apps/nsh/native/plugins.json) 注册的构建插件接入。
 

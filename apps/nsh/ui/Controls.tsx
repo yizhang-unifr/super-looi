@@ -18,8 +18,16 @@ import {
   type JSX,
   type TouchPoint,
 } from "nsh";
-import { Button, Input, Dialog, Link, Select, Switch, Slider, Tooltip, type SelectItem } from "nsh/base";
+import { Button, Checkbox, Input, Dialog, Link, Select, Switch, Slider, Tooltip, type SelectItem } from "nsh/base";
 import { ActionIcon, type ActionIconName } from "./HomeIcons";
+
+const iconButtonStyles = {
+  muted: { classes: "bg-muted border-border hover:bg-accent", tone: "foreground" },
+  primary: { classes: "bg-primary border-transparent", tone: "primaryFg" },
+  outline: { classes: "bg-card border-border hover:bg-muted", tone: "foreground" },
+  danger: { classes: "bg-card border-destructive", tone: "destructive" },
+  stage: { classes: "bg-stage-tile border-stage-pill-border", tone: "stageFg" },
+} as const;
 
 /** Shared toolbar geometry and loading motion; callers own the action and state. */
 export function IconButton(props: {
@@ -27,7 +35,7 @@ export function IconButton(props: {
   label: string;
   onPress: () => void;
   testID?: string;
-  kind?: "primary" | "outline";
+  kind?: "primary" | "outline" | "danger" | "stage";
   disabled?: boolean;
   busy?: boolean;
 }) {
@@ -41,6 +49,8 @@ export function IconButton(props: {
     return () => rotation.stop();
   });
 
+  const appearance = () => iconButtonStyles[props.kind ?? "muted"];
+
   return (
     <Button
       testID={props.testID}
@@ -52,18 +62,12 @@ export function IconButton(props: {
           <Text class="text-popover-foreground text-xs">{props.label}</Text>
         </Tooltip>
       }
-      class={`w-11 h-11 shrink-0 rounded-full border items-center justify-center active:opacity-70 transition-colors duration-150 focus:border-ring focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card ${
-        props.kind === "primary"
-          ? "bg-primary border-transparent"
-          : props.kind === "outline"
-            ? "bg-card border-border hover:bg-muted"
-            : "bg-muted border-border hover:bg-accent"
-      } ${props.busy ? "disabled:opacity-60" : "disabled:opacity-35"}`}
+      class={`w-11 h-11 shrink-0 rounded-full border items-center justify-center active:opacity-70 transition-colors duration-150 focus:border-ring focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card ${appearance().classes} ${props.busy ? "disabled:opacity-60" : "disabled:opacity-35"}`}
     >
       <View class="w-5 h-5" style={rotation.style}>
         <ActionIcon
           name={props.icon}
-          tone={props.kind === "primary" ? "primaryFg" : "foreground"}
+          tone={appearance().tone}
           size={20}
         />
       </View>
@@ -110,8 +114,12 @@ export function LoadingIndicator(props: {
       <Text
         class={
           props.stage
-            ? "text-stage-fg text-xs font-medium"
-            : "text-muted-foreground text-sm"
+            ? props.inline
+              ? "flex-1 min-w-0 text-stage-fg text-xs font-medium"
+              : "text-stage-fg text-xs font-medium"
+            : props.inline
+              ? "flex-1 min-w-0 text-muted-foreground text-sm"
+              : "text-muted-foreground text-sm"
         }
         style={{ numberOfLines: 1 }}
       >
@@ -156,6 +164,7 @@ export function ActionButton(props: {
   label: string;
   onPress: () => void;
   disabled?: boolean;
+  selected?: boolean;
   kind?: "primary" | "quiet" | "danger";
   testID?: string;
   compact?: boolean;
@@ -194,6 +203,7 @@ export function ActionButton(props: {
     <Button
       testID={props.testID}
       disabled={props.disabled}
+      selected={props.selected}
       onPress={() => props.onPress()}
       class={containerClass()}
     >
@@ -205,34 +215,44 @@ export function ActionButton(props: {
 }
 
 export function TextField(props: {
-  label: string;
+  label?: string;
+  accessibilityLabel?: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
   masked?: boolean;
+  multiline?: boolean;
+  mono?: boolean;
   onSubmit?: () => void;
   testID?: string;
   compact?: boolean;
 }) {
+  const fontClass = () => (props.mono ? "font-mono" : "");
   return (
-    <View class={props.compact ? "gap-1.5" : "gap-2"}>
-      <Text class={props.compact ? "text-muted-foreground text-xs font-medium" : "text-muted-foreground text-sm"}>
-        {props.label}
-      </Text>
+    <View class={props.label ? (props.compact ? "gap-1.5" : "gap-2") : ""}>
+      <If when={Boolean(props.label)}>
+        <Text class={props.compact ? "text-muted-foreground text-xs font-medium" : "text-muted-foreground text-sm"}>
+          {props.label}
+        </Text>
+      </If>
       <Input
         testID={props.testID}
+        accessibilityLabel={props.accessibilityLabel ?? props.label ?? props.placeholder ?? ""}
         value={props.value}
         onChange={(e) => props.onChange(e.value)}
         masked={props.masked}
+        multiline={props.multiline}
         placeholder={props.placeholder}
         autoCorrect={false}
         autoCapitalize="none"
         maxLength={8192}
-        onSubmit={() => props.onSubmit?.()}
+        onSubmit={props.multiline ? undefined : () => props.onSubmit?.()}
         class={
-          props.compact
-            ? "min-h-11 py-2 rounded-xl border border-input bg-background px-3.5 text-foreground text-sm focus:border-ring focus-visible:ring-2 focus-visible:ring-ring"
-            : "h-12 rounded-xl border border-input bg-background px-4 text-foreground text-base focus:border-ring focus-visible:ring-2 focus-visible:ring-ring"
+          props.multiline
+            ? `min-h-24 py-2.5 rounded-xl border border-input bg-background px-3.5 text-foreground text-sm ${fontClass()} focus:border-ring focus-visible:ring-2 focus-visible:ring-ring`
+            : props.compact
+              ? `min-h-11 py-2 rounded-xl border border-input bg-background px-3.5 text-foreground text-sm ${fontClass()} focus:border-ring focus-visible:ring-2 focus-visible:ring-ring`
+              : `h-12 rounded-xl border border-input bg-background px-4 text-foreground text-base ${fontClass()} focus:border-ring focus-visible:ring-2 focus-visible:ring-ring`
         }
       />
     </View>
@@ -678,7 +698,7 @@ export function Panel(props: {
             {props.title}
           </Text>
           <If when={props.dismissible !== false}>
-            <ActionButton label={t("close")} onPress={() => props.onClose()} />
+            <IconButton icon="close" kind="outline" label={t("close")} onPress={() => props.onClose()} />
           </If>
         </View>
         <Scroll testID="panel-content" class="flex-1" style={{ minHeight: 0 }}>
@@ -745,6 +765,33 @@ export function SwitchRow(props: {
         onChange={props.onChange}
       />
     </View>
+  );
+}
+
+export function CheckboxChip(props: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  testID?: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <Checkbox
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      checked={props.checked}
+      disabled={props.disabled}
+      onChange={(ev) => props.onChange(ev.checked)}
+      class="min-h-11 px-3 rounded-xl border border-border bg-card flex-row items-center gap-2 checked:border-ring checked:bg-background disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card transition-colors duration-150"
+      indicatorClass="w-4 h-4 items-center justify-center rounded border border-border checked:border-primary checked:bg-primary"
+      indicator={
+        <Text class="text-primary-foreground text-xs font-bold">
+          {props.checked ? "✓" : ""}
+        </Text>
+      }
+    >
+      <Text class="text-foreground text-xs font-medium">{props.label}</Text>
+    </Checkbox>
   );
 }
 

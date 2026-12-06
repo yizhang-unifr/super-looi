@@ -2,17 +2,6 @@
   "openminis": "1a71df0f381cefde80bf912b723de6f9831bc177",
   "ish": "0fd17a135e78b7a0cf08a4f5831217bbb76ed22f",
   "proot": "8b31a69345730692f2f49a88694fdcaec78b2031",
-  "alpine": {
-    "version": "3.21.3",
-    "url": "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz",
-    "sha256": "ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea"
-  },
-  "codex": {
-    "version": "0.167.2",
-    "target": "aarch64-unknown-linux-musl",
-    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.167.2-linux-arm64.tgz",
-    "sha256": "cf2827197edee6a430485b68979fb2b8f27cf97e30f71a6334fe02b0e6e73e11"
-  },
   "loader": {
     "version": "Termux proot 5.1.107-70",
     "path": "src/android/app/src/main/jniLibs/arm64-v8a/libproot-loader.so",
@@ -21,5 +10,305 @@
   "talloc": {
     "url": "https://download.samba.org/pub/talloc/talloc-2.4.2.tar.gz",
     "sha256": "85ecf9e465e20f98f9950a52e9a411e14320bc555fa257d87697b7e7a9b1d8a6"
-  }
+  },
+  "debian": {
+    "version": "13.8",
+    "url": "https://registry-1.docker.io/v2/library/debian/blobs/sha256:48fb00926fe468d83ca04ee6775f36350d17e0f328dfcb03aadb5de0c52ae3f6",
+    "sha256": "48fb00926fe468d83ca04ee6775f36350d17e0f328dfcb03aadb5de0c52ae3f6"
+  },
+  "caCertificates": {
+    "version": "20250419+deb13u1",
+    "url": "https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20250419+deb13u1_all.deb",
+    "sha256": "c10585ac22c7f617a73d394eea29ba71d0356f350ae973b19043d1b017f80f54"
+  },
+  "packages": [
+    {
+      "package": "ca-certificates",
+      "version": "20250419+deb13u1",
+      "url": "https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20250419+deb13u1_all.deb",
+      "sha256": "c10585ac22c7f617a73d394eea29ba71d0356f350ae973b19043d1b017f80f54"
+    },
+    {
+      "package": "curl",
+      "version": "8.14.1-2+deb13u7",
+      "url": "https://deb.debian.org/debian/pool/main/c/curl/curl_8.14.1-2+deb13u7_arm64.deb",
+      "sha256": "74ebbb84889bc8f06cdf62e1b4bd34a1d08a6a17a0451e53ec1a04e31af52648"
+    },
+    {
+      "package": "jq",
+      "version": "1.7.1-6+deb13u4",
+      "url": "https://deb.debian.org/debian/pool/main/j/jq/jq_1.7.1-6+deb13u4_arm64.deb",
+      "sha256": "5d77ae282441d3ef0560141d55b4ac562d2cba7a873eb9ad7572ccfe69471ebf"
+    },
+    {
+      "package": "libbrotli1",
+      "version": "1.1.0-2+deb13u1",
+      "url": "https://deb.debian.org/debian/pool/main/b/brotli/libbrotli1_1.1.0-2+deb13u1_arm64.deb",
+      "sha256": "a8caceeddd3a407888234ef488e0a773299e05fac703c8695166a0a9bc86587f"
+    },
+    {
+      "package": "libcom-err2",
+      "version": "1.47.2-3+b12",
+      "url": "https://deb.debian.org/debian/pool/main/e/e2fsprogs/libcom-err2_1.47.2-3+b12_arm64.deb",
+      "sha256": "1acba7e14a17a3f4b8008454e1a75840a5cdff4259d3c1d369092d82089ea0d8"
+    },
+    {
+      "package": "libcurl4t64",
+      "version": "8.14.1-2+deb13u7",
+      "url": "https://deb.debian.org/debian/pool/main/c/curl/libcurl4t64_8.14.1-2+deb13u7_arm64.deb",
+      "sha256": "264718feb6d2466fff82da4dd783a1f221ae73031fbda7a9e398cc5861fd2303"
+    },
+    {
+      "package": "libexpat1",
+      "version": "2.9.0-1~deb13u1",
+      "url": "https://deb.debian.org/debian/pool/main/e/expat/libexpat1_2.9.0-1~deb13u1_arm64.deb",
+      "sha256": "d9e1c50fcdad079fe16d77f1578adcc763be1bf7f2da7fa8adca7010b0c84c83"
+    },
+    {
+      "package": "libffi8",
+      "version": "3.4.8-2",
+      "url": "https://deb.debian.org/debian/pool/main/libf/libffi/libffi8_3.4.8-2_arm64.deb",
+      "sha256": "d84a783b818f2386627604e64b793eb4ac5bb9ea1ba321a194a1c9c82fe09a01"
+    },
+    {
+      "package": "libgnutls30t64",
+      "version": "3.8.9-3+deb13u4",
+      "url": "https://deb.debian.org/debian/pool/main/g/gnutls28/libgnutls30t64_3.8.9-3+deb13u4_arm64.deb",
+      "sha256": "337ef41ab360015d051d6a07f85f8aa6706b35712e3dea23157eba9c902196e2"
+    },
+    {
+      "package": "libgssapi-krb5-2",
+      "version": "1.21.3-5+deb13u2",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libgssapi-krb5-2_1.21.3-5+deb13u2_arm64.deb",
+      "sha256": "10eed2ae453ec56135bf23fbf8b2b19cc6536017a3fe7702814c2bc6e185bf8c"
+    },
+    {
+      "package": "libidn2-0",
+      "version": "2.3.8-2",
+      "url": "https://deb.debian.org/debian/pool/main/libi/libidn2/libidn2-0_2.3.8-2_arm64.deb",
+      "sha256": "d2e5cef812f15db1eeb35f0a193158ee102a9e94284036c0e293521f2761d2d7"
+    },
+    {
+      "package": "libjq1",
+      "version": "1.7.1-6+deb13u4",
+      "url": "https://deb.debian.org/debian/pool/main/j/jq/libjq1_1.7.1-6+deb13u4_arm64.deb",
+      "sha256": "400a7367f8acf48d48776a877a8d08b237804546ab598affd0fe15e6e7ab84e5"
+    },
+    {
+      "package": "libk5crypto3",
+      "version": "1.21.3-5+deb13u2",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libk5crypto3_1.21.3-5+deb13u2_arm64.deb",
+      "sha256": "1982449c930a9b52de8f976cb53af9e8aafb4382e63d7f619659a1e408a2cc5c"
+    },
+    {
+      "package": "libkeyutils1",
+      "version": "1.6.3-6",
+      "url": "https://deb.debian.org/debian/pool/main/k/keyutils/libkeyutils1_1.6.3-6_arm64.deb",
+      "sha256": "5e680f317a6613161986417fb3ed63007c9228343f5ac2348551b103cc7fd7b4"
+    },
+    {
+      "package": "libkrb5-3",
+      "version": "1.21.3-5+deb13u2",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkrb5-3_1.21.3-5+deb13u2_arm64.deb",
+      "sha256": "613608b23bf38abc0ddbf167e6498e443e3cfb3d48e397f01a1af4d3497779f7"
+    },
+    {
+      "package": "libkrb5support0",
+      "version": "1.21.3-5+deb13u2",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkrb5support0_1.21.3-5+deb13u2_arm64.deb",
+      "sha256": "637bc4633e83c7d46c08aa00e1680440bd63a1329e5e552955dab59579ddf1d4"
+    },
+    {
+      "package": "libldap2",
+      "version": "2.6.10+dfsg-1",
+      "url": "https://deb.debian.org/debian/pool/main/o/openldap/libldap2_2.6.10+dfsg-1_arm64.deb",
+      "sha256": "38fae6af20d41e4b0a8ea1b96d0b81a7a5551a61595bc866c9af870eadfdf1bd"
+    },
+    {
+      "package": "libncursesw6",
+      "version": "6.5+20250216-2",
+      "url": "https://deb.debian.org/debian/pool/main/n/ncurses/libncursesw6_6.5+20250216-2_arm64.deb",
+      "sha256": "72121aeb08be2d915da321ddfae74f62a0764286f336279b2c2609ba07496d6d"
+    },
+    {
+      "package": "libnghttp2-14",
+      "version": "1.64.0-1.1+deb13u2",
+      "url": "https://deb.debian.org/debian/pool/main/n/nghttp2/libnghttp2-14_1.64.0-1.1+deb13u2_arm64.deb",
+      "sha256": "968f022ccb34f89c7ac4df0567b4d916f05f9235ad39fe2cf1ab6a12bacf5d80"
+    },
+    {
+      "package": "libnghttp3-9",
+      "version": "1.8.0-1",
+      "url": "https://deb.debian.org/debian/pool/main/n/nghttp3/libnghttp3-9_1.8.0-1_arm64.deb",
+      "sha256": "26bfb8d1bead043f57d95663bab02f7611e7078fb7cf71383fa480c4b4c24d81"
+    },
+    {
+      "package": "libonig5",
+      "version": "6.9.9-1+b1",
+      "url": "https://deb.debian.org/debian/pool/main/libo/libonig/libonig5_6.9.9-1+b1_arm64.deb",
+      "sha256": "137e708575c0622d347815d19cb471a107546b16e9602805ee27afad7bba107f"
+    },
+    {
+      "package": "libp11-kit0",
+      "version": "0.25.5-3",
+      "url": "https://deb.debian.org/debian/pool/main/p/p11-kit/libp11-kit0_0.25.5-3_arm64.deb",
+      "sha256": "78bfc746e68a5217e845f488f69100ed89d10c8886fbd3ffce937acb6a7d88fb"
+    },
+    {
+      "package": "libpsl5t64",
+      "version": "0.21.2-1.1+b1",
+      "url": "https://deb.debian.org/debian/pool/main/libp/libpsl/libpsl5t64_0.21.2-1.1+b1_arm64.deb",
+      "sha256": "7ea03d8a7d16edce7b1b1e94980c058c0f1fb3c595eb9154b0e8590d0e7f75af"
+    },
+    {
+      "package": "libpython3-stdlib",
+      "version": "3.13.5-1",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3-defaults/libpython3-stdlib_3.13.5-1_arm64.deb",
+      "sha256": "0e5b09b3c90f34399a357c32e1be08a3f31b39d3c615464f00354b309f82e732"
+    },
+    {
+      "package": "libpython3.13-minimal",
+      "version": "3.13.5-2+deb13u5",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3.13/libpython3.13-minimal_3.13.5-2+deb13u5_arm64.deb",
+      "sha256": "3655ef258b19142cf6fe38ef89731d5c630b2cf3309632494a720b28c1cfcd85"
+    },
+    {
+      "package": "libpython3.13-stdlib",
+      "version": "3.13.5-2+deb13u5",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3.13/libpython3.13-stdlib_3.13.5-2+deb13u5_arm64.deb",
+      "sha256": "d1178d24e4d143cc6c577d9dc0f26dd982efccc2e600d25ce86361f168a22be0"
+    },
+    {
+      "package": "libreadline8t64",
+      "version": "8.2-6",
+      "url": "https://deb.debian.org/debian/pool/main/r/readline/libreadline8t64_8.2-6_arm64.deb",
+      "sha256": "f78ff432b2a627bc04f7eef0e6e2696501c9e06feca748a5b741d5e594429033"
+    },
+    {
+      "package": "librtmp1",
+      "version": "2.4+20151223.gitfa8646d.1-2+b5",
+      "url": "https://deb.debian.org/debian/pool/main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-2+b5_arm64.deb",
+      "sha256": "20d52d20c4834158e956ae8e1d42a61d22330062052116d5422daa2d3b1d433b"
+    },
+    {
+      "package": "libsasl2-2",
+      "version": "2.1.28+dfsg1-9",
+      "url": "https://deb.debian.org/debian/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-9_arm64.deb",
+      "sha256": "6431628c62524c8397255c1c4a7c7ef63661b801f3be9a59ad41e7a2e46e6210"
+    },
+    {
+      "package": "libsasl2-modules-db",
+      "version": "2.1.28+dfsg1-9",
+      "url": "https://deb.debian.org/debian/pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28+dfsg1-9_arm64.deb",
+      "sha256": "ed6eb05f8ded71ab16a0369845805b373fc8a71c0e7d33f73fa2fb11e83a1977"
+    },
+    {
+      "package": "libssh2-1t64",
+      "version": "1.11.1-1+deb13u2",
+      "url": "https://deb.debian.org/debian/pool/main/libs/libssh2/libssh2-1t64_1.11.1-1+deb13u2_arm64.deb",
+      "sha256": "245565f4ce5493d67a3c54e26bc3d9cf28b1b70eeb912de7cda61af52268017d"
+    },
+    {
+      "package": "libtasn1-6",
+      "version": "4.20.0-2+deb13u1",
+      "url": "https://deb.debian.org/debian/pool/main/libt/libtasn1-6/libtasn1-6_4.20.0-2+deb13u1_arm64.deb",
+      "sha256": "e421da949cd26245f24c594265d6a01900b5e060e80793f68b977f7bfaa009ef"
+    },
+    {
+      "package": "libunistring5",
+      "version": "1.3-2",
+      "url": "https://deb.debian.org/debian/pool/main/libu/libunistring/libunistring5_1.3-2_arm64.deb",
+      "sha256": "4847467a0e47039837895e88f5a99a4a86a3d8266be40c3c896fc7c10d552dc7"
+    },
+    {
+      "package": "media-types",
+      "version": "13.0.0",
+      "url": "https://deb.debian.org/debian/pool/main/m/media-types/media-types_13.0.0_all.deb",
+      "sha256": "0788e4b0b72db1bcf74a19cb24c3511e7770ad0b341f0f30e361701c3072f53e"
+    },
+    {
+      "package": "netbase",
+      "version": "6.5",
+      "url": "https://deb.debian.org/debian/pool/main/n/netbase/netbase_6.5_all.deb",
+      "sha256": "76bafa92947ebd37b0a6f9ec6570412041f56edebc1c66d323731216d318471e"
+    },
+    {
+      "package": "openssl",
+      "version": "3.5.9-1~deb13u1",
+      "url": "https://deb.debian.org/debian/pool/main/o/openssl/openssl_3.5.9-1~deb13u1_arm64.deb",
+      "sha256": "fe9c979716871f260fa50a920298036896677dd0a74a34c5589c18635cdef4b5"
+    },
+    {
+      "package": "python3",
+      "version": "3.13.5-1",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3-defaults/python3_3.13.5-1_arm64.deb",
+      "sha256": "8d5be256bf3bb4f07afce1aa86f0595c6939e1a6c2ea939bdcb7b36351cbe021"
+    },
+    {
+      "package": "python3-minimal",
+      "version": "3.13.5-1",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3-defaults/python3-minimal_3.13.5-1_arm64.deb",
+      "sha256": "b1dff61d3e68c83c747b03399356ba707d491bcaf6e495b575d46be3143cdec8"
+    },
+    {
+      "package": "python3-packaging",
+      "version": "25.0-1",
+      "url": "https://deb.debian.org/debian/pool/main/p/python-packaging/python3-packaging_25.0-1_all.deb",
+      "sha256": "d70c8469f6e9c6105e1ebcd3ebdc963f11dadbeddd89d2d1a2a3cb1c97d2ecbc"
+    },
+    {
+      "package": "python3-pip",
+      "version": "25.1.1+dfsg-1",
+      "url": "https://deb.debian.org/debian/pool/main/p/python-pip/python3-pip_25.1.1+dfsg-1_all.deb",
+      "sha256": "065695050e5fe10f162201a5bbe8759837427c76c95b5fe57b0701bcd6070c56"
+    },
+    {
+      "package": "python3-pip-whl",
+      "version": "25.1.1+dfsg-1",
+      "url": "https://deb.debian.org/debian/pool/main/p/python-pip/python3-pip-whl_25.1.1+dfsg-1_all.deb",
+      "sha256": "e65351935aa4af2b10ae2abb5744f5059e9abad51aea6cd0cb825702010763f7"
+    },
+    {
+      "package": "python3-setuptools-whl",
+      "version": "78.1.1-0.1",
+      "url": "https://deb.debian.org/debian/pool/main/s/setuptools/python3-setuptools-whl_78.1.1-0.1_all.deb",
+      "sha256": "0caf134e73ab90ffeaa5ce2529d73ea7d48078b2a9251ed9d1b7b514a61e9483"
+    },
+    {
+      "package": "python3-venv",
+      "version": "3.13.5-1",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3-defaults/python3-venv_3.13.5-1_arm64.deb",
+      "sha256": "08d23753825316cbffb69011c9cda39a6cc4adc4d51ea808c8d68d9981573dda"
+    },
+    {
+      "package": "python3-wheel",
+      "version": "0.46.1-2",
+      "url": "https://deb.debian.org/debian/pool/main/w/wheel/python3-wheel_0.46.1-2_all.deb",
+      "sha256": "17b788ad15f8231e5058ed386cd6841d42b31937075b56caf4cf63263910e992"
+    },
+    {
+      "package": "python3.13",
+      "version": "3.13.5-2+deb13u5",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3.13/python3.13_3.13.5-2+deb13u5_arm64.deb",
+      "sha256": "3d027394c6afd08a2663c3da588824aa9ee0c54e3c2b4382bb9f644584bc99a1"
+    },
+    {
+      "package": "python3.13-minimal",
+      "version": "3.13.5-2+deb13u5",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3.13/python3.13-minimal_3.13.5-2+deb13u5_arm64.deb",
+      "sha256": "95237a3ad99bf9366308e16f7c79449c9371c4cff9c883772fb7c254652467eb"
+    },
+    {
+      "package": "python3.13-venv",
+      "version": "3.13.5-2+deb13u5",
+      "url": "https://deb.debian.org/debian/pool/main/p/python3.13/python3.13-venv_3.13.5-2+deb13u5_arm64.deb",
+      "sha256": "bc37518ea1eb198d635be16ba234239263b66daf823f3a5cb02316805b88beba"
+    },
+    {
+      "package": "readline-common",
+      "version": "8.2-6",
+      "url": "https://deb.debian.org/debian/pool/main/r/readline/readline-common_8.2-6_all.deb",
+      "sha256": "f77e8aa0bf0de618f11cb0b21658a4ed60f177d63b3cf26d7fc3706b6d0eaaa9"
+    }
+  ]
 }

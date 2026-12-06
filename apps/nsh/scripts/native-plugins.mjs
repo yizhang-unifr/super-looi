@@ -17,7 +17,7 @@ import {
 import { dirname, resolve, join, delimiter } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
-import { codexBinary, codexCodeModeBinary, linuxCache, linuxLock } from "./prepare-linux-shell.mjs";
+import { linuxCache, linuxRootfs, iosRootfs } from "./prepare-linux-shell.mjs";
 import { cache as sherpaCache } from "./prepare-sherpa-kws.mjs";
 
 const app = resolve(import.meta.dirname, ".."),
@@ -36,7 +36,7 @@ function run(command, args, options = {}) {
 /** App-local SDK overlay registers a pre-sign plugin without editing NSH,
  * the installed SDK, or Expo prebuild outputs. */
 export function nativePluginEnvironment(buildVariables = {}, targets = {}) {
-  const env = { ...process.env, ...buildVariables, LOOI_SHERPA_CACHE_DIR: sherpaCache, LOOI_LINUX_CACHE_DIR: linuxCache };
+  const env = { ...process.env, ...buildVariables, LOOI_SHERPA_CACHE_DIR: sherpaCache, LOOI_LINUX_CACHE_DIR: linuxCache, LOOI_LINUX_ROOTFS: linuxRootfs };
   if (env.JAVA_HOME)
     env.PATH = join(env.JAVA_HOME, "bin") + delimiter + env.PATH;
   if (targets.ios || targets.iosSimulator) {
@@ -94,9 +94,9 @@ export function nativePluginEnvironment(buildVariables = {}, targets = {}) {
   for (const source of [
     "scripts/native-plugins.mjs", "native/android/merge_apk.py", "native/android/patch_manifest.py",
     "native/android/com/superlooi/nsh/SuperLooiApplication.java",
-    "native/android/com/superlooi/nsh/MiotLoginDialog.java", "native/android/com/superlooi/nsh/LooiBleBridge.java", "native/android/com/superlooi/nsh/CameraMedia.java", "native/android/com/superlooi/nsh/DeviceCameraBridge.java",
-    "native/android/com/superlooi/nsh/ScheduleBridge.java", "native/android/com/superlooi/nsh/ScheduleKeepAliveService.java", "native/android/com/superlooi/nsh/ScheduleAlarmReceiver.java",
-    "native/linux/sources.lock.json",
+    "native/android/com/superlooi/nsh/SystemTtsBridge.java", "native/android/com/superlooi/nsh/MiotLoginDialog.java", "native/android/com/superlooi/nsh/LooiBleBridge.java", "native/android/com/superlooi/nsh/CameraMedia.java", "native/android/com/superlooi/nsh/DeviceCameraBridge.java",
+    "native/android/com/superlooi/nsh/ScheduleBridge.java", "native/android/com/superlooi/nsh/ScheduleKeepAliveService.java", "native/android/com/superlooi/nsh/ScheduleAlarmReceiver.java", "native/android/com/superlooi/nsh/CalendarBridge.java",
+    "native/linux/sources.lock.json", "scripts/debian-rootfs.py",
     ...readdirSync(join(app,"native/linux/licenses")).map(name=>`native/linux/licenses/${name}`),
   ]) pluginHash.update(readFileSync(join(app,source)));
   const pluginStamp = join(app,".nsh/android-plugin.stamp"), digest = pluginHash.digest("hex");
@@ -177,18 +177,19 @@ export function patchIosApp(target) {
   if (config.orientation !== "landscape")
     throw new Error("Unsupported app orientation");
   const plist = join(target, "Info.plist");
-  const archive = join(linuxCache, "ios/rootfs.tar.gz");
+  const archive = iosRootfs;
   if (!existsSync(archive)) throw new Error("Prepare iSH rootfs before packaging iOS");
-  copyFileSync(archive, join(target, "alpine-fakefs.tar.gz"));
-  mkdirSync(join(target, "LinuxTools"), { recursive: true });
-  copyFileSync(codexBinary, join(target, "LinuxTools/codex"));
-  copyFileSync(codexCodeModeBinary, join(target, "LinuxTools/codex-code-mode-host"));
-  writeFileSync(join(target, "LinuxTools/version"), `${linuxLock.codex.version}\ncode-mode-host\n`);
+  rmSync(join(target, "alpine-fakefs.tar.gz"), { force: true });
+  copyFileSync(archive, join(target, "debian-fakefs.tar.gz"));
+  rmSync(join(target, "LinuxTools"), { recursive: true, force: true });
   cpSync(join(app,"native/linux/licenses"),join(target,"ThirdPartyLicenses/LinuxShell"),{recursive:true});
   cpSync(join(app,"native/licenses/xiaomi-camera"),join(target,"ThirdPartyLicenses/XiaomiCamera"),{recursive:true});
+  run("plutil", ["-replace", "NSMicrophoneUsageDescription", "-string", config.ios.microphoneUsageDescription, plist]);
   run("plutil", ["-replace", "NSLocalNetworkUsageDescription", "-string", config.ios.localNetworkUsageDescription, plist]);
   run("plutil", ["-replace", "NSCameraUsageDescription", "-string", config.ios.cameraUsageDescription, plist]);
   run("plutil", ["-replace", "NSBluetoothAlwaysUsageDescription", "-string", config.ios.bluetoothAlwaysUsageDescription, plist]);
+  run("plutil", ["-replace", "NSCalendarsUsageDescription", "-string", config.ios.calendarsUsageDescription, plist]);
+  run("plutil", ["-replace", "NSCalendarsFullAccessUsageDescription", "-string", config.ios.calendarsUsageDescription, plist]);
   const orientations = [
     "UIInterfaceOrientationLandscapeLeft",
     "UIInterfaceOrientationLandscapeRight",
@@ -259,6 +260,7 @@ function applyAndroidPlugin(apk, sdk, tools) {
       "-d",
       classes,
       source,
+      join(app, "native/android/com/superlooi/nsh/SystemTtsBridge.java"),
       join(app, "native/android/com/superlooi/nsh/MiotLoginDialog.java"),
       join(app, "native/android/com/superlooi/nsh/LooiBleBridge.java"),
       join(app, "native/android/com/superlooi/nsh/CameraMedia.java"),
@@ -266,6 +268,7 @@ function applyAndroidPlugin(apk, sdk, tools) {
       join(app, "native/android/com/superlooi/nsh/ScheduleBridge.java"),
       join(app, "native/android/com/superlooi/nsh/ScheduleKeepAliveService.java"),
       join(app, "native/android/com/superlooi/nsh/ScheduleAlarmReceiver.java"),
+      join(app, "native/android/com/superlooi/nsh/CalendarBridge.java"),
     ]);
     run(join(tools, "d8"), [
       "--lib",

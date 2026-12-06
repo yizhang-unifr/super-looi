@@ -1,11 +1,38 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { FaceExpression } from "@super-looi/runtime/face";
+import type {
+  PluginBackgroundTaskOptions,
+  PluginBackgroundTaskResult,
+  PluginLlmCompleteRequest,
+} from "../agent/types.js";
 import type { BodyActionReceipt, BodyControlInput, BodyStatusSnapshot } from "../body.js";
+export type {
+  PluginBackgroundTaskOptions,
+  PluginBackgroundTaskResult,
+  PluginLlmCompleteRequest,
+} from "../agent/types.js";
 import type {
   BodyCliffState,
   BodySensorPacket,
   NativeDeviceMotionSample,
 } from "./shared-types.js";
+export {
+  MAIL_READER_SERVICE_ID,
+  type MailAccountSummary,
+  type MailAddress,
+  type MailAttachmentMeta,
+  type MailAuthState,
+  type MailLocator,
+  type MailMessageDetail,
+  type MailMessageSummary,
+  type MailPage,
+  type MailProviderKind,
+  type MailQuery,
+  type MailReaderService,
+  type MailSyncCursor,
+  type MailThreadDetail,
+  type MailThreadSummary,
+} from "./mail-contracts.js";
 export type {
   BodyCliffState,
   BodySensorPacket,
@@ -30,6 +57,7 @@ import {
   type NativeLanHttpRequest,
   type NativeLanRoomInfo,
   type NativeLanRoomPort,
+  type NativeSystemCalendarPort,
   type PluginAuthSnapshot,
   type PluginCategory,
   type PluginDependencyStatus,
@@ -44,8 +72,16 @@ import {
   type PluginSnapshot,
   type PluginStagePresentation,
   type PluginVoiceTool,
+  type PluginWebSocketConnection,
   type ResumableStageView,
   type StageDrawerDetent,
+  type SystemCalendarAttendee,
+  type SystemCalendarEvent,
+  type SystemCalendarEventInput,
+  type SystemCalendarEventPatch,
+  type SystemCalendarEventsQuery,
+  type SystemCalendarInfo,
+  type SystemCalendarPermissionStatus,
   type ToolCallBailResult,
   type UserTurnBailResult,
 } from "./shared-types.js";
@@ -65,6 +101,7 @@ export {
   type NativeLanHttpRequest,
   type NativeLanRoomInfo,
   type NativeLanRoomPort,
+  type NativeSystemCalendarPort,
   type PluginAuthSnapshot,
   type PluginCategory,
   type PluginDependencyStatus,
@@ -79,8 +116,16 @@ export {
   type PluginSnapshot,
   type PluginStagePresentation,
   type PluginVoiceTool,
+  type PluginWebSocketConnection,
   type ResumableStageView,
   type StageDrawerDetent,
+  type SystemCalendarAttendee,
+  type SystemCalendarEvent,
+  type SystemCalendarEventInput,
+  type SystemCalendarEventPatch,
+  type SystemCalendarEventsQuery,
+  type SystemCalendarInfo,
+  type SystemCalendarPermissionStatus,
   type ToolCallBailResult,
   type UserTurnBailResult,
 };
@@ -114,6 +159,26 @@ export interface PluginStorage {
   set<T = unknown>(key: string, value: T): void;
   delete(key: string): void;
   entries(): Record<string, unknown>;
+}
+
+export interface PluginPaths {
+  readonly dataDir: string;
+  readonly cacheDir: string;
+}
+
+export interface PluginSecretCapability {
+  get(key: string): string | undefined;
+  set(key: string, value: string): void;
+  delete(key: string): void;
+  keys(): string[];
+}
+
+export interface PluginNetworkCapability {
+  connectWebSocket(
+    url: string,
+    options?: { readonly headers?: Record<string, string> },
+    scope?: EffectScope,
+  ): Promise<PluginWebSocketConnection>;
 }
 
 export interface PluginTaskContext {
@@ -270,12 +335,24 @@ export interface PluginMotionCapability {
   ): Promise<{ readonly sessionId: string; close(): void }>;
 }
 
+export interface PluginSystemCalendarCapability {
+  permissionStatus(): SystemCalendarPermissionStatus;
+  requestPermission(): Promise<SystemCalendarPermissionStatus>;
+  openSettings?(): Promise<boolean>;
+  listCalendars(): Promise<readonly SystemCalendarInfo[]>;
+  listEvents(query: SystemCalendarEventsQuery): Promise<readonly SystemCalendarEvent[]>;
+  createEvent(input: SystemCalendarEventInput): Promise<SystemCalendarEvent>;
+  updateEvent(eventId: string, patch: SystemCalendarEventPatch): Promise<SystemCalendarEvent>;
+  deleteEvent(eventId: string, calendarId?: string): Promise<void>;
+}
+
 export interface PluginSpeakOptions {
   readonly spokenText: string;
   readonly contextNote?: string;
   readonly delivery?: "when_idle" | "interrupt";
   readonly capturePolicy?: "duplex" | "muted_broadcast";
   readonly verbatim?: boolean;
+  readonly respectQuietHours?: boolean;
   readonly holdAliveMs?: number;
   readonly closeToStandbyOnComplete?: boolean;
   readonly signal?: AbortSignal;
@@ -285,7 +362,11 @@ export type PluginContextSlice = Dispose & {
   updateSummary(summary: string): void;
 };
 
+export type { DecisionAnswer, DecisionQuestion, DecisionRequest, DecisionResult } from "../decision.js";
+import type { DecisionRequest, DecisionResult } from "../decision.js";
+
 export interface PluginAiCapability {
+  decide(request: DecisionRequest): Promise<DecisionResult>;
   useContextSlice(
     slice: { readonly summary: string; readonly priority?: number },
     scope?: EffectScope,
@@ -309,6 +390,7 @@ export interface PluginAiCapability {
   interceptToolCall(
     guard: (call: {
       channel: "voice" | "task";
+      sessionId?: string;
       toolName: string;
       approvalMode: string;
       arguments: Record<string, unknown>;
@@ -325,8 +407,15 @@ export interface PluginAiCapability {
     scope?: EffectScope,
   ): Dispose;
   speak(options: PluginSpeakOptions): Promise<{ readonly completed: boolean; readonly interruptedReason?: string }>;
-  listenUntil(deadlineMs: number, signal: AbortSignal): Promise<void>;
-  runBackgroundTask(prompt: string): Promise<{ readonly taskId: string; readonly answer: string }>;
+  prepareBroadcast?(): Promise<void>;
+  releaseBroadcast?(): void;
+  listenUntil(deadlineMs: number, signal: AbortSignal, onTranscript?: (text: string) => boolean): Promise<void>;
+  isQuietHoursNow(): boolean;
+  complete(request: PluginLlmCompleteRequest): Promise<{ readonly text: string }>;
+  runBackgroundTask(
+    prompt: string,
+    options?: PluginBackgroundTaskOptions,
+  ): Promise<PluginBackgroundTaskResult>;
 }
 
 export interface PluginContext<TState = Record<string, unknown>> {
@@ -335,6 +424,7 @@ export interface PluginContext<TState = Record<string, unknown>> {
   forkScope(label?: string): EffectScope;
   readonly services: PluginServiceRegistry;
   readonly storage: PluginStorage;
+  readonly paths: PluginPaths;
 
   enabled(): boolean;
   lifecycle(): PluginLifecycleState;
@@ -355,13 +445,20 @@ export interface PluginContext<TState = Record<string, unknown>> {
   readonly body?: PluginBodyCapability;
   readonly vision?: PluginVisionCapability;
   readonly motion?: PluginMotionCapability;
+  readonly calendar?: PluginSystemCalendarCapability;
   readonly lan?: PluginLanRoomCapability;
+  readonly secrets?: PluginSecretCapability;
+  readonly network?: PluginNetworkCapability;
   readonly ai?: PluginAiCapability;
   readonly stage?: PluginStageCapability;
 }
 
 export interface PluginRuntime<TCommand = unknown, TResult = unknown> {
   start(): Promise<void>;
+  readonly guestCommand?: {
+    readonly executable: string;
+    onResult(operation: string, error?: Record<string, unknown>): void;
+  };
   stop?(reason: "disabled" | "dependency_lost" | "app_shutdown"): Promise<void>;
   configure?(values: Record<string, string>): Promise<void>;
   handleCommand?(command: TCommand): Promise<TResult>;
@@ -376,6 +473,7 @@ export interface PluginRuntime<TCommand = unknown, TResult = unknown> {
 export interface PluginDefinition<TState = any, TCommand = any> {
   readonly manifest: PluginManifest;
   initialState(storage: PluginStorage): TState;
+  uninstall?(): Promise<void> | void;
   migrate?(fromVersion: string, toVersion: string, storage: PluginStorage): Promise<void> | void;
   create(context: PluginContext<TState>): PluginRuntime<TCommand>;
 }

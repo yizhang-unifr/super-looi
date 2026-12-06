@@ -45,6 +45,7 @@ export interface LlmModelManagerHooks {
   setConversationState: (state: ConversationState) => void;
   onBeforeExecutorRebuild: () => Promise<void>;
   onSelectionCommitted: (selection: ActiveLlmSelection) => void;
+  onMutationSettled?: () => void;
 }
 
 /**
@@ -274,6 +275,7 @@ export class LlmModelManager {
       return nextEnvelope;
     } finally {
       this.mutating = false;
+      this.hooks.onMutationSettled?.();
     }
   }
 
@@ -493,7 +495,9 @@ export class LlmModelManager {
       }
       if (auth.auth.apiKey) headers.Authorization = `Bearer ${auth.auth.apiKey}`;
       const baseUrl =
-        providerId === "custom" ? envelope.custom?.baseUrl : channel.baseUrl;
+        providerId === "custom"
+          ? envelope.custom?.baseUrl
+          : channel.modelListBaseUrl ?? channel.baseUrl;
       if (!baseUrl) return this.snapshot();
       const knownChatIds =
         credential.type === "api_key"

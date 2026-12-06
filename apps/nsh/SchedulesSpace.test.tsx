@@ -105,12 +105,46 @@ test("Schedules rules master-detail: filter, toggle, unconfirmed banner, CRUD, A
   // Daytime nowIso (14:00:00) outside 23:00-08:00 must keep header dot hidden regardless of wall clock
   expect(app.shows("quiet-active-header-dot")).toBe(false);
 
+  // Verify renamed "自动" nav label, human-readable condition card, and hidden script filename/runtime
+  expect(app.texts()).toContain("自动");
+  await app.waitFor("schedule-precheck-card");
+  expect(
+    app.shows(
+      "id:schedule-precheck-card >> text:当 PR #42 的所有检查通过且无阻塞评论时触发",
+    ),
+  ).toBe(true);
+  expect(
+    app
+      .texts()
+      .some((text) => text.includes("precheck.py") || text.includes("python3")),
+  ).toBe(false);
+
+  // Edit precheck description via dialog and confirm script path stays hidden
+  await app.press("schedule-edit-rule-btn");
+  await app.waitFor("rule-dialog-precheck-desc-input");
+  await app.clear("rule-dialog-precheck-desc-input");
+  await app.type(
+    "rule-dialog-precheck-desc-input",
+    "当 PR #42 全部检查通过且批准后触发",
+  );
+  await app.press("rule-dialog-save-btn");
+  await app.waitUntil(() =>
+    app.shows(
+      "id:schedule-precheck-card >> text:当 PR #42 全部检查通过且批准后触发",
+    ),
+  );
+  expect(
+    app
+      .texts()
+      .some((text) => text.includes("precheck.py") || text.includes("python3")),
+  ).toBe(false);
+
   // Switch briefly to Quiet subview to verify daytime status text without wall-clock interference, then back to Rules
   await app.press("schedules-subview-quiet");
   await app.waitFor("quiet-live-status");
   expect(
     app.shows(
-      "id:quiet-live-status >> text:当前为常规时段（重要定时结果将按配置提醒）",
+      "id:quiet-live-status >> text:当前为常规时段（重要自动化结果将按配置提醒）",
     ),
   ).toBe(true);
   await app.press("schedules-subview-rules");
@@ -216,7 +250,7 @@ test("Schedules rules master-detail: filter, toggle, unconfirmed banner, CRUD, A
   expect(app.shows("id:probe-face-surface >> text:compose:open")).toBe(true);
 });
 
-test("Quiet hours multi-window cross-midnight, exact alarm degraded, and GitHub PAT save/verify/clear", async () => {
+test("Quiet hours multi-window cross-midnight and exact alarm settings", async () => {
   const app = await open("./SchedulesSpaceProbe.tsx", {
     width: 844,
     height: 390,
@@ -236,7 +270,7 @@ test("Quiet hours multi-window cross-midnight, exact alarm degraded, and GitHub 
   await app.waitFor("quiet-active-header-dot");
   expect(
     app.shows(
-      "id:quiet-live-status >> text:当前处于勿扰时段（定时检查照常运行，语音与通知保持静音）",
+      "id:quiet-live-status >> text:当前处于勿扰时段（自动检查照常运行，语音与通知保持静音）",
     ),
   ).toBe(true);
   expect(app.shows("id:quiet-window-card-w1 >> text:23:00 – 次日 08:00 · 每天")).toBe(true);
@@ -245,13 +279,13 @@ test("Quiet hours multi-window cross-midnight, exact alarm degraded, and GitHub 
   await app.press("quiet-master-toggle");
   await app.waitUntil(() =>
     app.shows(
-      "id:quiet-live-status >> text:当前为常规时段（重要定时结果将按配置提醒）",
+      "id:quiet-live-status >> text:当前为常规时段（重要自动化结果将按配置提醒）",
     ),
   );
   await app.press("quiet-master-toggle");
   await app.waitUntil(() =>
     app.shows(
-      "id:quiet-live-status >> text:当前处于勿扰时段（定时检查照常运行，语音与通知保持静音）",
+      "id:quiet-live-status >> text:当前处于勿扰时段（自动检查照常运行，语音与通知保持静音）",
     ),
   );
 
@@ -274,57 +308,7 @@ test("Quiet hours multi-window cross-midnight, exact alarm degraded, and GitHub 
   await app.press("schedule-open-exact-alarm-settings");
   await app.waitUntil(() => app.shows("id:probe-opened-exact-count >> text:opened:1"));
 
-  // Invalid PAT containing whitespace surfaces translated runtime error (never raw @looi: key)
-  await app.type("github-pat-input", "bad token");
-  await app.press("github-pat-save-btn");
-  await app.waitFor("github-pat-error");
-  expect(app.shows("github-pat-error")).toBe(true);
-  expect(app.texts()).toContain("请填写有效的 GitHub 只读访问令牌");
-  expect(app.texts().some((line) => line.includes("@looi:"))).toBe(false);
-  await app.clear("github-pat-input");
-
-  // GitHub PAT save (clears plaintext input!), verify OK, and clear
-  await app.type("github-pat-input", "github_pat_test_secret_7890");
-  await app.press("github-pat-save-btn");
-  await app.waitUntil(() => app.value("github-pat-input") === "");
-  expect(
-    app.shows("id:github-pat-status-badge >> text:已配置 · 令牌 ••••••••7890"),
-  ).toBe(true);
-
-  await app.press("github-pat-verify-btn");
-  await app.waitFor("github-pat-verify-ok");
-  expect(app.shows("id:github-pat-verify-ok >> text:校验通过 · 配额剩余 4991 / 5000")).toBe(
-    true,
-  );
-
-  await app.press("github-pat-clear-btn");
-  await app.waitUntil(() => app.shows("id:github-pat-status-badge >> text:未配置"));
-
-  // GitHub verify error preserves stage/code/reason
-  const failApp = await open("./SchedulesSpaceProbe.tsx", {
-    width: 844,
-    height: 390,
-    locale: "zh-CN",
-    colorScheme: "dark",
-    reducedMotion: true,
-    host: {
-      params: {
-        initialSpace: "schedules",
-        initialSubView: "quiet",
-        verifyFailMode: true,
-      },
-    },
-  });
-  await failApp.waitFor("github-pat-input");
-  await failApp.type("github-pat-input", "github_pat_bad_0001");
-  await failApp.press("github-pat-save-btn");
-  await failApp.press("github-pat-verify-btn");
-  await failApp.waitFor("github-pat-verify-error");
-  expect(
-    failApp.shows(
-      "id:github-pat-verify-error >> text:[stage=github.verify code=401] Bad credentials",
-    ),
-  ).toBe(true);
+  expect(app.shows("github-pat-card")).toBe(false);
 });
 
 test("Multi-task pendingInteractions UI queue isolation, dark mode, reducedMotion, and English i18n", async () => {
@@ -353,7 +337,7 @@ test("Multi-task pendingInteractions UI queue isolation, dark mode, reducedMotio
   // Answering foreground approval advances cleanly to schedule interaction (never drops it!)
   await app.press("probe-interaction-allow");
   await app.waitUntil(() =>
-    app.shows("id:interaction-attribution >> text:定时任务 · 自动部署确认"),
+    app.shows("id:interaction-attribution >> text:自动化任务 · 自动部署确认"),
   );
   expect(app.shows("interaction-queue-badge")).toBe(false);
 
@@ -378,9 +362,9 @@ test("Multi-task pendingInteractions UI queue isolation, dark mode, reducedMotio
     },
   });
   await enApp.waitFor("nav-schedules");
-  expect(enApp.texts()).toContain("Schedules");
-  expect(enApp.texts()).toContain("Rules · 3");
+  expect(enApp.texts()).toContain("Auto");
+  expect(enApp.texts()).toContain("Automations · 3");
   expect(enApp.texts()).toContain("Quiet hours");
-  expect(enApp.texts()).toContain("GitHub read-only PAT");
+  expect(enApp.texts()).toContain("Quiet windows");
   enApp.dispose();
 });

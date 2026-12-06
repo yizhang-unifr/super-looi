@@ -1,12 +1,18 @@
-import fs from "node:fs";
+import path from "node:path";
 import { Buffer } from "node:buffer";
 import { PluginKernelError } from "../../../runtime/plugins/errors.js";
+import {
+  downloadStagedArchive,
+  type CliDownloadProgress,
+} from "../../../runtime/plugins/cli-archive.js";
 
 const registry = "https://registry.npmjs.org/@openai%2fcodex";
 const stableVersion = /^(\d+)\.(\d+)\.(\d+)$/;
 
-export const installedBin = "/root/.looi-codex/current";
-export const bundledBin = "/usr/local/bin";
+export const installedBin = "/root/.looi-codex/v172/current";
+export const cloudHelper = "/root/.looi-codex/cloud/" + process.env.LOOI_CODEX_HELPER_SHA256;
+export const missingCli = "codex-cli not installed";
+export const missingCloudHelper = "looi-cloud not installed";
 
 export function versionIsNewer(candidate: string, installed: string): boolean {
   const left = stableVersion.exec(candidate);
@@ -21,16 +27,25 @@ export function versionIsNewer(candidate: string, installed: string): boolean {
 
 async function npmManifest(tag: string, signal?: AbortSignal) {
   const stage = "codex.update.registry";
-  const timeout = AbortSignal.timeout(15_000);
-  const response = await fetch(`${registry}/${tag}`, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-  if (!response.ok) {
-    throw new PluginKernelError({ stage, code: response.status, reason: await response.text() || response.statusText });
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) controller.abort(signal.reason);
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new DOMException("Registry request timed out", "TimeoutError")), 15_000);
+  try {
+    const response = await fetch(`${registry}/${tag}`, { signal: controller.signal });
+    if (!response.ok) {
+      throw new PluginKernelError({ stage, code: response.status, reason: await response.text() || response.statusText });
+    }
+    return response.json();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
-  return response.json();
 }
 
-export async function latestCliVersion(): Promise<string> {
-  const { version } = await npmManifest("latest");
+export async function latestCliVersion(signal?: AbortSignal): Promise<string> {
+  const { version } = await npmManifest("latest", signal);
   if (typeof version !== "string" || !stableVersion.test(version)) {
     throw new PluginKernelError({ stage: "codex.update.registry", code: "ERR_CODEX_VERSION", reason: "npm latest did not return a stable Codex version" });
   }
@@ -47,36 +62,110 @@ export async function cliArchive(version: string, signal?: AbortSignal): Promise
   return { url, sha512: Buffer.from(integrity[1]!, "base64").toString("hex") };
 }
 
-export async function downloadCliArchive(url: string, destination: string, signal: AbortSignal): Promise<void> {
-  const response = await fetch(url, { signal, redirect: "error" });
-  if (!response.ok) {
-    throw new PluginKernelError({ stage: "codex.update.download", code: response.status, reason: await response.text() || response.statusText });
-  }
-  if (!response.body) {
-    throw new PluginKernelError({ stage: "codex.update.download", code: "ERR_CODEX_ARCHIVE_BODY", reason: "npm returned an empty archive response" });
-  }
-  const reader = response.body.getReader();
-  try {
-    fs.writeFileSync(destination, "");
-    for (;;) {
-      signal.throwIfAborted();
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      fs.appendFileSync(destination, chunk.value);
-    }
-  } finally {
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
+export async function downloadCliArchive(
+  url: string,
+  destination: string,
+  signal: AbortSignal,
+  options?: {
+    readonly expectedSha512?: string;
+    readonly onProgress?: (progress: CliDownloadProgress) => void;
+    readonly maxAttempts?: number;
+    readonly retryDelayMs?: number;
+  },
+): Promise<void> {
+  await downloadStagedArchive({
+    url,
+    destination,
+    stage: "codex.update.download",
+    pluginId: "codex",
+    expectedSha512: options?.expectedSha512,
+    redirect: "error",
+    signal,
+    maxAttempts: options?.maxAttempts ?? 3,
+    retryDelayMs: options?.retryDelayMs ?? 1_000,
+    onProgress: options?.onProgress,
+  });
 }
 
-// Alpine's BusyBox extracts the archive staged through the App's workspace mount.
+const linkCliCommands = String.raw`mkdir -p /usr/local/bin
+for name in codex codex-code-mode-host; do
+  link=/usr/local/bin/$name
+  if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+    ln -sfn "$current/$name" "$link"
+  fi
+done`;
+
+const helperUrl = process.env.LOOI_CODEX_HELPER_URL;
+const helperSha = process.env.LOOI_CODEX_HELPER_SHA256;
+const developmentHelper = helperUrl?.startsWith("file:/workspace/") ? helperUrl.slice(5) : undefined;
+const stagedHostHelper =
+  helperSha && helperUrl?.startsWith("https://")
+    ? `/workspace/.looi-plugin-tools/${helperSha}`
+    : undefined;
+const stagedHelperPath = developmentHelper ?? stagedHostHelper;
+export const removeStagedHelper = stagedHelperPath ? `rm -f '${stagedHelperPath}'` : "";
+
+export async function ensureStagedCloudHelper(
+  archiveDirectory: string,
+  signal?: AbortSignal,
+  options?: { maxAttempts?: number; retryDelayMs?: number; onProgress?: (progress: CliDownloadProgress) => void },
+): Promise<boolean> {
+  if (!helperUrl || !helperSha || !helperUrl.startsWith("https://")) {
+    return false;
+  }
+  const destination = path.join(archiveDirectory, ".looi-plugin-tools", helperSha);
+  await downloadStagedArchive({
+    url: helperUrl,
+    destination,
+    stage: "codex.helper.download",
+    pluginId: "codex",
+    expectedSha256: helperSha,
+    redirect: "follow",
+    signal,
+    maxAttempts: options?.maxAttempts ?? 3,
+    retryDelayMs: options?.retryDelayMs ?? 1_000,
+    onProgress: options?.onProgress,
+  });
+  return true;
+}
+
+const prepareHelper = stagedHelperPath
+  ? `if [ ! -f '${stagedHelperPath}' ]; then
+    echo "${missingCloudHelper}"
+    exit 0
+  fi
+  cp '${stagedHelperPath}' "$stage/looi-cloud"
+  printf '%s  %s\\n' '${helperSha}' "$stage/looi-cloud" | sha256sum -c - >&2`
+  : `printf 'looi-cloud helper source is not configured\\n' >&2
+  exit 1`;
+
+export const probeCliScript = String.raw`
+set -eu
+if [ ! -x "${cloudHelper}" ]; then
+  mkdir -p /root/.looi-codex/cloud
+  stage=$(mktemp -d /root/.looi-codex/cloud/install.XXXXXX)
+  trap 'rm -rf "$stage"' EXIT
+  ${prepareHelper}
+  chmod 755 "$stage/looi-cloud"
+  mv "$stage/looi-cloud" "${cloudHelper}"
+fi
+${removeStagedHelper}
+current=${installedBin}
+if [ ! -e "$current" ] && [ ! -L "$current" ]; then
+  echo "${missingCli}"
+  exit 0
+fi
+${linkCliCommands}
+exec "$current/codex" --version
+`;
+
+// The guest extracts the archive staged through the App's workspace mount.
 // Both executables switch together only after the staged CLI runs in the guest.
 export const installCliScript = String.raw`
 set -eu
 stage=prepare
 trap 'status=$?; if [ "$status" -ne 0 ]; then printf "[stage=codex.update.%s code=%s] Command failed\n" "$stage" "$status" >&2; fi' EXIT
-base=/root/.looi-codex
+base=/root/.looi-codex/v172
 mkdir -p "$base"
 current=$base/current
 old=$(readlink "$current" || :)
@@ -105,6 +194,7 @@ if [ "$actual" != "codex-cli $3" ]; then
   exit 1
 fi
 stage=activate
+${linkCliCommands}
 ln -s "$staging/bin" "$staging/next"
 mv -Tf "$staging/next" "$current"
 case "$old" in "$base"/install.*/bin) rm -rf "${"$"}{old%/bin}" ;; esac

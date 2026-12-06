@@ -1,5 +1,6 @@
 export type PluginCategory =
   | "productivity"
+  | "connectors"
   | "vision_motion"
   | "games_social"
   | "persona_expression"
@@ -8,6 +9,7 @@ export type PluginCategory =
 
 export const PLUGIN_CATEGORIES: readonly PluginCategory[] = [
   "productivity",
+  "connectors",
   "vision_motion",
   "games_social",
   "persona_expression",
@@ -22,13 +24,18 @@ export const PLUGIN_PERMISSIONS = [
   "camera.front",
   "camera.back",
   "sensor.motion",
+  "calendar.system",
+  "storage.secrets",
   "ai.tools",
   "ai.context",
   "ai.intercept",
+  "ai.llm",
+  "ai.decision",
   "ai.proactive",
   "stage.ui",
   "linux.exec",
   "network.https",
+  "network.websocket",
   "network.lan_room",
 ] as const;
 
@@ -53,7 +60,7 @@ export interface PluginServiceDependency {
   readonly optional?: boolean;
 }
 
-export const HOST_PLUGIN_API_VERSION = 2;
+export const HOST_PLUGIN_API_VERSION = 5;
 
 export interface PluginManifest {
   readonly id: string;
@@ -62,6 +69,7 @@ export interface PluginManifest {
   readonly builtinCore?: boolean;
   readonly category: PluginCategory;
   readonly icon: string;
+  readonly iconDataUrl?: string;
   readonly name: LocalizedText;
   readonly summary: LocalizedText;
   readonly author: { readonly name: string; readonly verified?: boolean };
@@ -73,6 +81,14 @@ export interface PluginManifest {
     readonly packageUrl?: string;
     readonly changelog?: LocalizedText;
   };
+}
+
+export interface CliDownloadProgress {
+  readonly phase: "downloading" | "verifying" | "extracting";
+  readonly downloadedBytes: number;
+  readonly totalBytes?: number;
+  readonly attempt: number;
+  readonly maxAttempts: number;
 }
 
 export interface PluginFailure {
@@ -170,6 +186,7 @@ export interface PluginSnapshot<TState = Record<string, unknown>> {
   name: string;
   description: string;
   category: PluginCategory;
+  installed?: boolean;
   /** Strictly the plugin package SemVer from manifest.version */
   version: string;
   enabled: boolean;
@@ -185,7 +202,19 @@ export interface PluginSnapshot<TState = Record<string, unknown>> {
   stagePresentation?: PluginStagePresentation;
 }
 
+/** Cross-device recovery provided by the plugin that owns the identity and URL. */
+export interface PluginPermissionRequest {
+  key: string;
+  actor: "user" | "admin";
+  title: LocalizedText;
+  description: LocalizedText;
+  scopes: string[];
+  url: string;
+  copyText: LocalizedText;
+}
+
 export type PluginEvent =
+  | { type: "permission_changed"; pluginId: string; operation: string; request?: PluginPermissionRequest }
   | { type: "state_changed"; pluginId: string; snapshot: PluginSnapshot<any> }
   | { type: "auth_challenge"; pluginId: string; sessionId: string; url: string }
   | { type: "execution_output"; pluginId: string; callId: string; stream: "stdout" | "stderr"; text: string }
@@ -646,4 +675,96 @@ export interface NativeLanRoomPort {
   setForeground(active: boolean): void;
   stopAll(): void;
   dispose?(): void;
+}
+
+export interface PluginWebSocketConnection {
+  write(data: string | Uint8Array): Promise<void>;
+  read(): Promise<string | Uint8Array | null>;
+  close(code?: number | null, reason?: string | null): Promise<void>;
+  readonly closeCode?: number | null;
+  readonly closeReason?: string | null;
+  dispose?(): void;
+}
+
+export type SystemCalendarPermissionStatus =
+  | "granted"
+  | "write_only"
+  | "read_only"
+  | "denied"
+  | "undetermined"
+  | "unavailable";
+
+export interface SystemCalendarInfo {
+  readonly id: string;
+  readonly title: string;
+  readonly accountName?: string;
+  readonly accountType?: string;
+  readonly color?: string;
+  readonly readOnly: boolean;
+  readonly isPrimary?: boolean;
+}
+
+export interface SystemCalendarAttendee {
+  readonly name?: string;
+  readonly email?: string;
+  readonly status?: "accepted" | "declined" | "tentative" | "needs_action";
+}
+
+export interface SystemCalendarEvent {
+  readonly id: string;
+  readonly calendarId: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly location?: string;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly allDay: boolean;
+  readonly timeZone?: string;
+  readonly url?: string;
+  readonly status?: "confirmed" | "tentative" | "cancelled";
+  readonly attendees?: readonly SystemCalendarAttendee[];
+  readonly organizer?: string;
+  readonly recurrenceRule?: string;
+  readonly occurrenceStartMs?: number;
+}
+
+export interface SystemCalendarEventsQuery {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly calendarIds?: readonly string[];
+}
+
+export interface SystemCalendarEventInput {
+  readonly calendarId?: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly location?: string;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly allDay?: boolean;
+  readonly timeZone?: string;
+  readonly url?: string;
+}
+
+export interface SystemCalendarEventPatch {
+  readonly calendarId?: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly location?: string;
+  readonly startMs?: number;
+  readonly endMs?: number;
+  readonly allDay?: boolean;
+  readonly timeZone?: string;
+  readonly url?: string;
+}
+
+export interface NativeSystemCalendarPort {
+  permissionStatus(): SystemCalendarPermissionStatus;
+  requestPermission(): Promise<SystemCalendarPermissionStatus>;
+  openSettings?(): Promise<boolean>;
+  listCalendars(): Promise<readonly SystemCalendarInfo[]>;
+  listEvents(query: SystemCalendarEventsQuery): Promise<readonly SystemCalendarEvent[]>;
+  createEvent(input: SystemCalendarEventInput): Promise<SystemCalendarEvent>;
+  updateEvent(eventId: string, patch: SystemCalendarEventPatch): Promise<SystemCalendarEvent>;
+  deleteEvent(eventId: string, calendarId?: string): Promise<void>;
 }

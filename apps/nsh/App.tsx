@@ -1,15 +1,25 @@
 import { t } from "./i18n";
-import { effect, host, mount, signal, Text, View } from "nsh";
+import { appInfo, effect, host, mount, signal, Text, View } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import { createAppStore } from "./store";
 import { ActionButton, Panel, TextField } from "./ui/Controls";
+import { developmentHost } from "./generated/looi-runtime.js";
+import { DeveloperToolsView } from "./ui/DeveloperToolsView";
+import { PluginPermissionPanel } from "./ui/PluginPermissionPanel";
 import { ManagementShell } from "./ui/ManagementShell";
 import { RetainedPage } from "./ui/RetainedPage";
 import { MorphableStage } from "./ui/stage/MorphableStage";
 
 function App() {
   const store = createAppStore();
-  BackHandler.on("press", () => store.goBack());
+  const development = developmentHost || appInfo().development;
+  const debugPage = signal<"home" | "registry" | null>(null);
+  const backFromDebug = () => debugPage.set(debugPage() === "registry" ? "home" : null);
+  BackHandler.on("press", () => {
+    if (!debugPage()) return store.goBack();
+    backFromDebug();
+    return true;
+  });
   const missingCutout = signal({ left: 0, right: 0 });
   host.on<{ left: number; right: number }>("super-looi/display-cutout", (insets) => {
     if (missingCutout().left !== insets.left || missingCutout().right !== insets.right)
@@ -114,9 +124,10 @@ function App() {
           : "flex-1 bg-background"
       }
     >
+      <View class="flex-1 min-h-0" style={{ display: debugPage() ? "none" : "flex" }}>
       <RetainedPage active={store.activeSpace() === "face"}>
         <MorphableStage
-          active={store.activeSpace() === "face"}
+          active={store.activeSpace() === "face" && debugPage() === null}
           ready={store.ready()}
           busy={store.busy()}
           cutoutInsets={missingCutout()}
@@ -137,6 +148,7 @@ function App() {
           onToggleCompose={() => compose.set(!compose())}
           onChangeDraft={(value) => draft.set(value)}
           onSubmitDraft={send}
+          onOpenAgentTools={development ? () => debugPage.set("home") : undefined}
           onOpenSettings={() => store.openSpace("models")}
           onOpenResponse={() => responseOpen.set(true)}
           onExitStage={(id) => store.exitPluginStage(id)}
@@ -153,15 +165,24 @@ function App() {
         <ManagementShell
           store={store}
           cutoutInsets={missingCutout()}
-          onNewConversation={() => {
-            if (store.newConversation()) {
-              store.backToFace();
-              compose.set(true);
-            }
-          }}
         />
       </RetainedPage>
 
+      </View>
+
+      <If when={development && debugPage() !== null}>
+        <DeveloperToolsView cutoutInsets={missingCutout()} store={store} page={debugPage() ?? "home"}
+          onOpenRegistry={() => debugPage.set("registry")} onBack={backFromDebug} />
+      </If>
+
+      <PluginPermissionPanel
+        request={store.interaction() || responseOpen() ? undefined : store.activePermissionPrompt()}
+        locale={store.effectiveLocale()}
+        onClose={() => {
+          const prompt = store.activePermissionPrompt();
+          if (prompt) store.setPermissionDismissed(prompt.pluginId, prompt.key, true);
+        }}
+      />
       {/* Global View Response Modal */}
       <Panel
         open={responseOpen()}

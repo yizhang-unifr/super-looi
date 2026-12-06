@@ -3,14 +3,14 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { bundledBin, installedBin, installCliScript } from "./cli-update.js";
+import { cloudHelper, installedBin, installCliScript, probeCliScript, removeStagedHelper } from "./cli-update.js";
 import type { CliReceipt } from "../../../runtime/plugins/contracts.js";
 import type { LangfuseTracer, TraceContext } from "@super-looi/runtime/telemetry";
 
 export interface CliRequest {
   stage: string;
   args: string[];
-  operation?: "read_credentials" | "install_cli";
+  operation?: "read_credentials" | "install_cli" | "probe_cli" | "remove_cli";
   cwd?: string;
   timeoutMs: number;
   signal?: AbortSignal;
@@ -43,12 +43,26 @@ export function createCodexRunner(options: {
       handle.promise = new Promise((resolve) => {
         const receipt: CliReceipt = { id, stage: request.stage, args: request.args, state: "not_started", exitCode: null, stdout: "", stderr: "" };
         const privateOutput = request.operation === "read_credentials";
-        const executable = request.operation ? "/bin/busybox" : "codex";
-        const args = request.operation === "read_credentials"
-          ? ["cat", "/root/.codex/auth.json"]
-          : request.operation === "install_cli"
-            ? ["sh", "-c", installCliScript, "install-codex", ...request.args]
-            : ["-c", 'cli_auth_credentials_store="file"', ...request.args];
+        const cloud = request.stage === "cloud.submit" || request.stage === "cloud.status";
+        let executable = `${installedBin}/codex`;
+        let args = ["-c", 'cli_auth_credentials_store="file"', ...request.args];
+        if (cloud || privateOutput) {
+          executable = cloudHelper;
+          args = privateOutput ? ["credentials"] : request.args;
+        } else if (request.operation === "remove_cli") {
+          executable = "/bin/sh";
+          args = ["-ec", `for name in codex codex-code-mode-host; do
+            link=/usr/local/bin/$name
+            if [ "$(readlink "$link")" = "${installedBin}/$name" ]; then rm "$link"; fi
+          done
+          ${removeStagedHelper}
+          rm -rf /root/.looi-codex`];
+        } else if (request.operation === "probe_cli" || request.operation === "install_cli") {
+          executable = "/bin/sh";
+          args = request.operation === "probe_cli"
+            ? ["-c", probeCliScript]
+            : ["-c", installCliScript, "install-codex", ...request.args];
+        }
         const observation = options.tracer?.start(request.stage, "tool", options.traceContext?.(), {
           "langfuse.observation.input": { executable, args: request.args, cwd: request.cwd },
         });
@@ -87,7 +101,7 @@ export function createCodexRunner(options: {
             timeout: request.timeoutMs,
             env: {
               HOME: "/root",
-              PATH: `${installedBin}:${bundledBin}:/usr/bin:/bin:/usr/sbin:/sbin`,
+              PATH: `${installedBin}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
               SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
               ...(process.env.LOOI_CODEX_PROXY
                 ? { HTTP_PROXY: process.env.LOOI_CODEX_PROXY, HTTPS_PROXY: process.env.LOOI_CODEX_PROXY, NO_PROXY: "localhost,127.0.0.1,::1" }
@@ -141,6 +155,12 @@ export function createCodexRunner(options: {
                 ? receipt.stderr.match(/\[stage=(codex\.update\.\w+) code=\d+\]/)?.[1] ?? request.stage
                 : request.stage;
               receipt.failure = { stage, code: code ?? undefined, reason: receipt.stderr.trim() || receipt.stdout.trim() || `Codex exited with code ${code}` };
+            }
+            if ((cloud || privateOutput) && receipt.state === "exited" && code !== 0) {
+              try {
+                const failure = JSON.parse(receipt.stderr);
+                if (typeof failure.stage === "string" && typeof failure.reason === "string") receipt.failure = failure;
+              } catch { /* Keep the process failure if the guest did not emit a Cloud diagnostic. */ }
             }
             finish();
           });

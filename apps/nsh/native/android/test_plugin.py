@@ -43,29 +43,21 @@ class AndroidPluginTest(unittest.TestCase):
             linux = root / "linux"
             linux_libraries = linux / "android/jniLibs/arm64-v8a"
             linux_libraries.mkdir(parents=True)
-            for library in ("libproot.so", "libproot-loader.so", "liblooi-codex.so", "liblooi-codex-code-mode-host.so"):
+            for library in ("libproot.so", "libproot-loader.so"):
                 (linux_libraries / library).write_bytes(library.encode())
-            (linux / "alpine-minirootfs.tar.gz").write_bytes(b"linux rootfs")
+            (linux / "debian-13.8-arm64.tar.gz").write_bytes(b"linux rootfs")
             dex = root / "plugin.dex"
             dex.write_bytes(b"owned plugin test dex")
             first, second = root / "first.apk", root / "second.apk"
             application = "com.superlooi.nsh.SuperLooiApplication"
-            previous_cache = os.environ.get("LOOI_SHERPA_CACHE_DIR")
-            previous_linux = os.environ.get("LOOI_LINUX_CACHE_DIR")
-            os.environ["LOOI_SHERPA_CACHE_DIR"] = str(sherpa)
-            os.environ["LOOI_LINUX_CACHE_DIR"] = str(linux)
-            try:
+            from unittest.mock import patch
+            with patch.dict(os.environ, {
+                "LOOI_SHERPA_CACHE_DIR": str(sherpa),
+                "LOOI_LINUX_CACHE_DIR": str(linux),
+                "LOOI_LINUX_ROOTFS": str(linux / "debian-13.8-arm64.tar.gz"),
+            }):
                 merge(original, dex, first, application, False, "landscape")
                 merge(first, dex, second, application, False, "landscape")
-            finally:
-                if previous_cache is None:
-                    os.environ.pop("LOOI_SHERPA_CACHE_DIR", None)
-                else:
-                    os.environ["LOOI_SHERPA_CACHE_DIR"] = previous_cache
-                if previous_linux is None:
-                    os.environ.pop("LOOI_LINUX_CACHE_DIR", None)
-                else:
-                    os.environ["LOOI_LINUX_CACHE_DIR"] = previous_linux
             def tree(path):
                 return subprocess.check_output([str(tools / "aapt2"), "dump", "xmltree", "--file", "AndroidManifest.xml", str(path)], text=True)
             def strip_injected_components(text):
@@ -116,13 +108,13 @@ class AndroidPluginTest(unittest.TestCase):
                 self.assertEqual(result.read("classes3.dex"), dex.read_bytes())
                 self.assertNotIn("classes4.dex", result.namelist())
                 marker = json.loads(result.read("assets/super-looi-native-plugin.json"))
-                self.assertEqual(len(marker["native_libs"]), 6)
+                self.assertEqual(len(marker["native_libs"]), 4)
                 for library in ("libonnxruntime.so", "libsherpa-onnx-c-api.so"):
                     name = "lib/arm64-v8a/" + library
                     self.assertEqual(result.getinfo(name).compress_type, zipfile.ZIP_STORED)
                     self.assertEqual(result.read(name), (libraries / library).read_bytes())
-                self.assertEqual(result.read("assets/alpine-minirootfs.tar.gz"), b"linux rootfs")
-                for library in ("libproot.so", "libproot-loader.so", "liblooi-codex.so", "liblooi-codex-code-mode-host.so"):
+                self.assertEqual(result.read("assets/debian-13.8-arm64.tar.gz"), b"linux rootfs")
+                for library in ("libproot.so", "libproot-loader.so"):
                     name = "lib/arm64-v8a/" + library
                     self.assertEqual(result.read(name), (linux_libraries / library).read_bytes())
             # Add a missing permission without dropping an unrelated permission,
@@ -142,6 +134,8 @@ class AndroidPluginTest(unittest.TestCase):
                 "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
                 "android.permission.WAKE_LOCK",
                 "android.permission.SCHEDULE_EXACT_ALARM",
+                "android.permission.READ_CALENDAR",
+                "android.permission.WRITE_CALENDAR",
             ):
                 self.assertIn(required, permissions)
             for permission in permissions:

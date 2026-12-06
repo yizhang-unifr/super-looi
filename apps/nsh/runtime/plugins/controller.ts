@@ -2,7 +2,9 @@ import type { DatabaseSync } from "node:sqlite";
 import type { UserActionRef } from "@super-looi/contracts";
 import type { LangfuseTracer, TraceContext } from "@super-looi/runtime/telemetry";
 import type { RobotFaceController } from "@super-looi/runtime/face";
-import { createBuiltinPluginDefinitions } from "../../plugins/registry.js";
+import { visionPersonTrackerDefinition } from "../../plugins/vision-person-tracker/runtime/index.js";
+import { PluginKernelError, extractPluginFailure } from "./errors.js";
+import { PluginDistribution, type DevelopmentPackages, type PluginUiLoader } from "./distribution.js";
 import type { BodyRuntime } from "../body.js";
 import {
   VisionBroker,
@@ -19,21 +21,35 @@ import {
   createLanRoomCapability,
   type NativeLanRoomPort,
 } from "../lan-room.js";
+import {
+  SystemCalendarBroker,
+  createNativeSystemCalendarPort,
+  createSystemCalendarCapability,
+  type NativeSystemCalendarHost,
+} from "../system-calendar.js";
+import type { NativeSystemCalendarPort } from "./shared-types.js";
 import type { DualLoopAiBusBridge } from "./ai-bus.js";
-import type { PluginDefinition, PluginEvent, PluginTaskContext } from "./contracts.js";
+import type {
+  PluginBackgroundTaskOptions,
+  PluginBackgroundTaskResult,
+  PluginDefinition,
+  PluginEvent,
+  PluginLlmCompleteRequest,
+  PluginTaskContext,
+} from "./contracts.js";
 import {
   FaceDriverHub,
   createBodyCapability,
   createMotionCapability,
   createVisionCapability,
 } from "./embodied-drivers.js";
-import { PluginHost } from "./host.js";
+import { PluginHost, type PluginWebSocketConnector } from "./host.js";
 import type {
   NshPackageEnvelope,
   VerifiedNshPackage,
   VerifyNshPackageOptions,
 } from "./package-loader.js";
-import type { UiActionGuard } from "../vault.js";
+import type { UiActionGuard, Vault } from "../vault.js";
 
 /**
  * Coordinates the plugin microkernel (`PluginHost`) and the embodied hardware brokers
@@ -41,33 +57,45 @@ import type { UiActionGuard } from "../vault.js";
  */
 export class PluginController {
   readonly host: PluginHost;
+  private readonly distribution: PluginDistribution;
+  private packageQueue: Promise<unknown> = Promise.resolve();
   private readonly faceHub = new FaceDriverHub();
   private readonly visionBroker = new VisionBroker();
   private readonly motionBroker = new MotionBroker();
+  private readonly calendarBroker = new SystemCalendarBroker();
   private readonly lanRoomBroker = new LanRoomBroker();
 
   constructor(
     private readonly options: {
       database: DatabaseSync;
+      preparePluginUi?: PluginUiLoader;
+      developmentPackages?: DevelopmentPackages;
+      vault?: Vault;
       body: BodyRuntime;
       tracer: LangfuseTracer;
       traceContext: () => TraceContext | undefined;
+      connectWebSocket?: PluginWebSocketConnector;
+      isQuietHoursNow?: () => boolean;
+      getDefaultApprovalMode?: () => "ask" | "local_auto" | "yolo";
+      decide?: DualLoopAiBusBridge["decide"];
+      completePluginLlm?: (options: {
+        pluginId: string;
+        request: PluginLlmCompleteRequest;
+      }) => Promise<{ readonly text: string }>;
       runBackgroundTask: (options: {
         pluginId: string;
         prompt: string;
-      }) => Promise<{ readonly taskId: string; readonly answer: string }>;
+        options?: PluginBackgroundTaskOptions;
+      }) => Promise<PluginBackgroundTaskResult>;
       assertUiAction: UiActionGuard;
       isClosed: () => boolean;
     },
   ) {
+    this.distribution = new PluginDistribution(options.database,
+      { tracer: options.tracer, traceContext: options.traceContext }, options.preparePluginUi, undefined, options.developmentPackages);
     this.host = new PluginHost(
       options.database,
-      createBuiltinPluginDefinitions({
-        codex: {
-          tracer: options.tracer,
-          traceContext: options.traceContext,
-        },
-      }),
+      [visionPersonTrackerDefinition()],
       {
         createFaceCapability: (manifest, scope) =>
           this.faceHub.createCapability(manifest, scope),
@@ -77,13 +105,29 @@ export class PluginController {
           createVisionCapability(manifest, scope, this.visionBroker),
         createMotionCapability: (manifest, scope) =>
           createMotionCapability(manifest, scope, this.motionBroker),
+        createSystemCalendarCapability: (manifest, scope) =>
+          createSystemCalendarCapability(manifest, scope, this.calendarBroker),
         createLanCapability: (manifest, scope) =>
           createLanRoomCapability(manifest, scope, this.lanRoomBroker),
+        vault: options.vault,
+        connectWebSocket: options.connectWebSocket,
+        onSecretValuesChanged: (_pluginId, values) => {
+          for (const secret of values) {
+            options.tracer.registerSecret(secret);
+          }
+        },
         aiBridge: {
+          decide: options.decide,
           runBackgroundTask: options.runBackgroundTask,
+          ...(options.completePluginLlm ? { complete: options.completePluginLlm } : {}),
+          ...(options.isQuietHoursNow ? { isQuietHoursNow: options.isQuietHoursNow } : {}),
         },
       },
     );
+  }
+
+  secretValues(): string[] {
+    return this.host.secretValues();
   }
 
   get ai() {
@@ -95,7 +139,7 @@ export class PluginController {
   }
 
   snapshots() {
-    return this.host.snapshots();
+    return this.distribution.catalog(this.host.snapshots());
   }
 
   startStartupPlugins() {
@@ -128,6 +172,87 @@ export class PluginController {
     error: unknown,
   ) {
     return this.host.reportStageCrash(id, slot, error);
+  }
+
+  get watchesDevelopmentPackages() { return Boolean(this.options.developmentPackages); }
+
+  private refreshing?: Promise<void>;
+  refreshCatalog() {
+    if (!this.watchesDevelopmentPackages) return this.distribution.refresh(this.options.isClosed);
+    this.refreshing ??= this.distribution.refresh(this.options.isClosed).then(() => {
+      const update = async () => {
+        if (this.options.isClosed()) return;
+        const failures = [...this.distribution.developmentBuildErrors];
+        for (const { manifest } of this.distribution.developmentUpdates()) {
+          if (this.options.isClosed()) return;
+          try {
+            await this.loadPackage(manifest.id);
+          } catch (error) {
+            const failure = extractPluginFailure(error, "plugin.dev.reload");
+            failures.push(`${manifest.id} [${failure.stage} ${failure.code ?? ""}] ${failure.reason}`);
+          } finally {
+            if (!this.options.isClosed()) this.distribution.prune();
+          }
+        }
+        if (failures.length) throw new PluginKernelError({
+          stage: "plugin.dev.reload", code: "ERR_PLUGIN_RELOAD", reason: failures.join("\n"),
+        });
+      };
+      const result = this.packageQueue.then(update);
+      this.packageQueue = result.catch(() => {});
+      return result;
+    }).finally(() => { this.refreshing = undefined; });
+    return this.refreshing;
+  }
+
+  async restorePackages() {
+    for (const { id, digest } of this.distribution.installed()) {
+      try {
+        const prepared = await this.distribution.prepare(id, digest);
+        await this.host.installDefinition(prepared.definition, { restoring: true, mounted: () => {
+          this.distribution.save(prepared.definition.manifest, digest);
+          prepared.applyUi?.();
+        } });
+      } catch (error) {
+        this.distribution.failed(id, error);
+      }
+    }
+    this.distribution.prune();
+  }
+
+  private async loadPackage(id: string) {
+    const { digest, version } = await this.distribution.download(id);
+    const prepared = await this.distribution.prepare(id, digest);
+    if (prepared.definition.manifest.version !== version) throw new Error(`Package version differs from release ${version}`);
+    if (this.options.isClosed()) throw new Error("@looi:runtimeLocalRuntimeIsNotReady");
+    await this.host.installDefinition(prepared.definition, { mounted: () => {
+      this.distribution.save(prepared.definition.manifest, digest);
+      prepared.applyUi?.();
+    } });
+  }
+
+  changePackage(id: string, operation: "install" | "uninstall", action: UserActionRef) {
+    this.options.assertUiAction(action);
+    const run = async () => {
+      if (this.options.isClosed()) throw new Error("@looi:runtimeLocalRuntimeIsNotReady");
+      try {
+        if (operation === "uninstall") {
+          if (this.host.snapshots().some(plugin => plugin.id === id)) {
+            await this.host.uninstall(id, () => this.distribution.remove(id));
+          } else {
+            this.options.database.prepare("DELETE FROM plugin_installations WHERE id = ? AND source = 'marketplace'").run(id);
+            this.distribution.remove(id);
+          }
+          return;
+        }
+        await this.loadPackage(id);
+      } finally {
+        if (!this.options.isClosed()) this.distribution.prune();
+      }
+    };
+    const result = this.packageQueue.then(run, run);
+    this.packageQueue = result.catch(() => {});
+    return result;
   }
 
   installMarketplacePackage(
@@ -187,6 +312,14 @@ export class PluginController {
     this.lanRoomBroker.attachNativePort(port);
   }
 
+  attachNativeSystemCalendar(port: NativeSystemCalendarPort | null) {
+    this.calendarBroker.attachNativePort(port);
+  }
+
+  attachNativeSystemCalendarHost(host: NativeSystemCalendarHost | null) {
+    this.calendarBroker.attachNativePort(host ? createNativeSystemCalendarPort(host) : null);
+  }
+
   setLanRoomForegroundActive(active: boolean) {
     this.lanRoomBroker.setForegroundActive(active);
   }
@@ -210,7 +343,7 @@ export class PluginController {
     return this.host.ai.evaluateToolCall({
       channel: "voice",
       toolName: call.toolName,
-      approvalMode: "ask",
+      approvalMode: this.options.getDefaultApprovalMode?.() ?? "ask",
       arguments: call.arguments,
     });
   }
@@ -223,13 +356,17 @@ export class PluginController {
     return this.host.ai.assembleTurn({ channel: "voice", userText: text });
   }
 
+  reportGuestCommand(command: string, exitCode: number | null, stderr: string) {
+    this.host.reportGuestCommand(command, exitCode, stderr);
+  }
+
   subscribe(listener: (event: PluginEvent) => void) {
     return this.host.subscribe(listener);
   }
 
   async refresh(id: string) {
     await this.host.get(id).auth?.refresh();
-    return this.host.snapshots();
+    return this.distribution.catalog(this.host.snapshots());
   }
 
   async setEnabled(id: string, enabled: boolean, action: UserActionRef) {
@@ -281,9 +418,11 @@ export class PluginController {
 
   async close(): Promise<void> {
     try {
+      await this.packageQueue;
       await this.host.close();
     } finally {
       this.lanRoomBroker.close();
+      this.calendarBroker.close();
       this.visionBroker.close();
       this.motionBroker.close();
     }

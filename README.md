@@ -13,6 +13,10 @@ Super-LOOI is a personal AI agent that runs on your phone. Warm, expressive eyes
 
 Connect a LOOI dock to give your companion a body that can turn, tilt its head, and adjust its light. The agent and task runtime run on the phone, which connects directly to model, voice, and home services. Model inference and live voice use your accounts with the respective cloud providers.
 
+## Contributors welcome
+
+**We actively welcome and accept community PRs!** Help shape Super-LOOI by [opening issues](https://github.com/GrinZero/super-looi/issues/new/choose), proposing ideas, improving documentation, or [submitting pull requests](https://github.com/GrinZero/super-looi/pulls). First-time contributors are welcome, and small PRs need no prior approval. See our [open contributor program](CONTRIBUTING.md#open-contributor-program--开放贡献者计划).
+
 ## What it can do
 
 | Capability | What you can do with it |
@@ -21,7 +25,7 @@ Connect a LOOI dock to give your companion a body that can turn, tilt its head, 
 | 🎙️ **Wake word and live voice** | Local “Hey LOOI” detection while the app is in the foreground, with Doubao Duplex V3 or OpenAI Realtime for conversations. Voice can start agent tasks and check their progress. |
 | 🧠 **Bring your own model** | Connect OpenAI / ChatGPT, Kimi, MiniMax, Xiaomi MiMo, Zhipu / Z.AI, or a custom compatible API. Use an API key or subscription sign-in where available. |
 | 🛠️ **Get work done on your phone** | The agent reads and writes workspace files, runs shell commands, and asks you questions when it needs input. View progress, artifacts, terminal output, and conversation history in Tasks. Official OpenAI connections support web search with clickable sources. |
-| 🐧 **Linux inside your phone** | Embedded Alpine Linux runs through PRoot on Android and iSH on iOS. Install Git, Python, Node.js, pnpm, and other tools as needed. |
+| 🐧 **Linux inside your phone** | Embedded Debian Linux runs through PRoot on Android and iSH on iOS. Install Git, Python, Node.js, pnpm, and other tools as needed. |
 | 🏠 **A shared space for your home** | Connect directly to Xiaomi Home or use Home Assistant. Group devices by room and control lights, switches, and other capabilities with resizable tiles. Try the offline demo without any devices. |
 | 🤖 **Give LOOI a body** | Connect the dock over Bluetooth. Use the direction pad, head tilt slider, and light control manually, or ask the agent to operate them through text or voice. |
 | 🌗 **Make it your own** | Light and dark management themes, landscape layouts, and Simplified Chinese / English. Model and voice credentials are kept in system-backed secure storage. |
@@ -36,11 +40,12 @@ To build from source, you need:
 | --- | --- |
 | JavaScript | Node.js **24.9+**, pnpm **9.15.9** (pinned by the repository) |
 | Rust | **1.97+**, with the compilation targets for your platform |
+| Rust compiler cache | Kache **2.4.0**. Install once per build machine by running `cargo install kache --version 2.4.0 --locked` outside the checkout. [Worktree builds and cache diagnostics](docs/kache.md) |
 | iOS | macOS, Xcode, a connected iPhone, a development signing identity, and a provisioning profile |
 | Android | Android SDK / NDK, a JDK, and an Android phone with USB debugging enabled |
-| Linux guest build | On macOS, install `meson`, `ninja`, `llvm`, `lld`, and `libarchive`. See the [Linux Shell build guide](docs/nsh-linux-shell.md#构建). |
+| Linux guest build | On macOS, install Go 1.24+, `meson`, `ninja`, `llvm`, `lld`, and `libarchive`. See the [Linux Shell build guide](docs/nsh-linux-shell.md#构建). |
 
-The build scripts pin **NSH 0.5.0** and build the locked source revision if a matching CLI is unavailable. The first build also downloads the wake word model and Linux dependencies.
+The build scripts pin **NSH 0.7.0** and build the locked source revision if a matching CLI is unavailable. The first build also downloads the wake word model and Linux dependencies.
 
 ### 2. Clone and install
 
@@ -95,7 +100,7 @@ point me to the exact setting or step I need to complete.
 
 1. **Choose a model:** open the management space from the top-right corner of the companion screen. In **Models**, choose a provider and connection type, enter an API key or sign in with OAuth, then select a model.
 2. **Start a task:** return to the companion screen, open text chat, and enter a task. In **Tasks**, view progress, terminal output, and results, continue the conversation, or stop the task.
-3. **Enable voice:** save your live voice credentials in **Voice**. Wake word detection is enabled by default. Say “Hey LOOI” while the app is in the foreground, wait for the cue, and start speaking. You can also tap the voice button. It keeps listening after a reply and returns to standby after 12 seconds of silence.
+3. **Enable voice:** save your live voice credentials in **Voice**. Wake word detection is enabled by default. Say “Hey LOOI” while the app is in the foreground, wait for LOOI to enter listening mode, and start speaking. You can also tap the voice button. It keeps listening after a reply and returns to standby after 12 seconds of silence.
 4. **Connect your home:** link Xiaomi Home or Home Assistant in **Home**, or choose the offline demo to try it out. See [home connections](apps/nsh/README.md#家居连接).
 5. **Connect the dock:** if you have a LOOI dock, scan for it in **Dock** and connect over Bluetooth. Try the direction pad, head tilt, and light controls.
 
@@ -129,10 +134,10 @@ Refresh a connected provider's model list from its account API. See [`llm-provid
 
 ### Files and terminal
 
-Task files and the shell share `/workspace`. The embedded image includes basic Alpine / BusyBox commands. Ask the agent to install additional tools, or have it run:
+Task files and the shell share `/workspace`. The embedded image includes basic Debian / GNU commands. Ask the agent to install additional tools, or have it run:
 
 ```sh
-apk add git python3 nodejs npm ripgrep
+apt-get update && apt-get install -y git python3 nodejs npm ripgrep
 npm install -g pnpm
 ```
 
@@ -199,10 +204,17 @@ Tasks, conversations, and home settings are stored on the phone. Credentials use
 With the build environment above, run:
 
 ```sh
+pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
 ```
+
+`pnpm install` sets up the Git pre-commit hook. On commit, Oxlint checks staged JavaScript and TypeScript files under `apps/` and `packages/`. Fix any reported issues and stage the changes before retrying.
+
+Staging Rust source, the package manifest, or the lockfile in `apps/nsh/` or `packages/nsh-node-compat/rust/` checks the staged Rust files with rustfmt, then runs Clippy on the affected package’s host targets, including tests. Formatting differences and Clippy errors block the commit. Warnings use their default severity. With rustup, install both tools with `rustup component add rustfmt clippy`.
+
+Use `type(scope): English summary` for commit titles, for example `fix(camera): restore live audio`. Use up to 100 printable ASCII characters with at least one letter in the summary. Use lowercase letters, digits and hyphens for the scope. An optional `!` after the scope marks a breaking change. Allowed types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert` and `design`. Separate the title from the body with a blank line. The body may use any language. The hook accepts common Git merge, revert and autosquash subjects.
 
 See the [NSH app guide](apps/nsh/README.md) for platform probes, packaging, and targeted verification commands. Native capabilities are added through build plugins registered in [`native/plugins.json`](apps/nsh/native/plugins.json).
 

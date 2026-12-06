@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { encodeQrMatrix } from "./plugins/werewolf-judge/ui/QrCodeCanvas";
+import { computeQrDrawRects } from "./ui/QrCodeCanvas";
 
 function assertFinderPatternAt(
   matrix: boolean[][],
@@ -57,7 +58,7 @@ test("encodeQrMatrix produces ISO/IEC 18004 compliant finder patterns, separator
     expect(matrixA[n - 8]![8]).toBe(true);
   }
 
-  // Empty string and UTF-8 multibyte URLs encode cleanly; >134 UTF-8 bytes throws structured error
+  // Empty string and UTF-8 multibyte URLs encode cleanly; Versions 6-9 extend capacity to 230 UTF-8 bytes
   const emptyMatrix = encodeQrMatrix("");
   expect(emptyMatrix.length).toBe(21);
   assertFinderPatternAt(emptyMatrix, 0, 0);
@@ -69,14 +70,99 @@ test("encodeQrMatrix produces ISO/IEC 18004 compliant finder patterns, separator
   const max134Matrix = encodeQrMatrix("x".repeat(134));
   expect(max134Matrix.length).toBe(41);
 
+  const v7Matrix = encodeQrMatrix("x".repeat(154));
+  expect(v7Matrix.length).toBe(45);
+  assertFinderPatternAt(v7Matrix, 0, 0);
+  // Version 7 BCH(18,6) version info = 0x07c94 placed in top-right (cols n-11..n-9, rows 0..5) and bottom-left (cols 0..5, rows n-11..n-9)
+  const v7Bits = 0x07c94;
+  for (let i = 0; i < 6; i += 1) {
+    for (let j = 0; j < 3; j += 1) {
+      const dark = ((v7Bits >>> (i * 3 + j)) & 1) !== 0;
+      expect(v7Matrix[i]![45 - 11 + j]).toBe(dark);
+      expect(v7Matrix[45 - 11 + j]![i]).toBe(dark);
+    }
+  }
+
+  const v8Matrix = encodeQrMatrix("x".repeat(192));
+  expect(v8Matrix.length).toBe(49);
+  assertFinderPatternAt(v8Matrix, 0, 49 - 7);
+
+  const v9Matrix = encodeQrMatrix("x".repeat(230));
+  expect(v9Matrix.length).toBe(53);
+  assertFinderPatternAt(v9Matrix, 53 - 7, 0);
+
+  expect(encodeQrMatrix("x".repeat(300)).length).toBe(61);
   let oversizeErr: unknown = null;
   try {
-    encodeQrMatrix("x".repeat(135));
+    encodeQrMatrix("x".repeat(2954));
   } catch (error) {
     oversizeErr = error;
   }
   expect(Boolean(oversizeErr)).toBe(true);
   expect((oversizeErr as { code?: string }).code).toBe("ERR_QR_PAYLOAD_TOO_LONG");
+});
+
+test("computeQrDrawRects preserves uniform floating-point module size, covers all dark modules, and never intrudes on light modules or quiet zone", () => {
+  const sampleCases: Array<{ url: string; expectedModules: number }> = [
+    {
+      url: "https://open.feishu.cn/page/launcher?user_code=TEST-0000&from=sdk&tp=sdk&source=super-looi&name=LOOI",
+      expectedModules: 41,
+    },
+    {
+      url: `https://applink.feishu.cn/client/web_url/open?mode=window&url=${encodeURIComponent(
+        "https://open.feishu.cn/page/launcher?user_code=TEST-0000&from=sdk&tp=sdk&source=super-looi&name=LOOI",
+      )}`,
+      expectedModules: 49,
+    },
+    {
+      url: `https://applink.larksuite.com/client/web_url/open?mode=window&url=${encodeURIComponent(
+        "https://open.larksuite.com/page/launcher?user_code=TEST-0000&from=sdk&tp=sdk&source=super-looi&name=LOOI",
+      )}`,
+      expectedModules: 53,
+    },
+  ];
+
+  for (const sample of sampleCases) {
+    const matrix = encodeQrMatrix(sample.url);
+    const n = matrix.length;
+    expect(n).toBe(sample.expectedModules);
+
+    for (const canvasSide of [130, 94]) {
+      const rects = computeQrDrawRects(matrix, canvasSide, canvasSide);
+      const quietModules = 4;
+      const step = canvasSide / (n + quietModules * 2);
+      const bleed = Math.min(0.25, step * 0.1);
+      const minCoord = quietModules * step - 1e-6;
+      const maxCoord = (n + quietModules) * step + 1e-6;
+
+      const mainRects = rects.filter((rect) => Math.abs(rect.h - step) < 1e-6);
+      const bridgeRects = rects.filter((rect) => Math.abs(rect.h - bleed * 2) < 1e-6);
+      expect(mainRects.length).toBeGreaterThan(0);
+      expect(mainRects.length + bridgeRects.length).toBe(rects.length);
+
+      for (const rect of rects) {
+        expect(rect.x).toBeGreaterThanOrEqual(minCoord);
+        expect(rect.y).toBeGreaterThanOrEqual(minCoord);
+        expect(rect.x + rect.w).toBeLessThanOrEqual(maxCoord);
+        expect(rect.y + rect.h).toBeLessThanOrEqual(maxCoord);
+      }
+
+      for (let r = 0; r < n; r += 1) {
+        for (let c = 0; c < n; c += 1) {
+          const cx = (c + quietModules + 0.5) * step;
+          const cy = (r + quietModules + 0.5) * step;
+          const covered = rects.some(
+            (rect) =>
+              cx >= rect.x - 1e-9 &&
+              cx <= rect.x + rect.w + 1e-9 &&
+              cy >= rect.y - 1e-9 &&
+              cy <= rect.y + rect.h + 1e-9,
+          );
+          expect(covered).toBe(matrix[r]![c]!);
+        }
+      }
+    }
+  }
 });
 
 async function runFullLandscapeMatch(variant: {

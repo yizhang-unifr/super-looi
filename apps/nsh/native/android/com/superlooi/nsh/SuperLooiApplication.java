@@ -9,6 +9,8 @@ import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AudioEffect;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -26,6 +28,9 @@ public final class SuperLooiApplication extends Application {
     private static native void registerVm();
     private static native void registerAudioVm();
     private static native void registerShellVm(String nativeLibraryDir);
+    static native void onSystemTtsProgress(String utteranceId, int charOffset, int charLength);
+    static native void onSystemTtsDone(
+            String utteranceId, boolean cancelled, boolean stillSpeaking, String errorReason);
     private static SuperLooiApplication instance;
     private static volatile WeakReference<Activity> activity = new WeakReference<>(null);
     private static int focusChange;
@@ -38,6 +43,7 @@ public final class SuperLooiApplication extends Application {
     private static boolean ownsStreams;
     private static boolean ownsSpeakerRoute;
     private static long audioGeneration;
+    private static AcousticEchoCanceler voiceAec;
     private static volatile boolean permissionPending;
     private static volatile boolean permissionCancelled;
     private static View cutoutView;
@@ -57,6 +63,7 @@ public final class SuperLooiApplication extends Application {
         CameraMedia.registerVm();
         DeviceCameraBridge.registerVm();
         ScheduleBridge.registerVm();
+        CalendarBridge.registerVm();
         registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
             public void onActivityResumed(Activity value) {
                 CameraMedia.foreground(true);
@@ -96,7 +103,7 @@ public final class SuperLooiApplication extends Application {
     }
 
     public static void copyLinuxArchive(String destination) throws java.io.IOException {
-        try (java.io.InputStream input = instance.getAssets().open("alpine-minirootfs.tar.gz");
+        try (java.io.InputStream input = instance.getAssets().open("debian-13.8-arm64.tar.gz");
              java.io.OutputStream output = new java.io.FileOutputStream(destination)) {
             byte[] buffer = new byte[65536];
             int count;
@@ -273,6 +280,7 @@ public final class SuperLooiApplication extends Application {
 
     public static synchronized void endVoiceAudio() {
         ++audioGeneration;
+        systemTtsStop();
         closeVoiceRoute();
         if (manager != null && focusRequest != null) manager.abandonAudioFocusRequest(focusRequest);
         focusChange = 0;
@@ -281,6 +289,7 @@ public final class SuperLooiApplication extends Application {
     }
 
     private static void closeVoiceRoute() {
+        releaseVoiceAec();
         if (!ownsStreams) return;
         ownsStreams = false;
         final Activity owner = voiceVolumeActivity.get();
@@ -295,6 +304,37 @@ public final class SuperLooiApplication extends Application {
             ownsSpeakerRoute = false;
         }
         if (manager.getMode() == AudioManager.MODE_IN_COMMUNICATION) manager.setMode(previousMode);
+    }
+
+    public static synchronized String attachVoiceAec(int audioSessionId) {
+        if (audioSessionId <= 0) return "AEC_INVALID_SESSION";
+        releaseVoiceAec();
+        try {
+            if (!AcousticEchoCanceler.isAvailable()) return "AEC_UNAVAILABLE";
+            AcousticEchoCanceler aec = AcousticEchoCanceler.create(audioSessionId);
+            if (aec == null) return "AEC_CREATE_NULL";
+            voiceAec = aec;
+            int rc = aec.setEnabled(true);
+            if (rc != AudioEffect.SUCCESS) {
+                releaseVoiceAec();
+                return "AEC_ENABLE_FAILED_" + rc;
+            }
+            if (!aec.getEnabled()) {
+                releaseVoiceAec();
+                return "AEC_GET_ENABLED_FALSE";
+            }
+            return "OK:enabled=true";
+        } catch (RuntimeException error) {
+            releaseVoiceAec();
+            return "AEC_ERROR:" + error;
+        }
+    }
+
+    private static synchronized void releaseVoiceAec() {
+        if (voiceAec != null) {
+            try { voiceAec.release(); } catch (RuntimeException ignored) {}
+            voiceAec = null;
+        }
     }
 
     private static String focusCode(int change) {
@@ -338,4 +378,10 @@ public final class SuperLooiApplication extends Application {
     }
 
     public static synchronized String voiceAudioInterruption() { return audioInterruption; }
+
+    public static String systemTtsSpeak(String utteranceId, String text, String lang) {
+        return SystemTtsBridge.systemTtsSpeak(utteranceId, text, lang);
+    }
+
+    public static void systemTtsStop() { SystemTtsBridge.systemTtsStop(); }
 }

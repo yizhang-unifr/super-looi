@@ -1,10 +1,23 @@
+import { describeTool } from "@super-looi/runtime/agent/tool-inventory";
 import { randomUUID } from "node:crypto";
 import {
   VoiceCredentialStore,
+  type CascadedVoiceConfig,
+  type CascadedVoiceConfigurationSnapshot,
   type VoiceConfigurationSnapshot,
 } from "./credentials.js";
 import { LiveVoiceSession } from "./live-session.js";
+import { CascadedVoiceSession } from "./cascaded/session.js";
+import {
+  CascadedModelError,
+  CascadedModelManager,
+  type CascadedModelId,
+  type ModelCardStatus,
+  type ModelDownloadProgress,
+} from "./cascaded/model-manager.js";
+import type { VoiceSession } from "./session.js";
 import { VoiceConversationWindow } from "./conversation-window.js";
+import { createVoiceToolDefinitions } from "./tools/definitions.js";
 import { VoiceHomeReferences } from "./tools/home.js";
 import { describeVoiceFailure, nativeAudioFailure } from "./failure.js";
 import type { VoiceConversationMessage, VoiceSessionFailure } from "@super-looi/runtime/telemetry";
@@ -13,24 +26,46 @@ import {
   type RealtimeProtocolAdapter,
 } from "./protocol.js";
 import type {
+  VoiceAudioPort,
   VoiceProactiveNotice,
   VoiceRuntimeOptions,
   VoiceState,
 } from "./types.js";
 
+export interface CascadedModelCardSnapshot extends ModelCardStatus {
+  readonly progress?: ModelDownloadProgress;
+}
+
+export type CascadedModelsSnapshot = Record<CascadedModelId, CascadedModelCardSnapshot>;
+
+export interface CascadedStageState {
+  readonly activity: "idle" | "listening" | "thinking" | "speaking";
+  readonly ducking: boolean;
+  readonly interrupted: boolean;
+  readonly gateDegradedReason?: string;
+}
+
 const STANDBY_POLL_MS = 60;
 const PERMISSION_POLL_MS = 250;
+const MODEL_PROGRESS_THROTTLE_MS = 100;
+const INTERRUPTED_BADGE_HOLD_MS = 3_000;
+const DEFAULT_CASCADED_STAGE: CascadedStageState = {
+  activity: "idle",
+  ducking: false,
+  interrupted: false,
+};
 
 /**
  * Foreground voice supervisor: coordinates microphone permission, local KWS
- * standby polling, at most one disposable LiveVoiceSession at a time, and
+ * standby polling, at most one disposable VoiceSession at a time, and
  * cross-session background task receipts / `WHEN_IDLE` notice delivery.
  */
 export class VoiceRuntime {
   private readonly credentials: VoiceCredentialStore;
-  private protocol: RealtimeProtocolAdapter;
+  private providerId: string;
+  private protocol?: RealtimeProtocolAdapter;
   private state: VoiceState;
-  private session?: LiveVoiceSession;
+  private session?: VoiceSession;
   private latestContextNote = "";
   private pluginContextNote = "";
   private marketNote = "";
@@ -44,20 +79,64 @@ export class VoiceRuntime {
   private standbyPreparing?: number;
   private suppressAutoStandbyPrompt = false;
   private sessionOpenedForBroadcast = false;
-  private pluginListening?: { session: LiveVoiceSession; deadlineMs: number };
+  // Set only while one plugin has exclusive use of this broadcast session.
+  private broadcastPluginId?: string;
+  private broadcastRequests = 0;
+  private broadcastHandshake?: { ready: Promise<void>; finish: (error?: Error) => void };
+  private pluginListening?: { session: VoiceSession; deadlineMs: number; onTranscript?: (text: string) => boolean; fail?: (cause: unknown) => void };
   private prePreviewTranscript?: string;
+  private readonly modelManager?: CascadedModelManager;
+  private readonly modelSubscribers = new Set<(snapshot: CascadedModelsSnapshot) => void>();
+  private readonly modelProgress: Partial<Record<CascadedModelId, ModelDownloadProgress>> = {};
+  private cascadedModelsCache?: CascadedModelsSnapshot;
+  private cascadedStage: CascadedStageState = DEFAULT_CASCADED_STAGE;
+  private readonly stageSubscribers = new Set<(state: CascadedStageState) => void>();
+  private manualInterruptPending = false;
+  private interruptedClearTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
+
+  toolInventory() {
+    if (this.session && !this.session.isDisposed) {
+      return { source: "session" as const, tools: this.session.registeredTools() };
+    }
+    const home = this.options.home?.();
+    const tools = createVoiceToolDefinitions({
+      requestTask: this.options.requestTask,
+      taskBridge: this.options.taskBridge,
+      controlBody: this.options.controlBody,
+      home: home && { runtime: home, references: new VoiceHomeReferences() },
+      schedule: this.options.schedule?.(),
+      pluginTools: this.options.pluginVoiceTools?.(),
+    });
+    return { source: "configured" as const, tools: tools.map((tool) => describeTool(tool.schema)) };
+  }
 
   constructor(private readonly options: VoiceRuntimeOptions) {
     this.pluginContextNote = (options.initialPluginContext?.() ?? "").trim();
     this.credentials = new VoiceCredentialStore(options.vault);
-    this.protocol =
-      options.protocol ??
-      createVoiceProtocol({
-        providerId: this.credentials.selectedProviderId || process.env.VOICE_PROVIDER,
-        baseUrl: process.env.VOICE_BASE_URL,
-        model: process.env.VOICE_MODEL,
+    if (options.cascadedModelsDir?.trim()) {
+      this.modelManager = new CascadedModelManager({
+        baseDir: options.cascadedModelsDir.trim(),
+        audio: options.audio,
+        redactSecrets: options.redactSecrets,
       });
+    }
+    const initialProvider =
+      options.protocol?.providerId ??
+      (this.credentials.selectedProviderId || process.env.VOICE_PROVIDER || "").trim();
+    if (initialProvider === "cascaded" && !options.protocol) {
+      this.providerId = "cascaded";
+      this.protocol = undefined;
+    } else {
+      this.protocol =
+        options.protocol ??
+        createVoiceProtocol({
+          providerId: initialProvider || undefined,
+          baseUrl: process.env.VOICE_BASE_URL,
+          model: process.env.VOICE_MODEL,
+        });
+      this.providerId = this.protocol.providerId;
+    }
     this.state = {
       phase: this.credentials.corruptOnLoad ? "error" : "idle",
       muted: false,
@@ -67,26 +146,141 @@ export class VoiceRuntime {
         ? "@looi:runtimeVoiceCredentialsUnavailableConfigureThemAgain"
         : "",
     };
+    if (this.modelManager) {
+      void this.cascadedModelsStatus().catch(() => {});
+    }
+  }
+
+  private isLocalAsrReady(): boolean {
+    if (!this.modelManager) return true;
+    return this.cascadedModelsCache?.sensevoice.state === "ready";
   }
 
   configuration(): VoiceConfigurationSnapshot {
-    return this.credentials.configuration(this.protocol.providerId);
+    return this.credentials.configuration(this.providerId, {
+      isLocalAsrReady: this.isLocalAsrReady(),
+    });
+  }
+
+  cascadedConfig(): CascadedVoiceConfig {
+    return this.credentials.cascadedConfig;
+  }
+
+  cascadedConfigSnapshot(): CascadedVoiceConfigurationSnapshot {
+    return this.credentials.cascadedSnapshot();
+  }
+
+  setCascadedConfig(patch: Partial<CascadedVoiceConfig>): VoiceConfigurationSnapshot {
+    if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
+    const next = this.credentials.setCascadedConfig(patch);
+    if (next.cloudAsrApiKey) this.options.tracer?.registerSecret(next.cloudAsrApiKey);
+    if (next.ttsCustomApiKey) this.options.tracer?.registerSecret(next.ttsCustomApiKey);
+    if (this.session instanceof CascadedVoiceSession && !this.session.isDisposed) {
+      this.session.updateCascadedConfig(next);
+    }
+    return this.refreshCredentials(this.state.wakeEnabled);
+  }
+
+  async cascadedModelsStatus(): Promise<CascadedModelsSnapshot> {
+    const manager = this.requireCascadedModelManager();
+    const raw = await manager.listStatuses();
+    return this.updateCascadedModelsSnapshot(raw);
+  }
+
+  async downloadCascadedModel(modelId: CascadedModelId): Promise<CascadedModelsSnapshot> {
+    if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
+    const manager = this.requireCascadedModelManager();
+    const current = this.cascadedModelsCache?.[modelId] ?? (await manager.status(modelId));
+    this.modelProgress[modelId] = {
+      modelId,
+      file: "",
+      fileIndex: 0,
+      fileCount: current.files.length,
+      downloadedBytes: current.installedBytes,
+      totalBytes: current.totalBytes,
+      percent: current.totalBytes > 0 ? Math.round((current.installedBytes / current.totalBytes) * 1000) / 10 : 0,
+    };
+    this.emitDownloadingOverlay(modelId);
+    let lastEmitAt = 0;
+    try {
+      await manager.download(modelId, {
+        onProgress: (progress) => {
+          this.modelProgress[modelId] = progress;
+          const now = Date.now();
+          if (now - lastEmitAt >= MODEL_PROGRESS_THROTTLE_MS || progress.percent >= 100 || progress.state === "verifying") {
+            lastEmitAt = now;
+            this.emitDownloadingOverlay(modelId);
+          }
+        },
+      });
+    } catch (error) {
+      delete this.modelProgress[modelId];
+      await this.cascadedModelsStatus().catch(() => {});
+      throw error;
+    }
+    delete this.modelProgress[modelId];
+    return await this.cascadedModelsStatus();
+  }
+
+  async cancelCascadedModelDownload(modelId: CascadedModelId): Promise<CascadedModelsSnapshot> {
+    const manager = this.requireCascadedModelManager();
+    delete this.modelProgress[modelId];
+    await manager.cancel(modelId);
+    return this.cascadedModelsStatus();
+  }
+
+  async deleteCascadedModel(modelId: CascadedModelId): Promise<CascadedModelsSnapshot> {
+    const manager = this.requireCascadedModelManager();
+    delete this.modelProgress[modelId];
+    await manager.delete(modelId);
+    return this.cascadedModelsStatus();
+  }
+
+  subscribeCascadedModels(listener: (snapshot: CascadedModelsSnapshot) => void): () => void {
+    this.modelSubscribers.add(listener);
+    if (this.cascadedModelsCache) {
+      listener(this.cascadedModelsCache);
+    } else if (this.modelManager && !this.closed) {
+      void this.cascadedModelsStatus().catch(() => {});
+    }
+    return () => {
+      this.modelSubscribers.delete(listener);
+    };
+  }
+
+  cascadedStageState(): CascadedStageState {
+    return { ...this.cascadedStage };
+  }
+
+  subscribeCascadedStageState(listener: (state: CascadedStageState) => void): () => void {
+    this.stageSubscribers.add(listener);
+    listener(this.cascadedStageState());
+    return () => {
+      this.stageSubscribers.delete(listener);
+    };
   }
 
   selectProvider(providerId: string): VoiceConfigurationSnapshot {
     if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
     this.suppressAutoStandbyPrompt = false;
-    this.protocol = createVoiceProtocol({
-      providerId,
-      baseUrl: process.env.VOICE_BASE_URL,
-      model: process.env.VOICE_MODEL,
-    });
-    this.credentials.setProviderId(this.protocol.providerId);
+    const normalized = providerId.trim();
+    if (normalized === "cascaded") {
+      this.protocol = undefined;
+      this.providerId = "cascaded";
+    } else {
+      this.protocol = createVoiceProtocol({
+        providerId: normalized,
+        baseUrl: process.env.VOICE_BASE_URL,
+        model: process.env.VOICE_MODEL,
+      });
+      this.providerId = this.protocol.providerId;
+    }
+    this.credentials.setProviderId(this.providerId);
     this.publish({ wakeNeedsConfiguration: false });
     this.stop();
     if (
       this.state.wakeEnabled &&
-      this.credentials.resolveApiKey(this.protocol.providerId)
+      this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() })
     ) {
       void this.enterStandby();
     }
@@ -94,7 +288,7 @@ export class VoiceRuntime {
   }
 
   refreshCredentials(autoStandby = true, modelProviderId?: string): VoiceConfigurationSnapshot {
-    if (this.state.wakeNeedsConfiguration && modelProviderId === this.protocol.providerId &&
+    if (this.state.wakeNeedsConfiguration && modelProviderId === this.providerId &&
         this.credentials.usesModelApiKey(modelProviderId)) {
       this.publish({ wakeNeedsConfiguration: false });
       this.stop();
@@ -116,7 +310,7 @@ export class VoiceRuntime {
   configure(value: string): void {
     if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
     this.suppressAutoStandbyPrompt = false;
-    const next = this.credentials.setApiKey(this.protocol.providerId, value);
+    const next = this.credentials.setApiKey(this.providerId, value);
     this.publish({ wakeNeedsConfiguration: false });
     this.stop();
     this.options.tracer?.registerSecret(next);
@@ -126,14 +320,17 @@ export class VoiceRuntime {
   clearCredentials(): void {
     if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
     this.suppressAutoStandbyPrompt = false;
-    this.credentials.clearApiKey(this.protocol.providerId);
+    this.credentials.clearApiKey(this.providerId);
     this.publish({ wakeNeedsConfiguration: false });
     this.stop();
   }
 
   configureVoiceId(value: string): void {
     if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
-    this.credentials.setVoiceId(this.protocol.providerId, value);
+    this.credentials.setVoiceId(this.providerId, value);
+    if (this.providerId === "cascaded" && this.session instanceof CascadedVoiceSession && !this.session.isDisposed) {
+      this.session.updateCascadedConfig(this.credentials.cascadedConfig);
+    }
     if (this.state.wakeNeedsConfiguration) {
       this.publish({ wakeNeedsConfiguration: false });
       void this.enterStandby();
@@ -148,7 +345,7 @@ export class VoiceRuntime {
     if (
       enabled &&
       options.autoStandby !== false &&
-      this.credentials.resolveApiKey(this.protocol.providerId) &&
+      this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() }) &&
       ["idle", "error", "permission"].includes(this.state.phase)
     ) {
       void this.enterStandby();
@@ -217,40 +414,82 @@ export class VoiceRuntime {
     }
   }
 
-  /** Temporarily enables capture on a session opened for plugin broadcasts. */
-  async listenUntil(deadlineMs: number, signal: AbortSignal): Promise<void> {
-    if (
-      this.closed ||
-      signal.aborted ||
-      this.options.audio.status().permission !== "granted" ||
-      !this.credentials.resolveApiKey(this.protocol.providerId) ||
-      this.session?.sessionPurpose === "preview"
-    ) {
-      return;
+  /** Starts a silent Doubao session while the plugin prepares its stage. */
+  async prepareBroadcast(pluginId: string): Promise<void> {
+    if (this.closed || this.providerId !== "doubao") return;
+    if (this.session && !this.session.isDisposed) {
+      if (this.sessionOpenedForBroadcast && this.broadcastPluginId === pluginId && this.broadcastHoldTimer) {
+        this.scheduleBroadcastStandby(this.session, 20_000);
+      }
+      return this.broadcastHandshake?.ready;
     }
+    if (this.options.audio.status().permission !== "granted" || !this.credentials.isProviderReady(this.providerId)) return;
 
-    // Keep an existing user session and its microphone setting.
-    const current = this.session;
-    if (current && !current.isDisposed && !this.sessionOpenedForBroadcast) {
-      if (!current.isMuted) current.holdIdleFor(deadlineMs - Date.now());
-      return;
-    }
-    const opening = !current || current.isDisposed ? this.start({ initialMuted: true }) : undefined;
+    const opening = this.start({ initialMuted: true });
     const active = this.session;
     if (active && this.sessionOpenedForBroadcast) {
-      this.clearBroadcastHoldTimer();
-      const listening = { session: active, deadlineMs };
+      this.broadcastPluginId = pluginId;
+      this.scheduleBroadcastStandby(active, 20_000);
+      if (this.state.phase === "connecting") {
+        let finish!: (error?: Error) => void;
+        const ready = new Promise<void>((resolve, reject) => {
+          finish = (error) => error ? reject(error) : resolve();
+        });
+        this.broadcastHandshake = { ready, finish };
+        await Promise.all([opening, ready]);
+        return;
+      }
+    }
+    await opening;
+  }
+
+  releaseBroadcast(pluginId: string): void {
+    if (this.sessionOpenedForBroadcast && this.broadcastPluginId === pluginId) this.endSession();
+  }
+
+  /** Temporarily enables capture on a session opened for plugin broadcasts. */
+  async listenUntil(deadlineMs: number, signal: AbortSignal, onTranscript?: (text: string) => boolean, pluginId?: string): Promise<void> {
+    if (signal.aborted) return;
+    const permission = this.options.audio.status().permission;
+    const reason = this.closed ? "voice_closed"
+      : permission !== "granted" ? `microphone_permission_${permission}`
+      : this.session?.sessionPurpose === "preview" ? "voice_preview_active"
+      : !this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() }) ? "voice_provider_unconfigured"
+      : undefined;
+    if (reason) {
+      if (onTranscript) throw Object.assign(new Error(reason), { stage: "voice.listen", code: reason });
+      return;
+    }
+    const current = this.session;
+    const opening = !current || current.isDisposed ? this.start({ initialMuted: true }) : undefined;
+    const active = this.session;
+    if (active && !active.isDisposed) {
+      let fail: ((cause: unknown) => void) | undefined;
+      const finished = onTranscript ? new Promise<void>((resolve, reject) => {
+        fail = reject;
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      }) : undefined;
+      const ownsMic = this.sessionOpenedForBroadcast;
+      if (ownsMic) {
+        if (opening) this.broadcastPluginId = pluginId;
+        else if (this.broadcastPluginId !== pluginId) this.broadcastPluginId = undefined;
+        this.clearBroadcastHoldTimer();
+      }
+      const listening = { session: active, deadlineMs, onTranscript, fail };
       this.pluginListening = listening;
-      active.mute(false);
-      active.holdIdleFor(deadlineMs - Date.now());
+      if (ownsMic) active.mute(false);
+      if (!active.isMuted) active.holdIdleFor(deadlineMs - Date.now());
       signal.addEventListener("abort", () => {
         if (this.pluginListening !== listening) return;
         this.pluginListening = undefined;
-        if (this.session === active && !active.isDisposed && this.sessionOpenedForBroadcast) {
+        if (this.session !== active || active.isDisposed) return;
+        if (ownsMic && this.sessionOpenedForBroadcast) {
           active.mute(true);
           this.scheduleBroadcastStandby(active, 20_000);
         }
       }, { once: true });
+      await Promise.all([opening, finished]);
+      return;
     }
     await opening;
   }
@@ -261,6 +500,7 @@ export class VoiceRuntime {
    * or `{ completed: false, interruptedReason }` if interrupted, closed, or inactive.
    */
   async speak(options: {
+    pluginId?: string;
     spokenText: string;
     contextNote?: string;
     delivery?: "when_idle" | "interrupt";
@@ -294,7 +534,7 @@ export class VoiceRuntime {
 
     const mutedBroadcast = options.capturePolicy === "muted_broadcast";
     if (!this.session || this.session.sessionPurpose !== "conversation" || this.session.isDisposed) {
-      if (!this.credentials.resolveApiKey(this.protocol.providerId)) {
+      if (!this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() })) {
         return { completed: false, interruptedReason: "voice_provider_unconfigured" };
       }
       if (this.options.audio.status().permission !== "granted") {
@@ -305,7 +545,9 @@ export class VoiceRuntime {
       }
       if (["idle", "standby", "error", "permission"].includes(this.state.phase)) {
         try {
-          await this.start({ initialMuted: mutedBroadcast });
+          const opening = this.start({ initialMuted: mutedBroadcast });
+          if (this.sessionOpenedForBroadcast) this.broadcastPluginId = options.pluginId;
+          await opening;
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           return {
@@ -336,8 +578,9 @@ export class VoiceRuntime {
       return { completed: false, interruptedReason: "quiet_hours_suppressed" };
     }
 
+    if (this.broadcastPluginId !== options.pluginId) this.broadcastPluginId = undefined;
     const previousMuted = active.isMuted;
-    const listeningDuringBroadcast = this.pluginListening?.session === active;
+    const listeningDuringBroadcast = this.pluginListening?.session === active && this.sessionOpenedForBroadcast;
     if (mutedBroadcast && !previousMuted) {
       active.mute(true);
     } else if (options.capturePolicy === "duplex" && previousMuted) {
@@ -345,6 +588,7 @@ export class VoiceRuntime {
       active.mute(false);
     }
 
+    this.broadcastRequests++;
     return new Promise((resolve) => {
       const cancel = () => active.cancelNotice(notice);
       const notice: VoiceProactiveNotice = {
@@ -356,13 +600,17 @@ export class VoiceRuntime {
         respectQuietHours: options.respectQuietHours,
         onResult: (result) => {
           signal?.removeEventListener("abort", cancel);
+          if (this.session === active) this.broadcastRequests--;
           if (mutedBroadcast && this.session === active && !active.isDisposed) {
             const listening = this.pluginListening;
-            if (listeningDuringBroadcast || listening?.session === active) {
+            if (this.sessionOpenedForBroadcast && (listeningDuringBroadcast || listening?.session === active)) {
               if (listening?.session === active) {
                 active.mute(false);
                 active.holdIdleFor(listening.deadlineMs - Date.now());
               }
+            } else if (listening?.session === active) {
+              active.mute(previousMuted);
+              if (!previousMuted) active.holdIdleFor(listening.deadlineMs - Date.now());
             } else if (options.closeToStandbyOnComplete) {
               this.scheduleBroadcastStandby(active, 600);
             } else if (this.sessionOpenedForBroadcast) {
@@ -383,12 +631,12 @@ export class VoiceRuntime {
     });
   }
 
-  async enterStandby(): Promise<void> {
+  async enterStandby(sessionError = ""): Promise<void> {
     if (
       this.closed ||
       this.options.canAutoStandby?.() === false ||
       this.state.wakeNeedsConfiguration ||
-      !this.credentials.resolveApiKey(this.protocol.providerId) ||
+      !this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() }) ||
       !this.state.wakeEnabled
     ) {
       return;
@@ -427,7 +675,7 @@ export class VoiceRuntime {
         this.clearStandbyTimer();
         this.standbyTimer = setTimeout(() => {
           if (this.isStandbyGeneration(generation) && this.state.wakeEnabled) {
-            void this.enterStandby();
+            void this.enterStandby(sessionError);
           }
         }, PERMISSION_POLL_MS);
         return;
@@ -435,7 +683,7 @@ export class VoiceRuntime {
     }
 
     if (initial.wakeFocus === "waiting") {
-      this.waitForAudioFocus();
+      this.waitForAudioFocus(sessionError);
       return;
     }
 
@@ -451,7 +699,7 @@ export class VoiceRuntime {
       if (!this.isStandbyGeneration(generation)) return;
       const status = this.options.audio.status();
       if (!started) {
-        if (status.wakeFocus) this.waitForAudioFocus();
+        if (status.wakeFocus) this.waitForAudioFocus(sessionError);
         else if (resumeFocus) this.failWake("wake.focus", nativeAudioFailure(status));
         return;
       }
@@ -470,7 +718,7 @@ export class VoiceRuntime {
         muted: false,
         purpose: undefined,
         activeVoiceId: undefined,
-        error: "",
+        error: sessionError,
       });
       this.pollStandby(generation);
     } catch (error) {
@@ -494,7 +742,7 @@ export class VoiceRuntime {
     const broadcastHold = options.initialMuted === true;
     if (!broadcastHold) {
       this.sessionOpenedForBroadcast = false;
-      this.pluginListening = undefined;
+      if (!this.pluginListening?.onTranscript) this.pluginListening = undefined;
       if (
         this.session &&
         this.session.sessionPurpose === "conversation" &&
@@ -507,10 +755,14 @@ export class VoiceRuntime {
     if (!["idle", "standby", "error", "permission"].includes(this.state.phase)) {
       return;
     }
-    const apiKey = this.credentials.resolveApiKey(this.protocol.providerId);
-    if (!apiKey) throw new Error("@looi:configureVoiceKey");
+    const isCascaded = this.providerId === "cascaded";
+    const protocol = isCascaded ? undefined : this.requireRealtimeProtocol();
+    const apiKey = protocol ? this.credentials.resolveApiKey(protocol.providerId) : "";
+    if (protocol && !apiKey) throw new Error("@looi:configureVoiceKey");
 
-    const selectedVoiceId = this.credentials.voiceIdFor(this.protocol.providerId);
+    const selectedVoiceId = protocol
+      ? this.credentials.voiceIdFor(protocol.providerId)
+      : this.credentials.voiceIdFor("cascaded");
     const initialLanguage = this.options.defaultLanguage?.() ?? "zh-CN";
     const fromStandby = this.state.phase === "standby";
 
@@ -518,6 +770,8 @@ export class VoiceRuntime {
     this.clearStandbyTimer();
     this.clearCueStopTimer();
     if (!fromStandby) this.stop();
+    this.broadcastRequests = 0;
+    this.broadcastPluginId = undefined;
     this.sessionOpenedForBroadcast = broadcastHold;
 
     if (this.options.audio.status().permission !== "granted") {
@@ -539,10 +793,8 @@ export class VoiceRuntime {
     const history = [...this.conversation.messages];
     const home = this.options.home?.();
     const schedule = this.options.schedule?.();
-    const session = new LiveVoiceSession({
-      apiKey,
-      voiceId: selectedVoiceId,
-      purpose: "conversation",
+    const sharedConversationHooks = {
+      purpose: "conversation" as const,
       initialLanguage,
       initialContextNote: this.latestContextNote,
       initialPluginContext: this.options.initialPluginContext
@@ -551,22 +803,20 @@ export class VoiceRuntime {
       initialMarketNote: this.marketNote,
       pluginVoiceTools: this.options.pluginVoiceTools?.(),
       evaluateVoiceToolCall: this.options.evaluateVoiceToolCall,
+      transcriptReceiver: () => this.pluginListening?.onTranscript,
       evaluateVoiceUserTurn: this.options.evaluateVoiceUserTurn,
       assembleVoiceTurn: this.options.assembleVoiceTurn,
       sessionId: conversationId,
       history,
-      onConversation: (messages) => {
+      onConversation: (messages: VoiceConversationMessage[]) => {
         if (this.conversation?.id !== conversationId) return;
         const retained = [...history, ...messages].slice(-80);
         let chars = retained.reduce((total, message) => total + message.content.length, 0);
         while (chars > 24_000 && retained.length > 1) chars -= retained.shift()!.content.length;
         this.conversation.messages = retained;
       },
-      fromWakeWord: options.fromWakeWord === true,
       initialMuted: broadcastHold,
-      protocol: this.protocol,
       audio: this.options.audio,
-      connect: this.options.connect,
       tracer: this.options.tracer,
       requestTask: this.options.requestTask,
       taskBridge: this.options.taskBridge,
@@ -582,19 +832,55 @@ export class VoiceRuntime {
       controlBody: this.options.controlBody,
       stopVoiceMotion: this.options.stopVoiceMotion,
       redactSecrets: this.options.redactSecrets,
-      onStatePatch: (patch) => {
-        if (this.session === session) {
-          this.publish(patch.phase === "listening" ? { ...patch, wakeNeedsConfiguration: false } : patch);
-        }
-      },
       onAudioLevel: this.options.onAudioLevel,
-      onSessionComplete: () => {
-        if (this.session === session) this.endSession();
-      },
-      onSessionError: (message, failure) => {
-        if (this.session === session) this.fail(message, failure);
-      },
-    });
+    };
+
+    const session: VoiceSession = isCascaded
+      ? new CascadedVoiceSession({
+          ...sharedConversationHooks,
+          audio: this.createCascadedAudioObserver(this.options.audio),
+          onConversationActivity: () => {
+            this.updateCascadedStage({ activity: "thinking", ducking: false, interrupted: false });
+            sharedConversationHooks.onConversationActivity();
+          },
+          config: this.credentials.cascadedConfig,
+          credentials: this.credentials,
+          vault: this.options.vault,
+          llmModelManager: this.options.llmModelManager?.(),
+          cascadedModelsDir: this.options.cascadedModelsDir,
+          onStatePatch: (patch) => {
+            if (this.session === session) {
+              const prevPhase = this.state.phase;
+              this.applyCascadedStatePatchToStage(prevPhase, patch);
+              this.publish(patch.phase === "listening" ? { ...patch, wakeNeedsConfiguration: false } : patch);
+            }
+          },
+          onSessionComplete: () => {
+            if (this.session === session) this.endSession();
+          },
+          onSessionError: (message, failure) => {
+            if (this.session === session) this.fail(message, failure);
+          },
+        })
+      : new LiveVoiceSession({
+          ...sharedConversationHooks,
+          apiKey,
+          voiceId: selectedVoiceId,
+          fromWakeWord: options.fromWakeWord === true,
+          protocol: protocol!,
+          connect: this.options.connect,
+          onStatePatch: (patch) => {
+            if (this.session === session) {
+              this.publish(patch.phase === "listening" ? { ...patch, wakeNeedsConfiguration: false } : patch);
+            }
+          },
+          onSessionComplete: () => {
+            if (this.session === session) this.endSession();
+          },
+          onSessionError: (message, failure) => {
+            if (this.session === session) this.fail(message, failure);
+          },
+        });
     this.session = session;
     await session.open();
     if (this.session === session && !session.isDisposed) {
@@ -617,17 +903,18 @@ export class VoiceRuntime {
 
   async preview(options: { voiceId?: string; sampleText?: string } = {}): Promise<void> {
     if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
-    const apiKey = this.credentials.resolveApiKey(this.protocol.providerId);
-    if (!apiKey) throw new Error("@looi:configureVoiceKey");
+    const isCascaded = this.providerId === "cascaded";
+    const protocol = isCascaded ? undefined : this.requireRealtimeProtocol();
+    const apiKey = protocol ? this.credentials.resolveApiKey(protocol.providerId) : "";
+    if (protocol && !apiKey) throw new Error("@looi:configureVoiceKey");
 
-    let targetVoiceId = this.credentials.voiceIdFor(this.protocol.providerId);
+    let targetVoiceId = this.credentials.voiceIdFor(protocol ? protocol.providerId : "cascaded");
     if (options.voiceId !== undefined) {
       const candidate = options.voiceId.trim();
-      if (candidate && !/^[A-Za-z0-9_-]{1,256}$/.test(candidate)) {
+      if (!isCascaded && candidate && !/^[A-Za-z0-9_-]{1,256}$/.test(candidate)) {
         throw new Error("@looi:runtimeEnterAValidDoubaoSpeakerId");
       }
-      targetVoiceId =
-        candidate || this.credentials.voiceIdFor(this.protocol.providerId);
+      targetVoiceId = candidate || targetVoiceId;
     }
 
     this.suppressAutoStandbyPrompt = true;
@@ -642,29 +929,54 @@ export class VoiceRuntime {
     this.stop(undefined, "", true);
     this.prePreviewTranscript = savedTranscript;
 
-    const session = new LiveVoiceSession({
-      apiKey,
-      voiceId: targetVoiceId,
-      purpose: "preview",
-      previewInput: this.options.previewInput,
-      previewText: options.sampleText,
-      initialLanguage,
-      fromWakeWord: false,
-      protocol: this.protocol,
-      audio: this.options.audio,
-      connect: this.options.connect,
-      tracer: this.options.tracer,
-      onStatePatch: (patch) => {
-        if (this.session === session) this.publish(patch);
-      },
-      onAudioLevel: this.options.onAudioLevel,
-      onSessionComplete: () => {
-        if (this.session === session) this.endSession();
-      },
-      onSessionError: (message, failure) => {
-        if (this.session === session) this.fail(message, failure);
-      },
-    });
+    const session: VoiceSession = isCascaded
+      ? new CascadedVoiceSession({
+          purpose: "preview",
+          previewText: options.sampleText,
+          voiceIdOverride: targetVoiceId,
+          config: this.credentials.cascadedConfig,
+          credentials: this.credentials,
+          vault: this.options.vault,
+          llmModelManager: this.options.llmModelManager?.(),
+          cascadedModelsDir: this.options.cascadedModelsDir,
+          initialLanguage,
+          audio: this.createCascadedAudioObserver(this.options.audio),
+          tracer: this.options.tracer,
+          redactSecrets: this.options.redactSecrets,
+          onStatePatch: (patch) => {
+            if (this.session === session) this.publish(patch);
+          },
+          onAudioLevel: this.options.onAudioLevel,
+          onSessionComplete: () => {
+            if (this.session === session) this.endSession();
+          },
+          onSessionError: (message, failure) => {
+            if (this.session === session) this.fail(message, failure);
+          },
+        })
+      : new LiveVoiceSession({
+          apiKey,
+          voiceId: targetVoiceId,
+          purpose: "preview",
+          previewInput: this.options.previewInput,
+          previewText: options.sampleText,
+          initialLanguage,
+          fromWakeWord: false,
+          protocol: protocol!,
+          audio: this.options.audio,
+          connect: this.options.connect,
+          tracer: this.options.tracer,
+          onStatePatch: (patch) => {
+            if (this.session === session) this.publish(patch);
+          },
+          onAudioLevel: this.options.onAudioLevel,
+          onSessionComplete: () => {
+            if (this.session === session) this.endSession();
+          },
+          onSessionError: (message, failure) => {
+            if (this.session === session) this.fail(message, failure);
+          },
+        });
     this.session = session;
     await session.open();
   }
@@ -679,12 +991,15 @@ export class VoiceRuntime {
     if (this.sessionOpenedForBroadcast) {
       this.clearBroadcastHoldTimer();
       this.sessionOpenedForBroadcast = false;
-      this.pluginListening = undefined;
+      if (!this.pluginListening?.onTranscript) this.pluginListening = undefined;
     }
     this.session?.mute(value);
   }
 
   interrupt(trigger: "manual" | "server_vad" = "manual"): void {
+    if (this.providerId === "cascaded" && this.state.phase === "speaking") {
+      this.manualInterruptPending = true;
+    }
     this.session?.interrupt(trigger);
   }
 
@@ -761,11 +1076,12 @@ export class VoiceRuntime {
     }
   }
 
-  endSession(preserveError = ""): void {
+  endSession(preserveError = "", standbyError = preserveError): void {
     ++this.standbyGeneration;
     this.clearStandbyTimer();
     this.clearCueStopTimer();
     this.clearBroadcastHoldTimer();
+    this.finishBroadcastHandshake();
     this.sessionOpenedForBroadcast = false;
     this.pluginListening = undefined;
     const active = this.session;
@@ -779,12 +1095,12 @@ export class VoiceRuntime {
     if (active) {
       for (const pending of active.takePendingNotices()) {
         if (pending.onResult) {
-          this.settleNotice(pending, "session_ended");
+          this.settleNotice(pending, preserveError || "session_ended");
         } else {
           this.pushPendingNotice(pending);
         }
       }
-      active.dispose(preserveError ? "immediate" : "graceful");
+      active.dispose(preserveError ? "immediate" : "graceful", preserveError || undefined);
     } else {
       this.options.audio.clearPlayback();
       this.options.onAudioLevel?.(0);
@@ -794,6 +1110,7 @@ export class VoiceRuntime {
       this.options.onAudioLevel?.(0);
     }
     (this.options.onSessionEnd ?? this.options.cancelTask)?.();
+    this.resetCascadedStage();
     const canResumeWake =
       this.state.wakeEnabled &&
       !this.closed &&
@@ -808,7 +1125,7 @@ export class VoiceRuntime {
         ...(restoredTranscript !== undefined ? { transcript: restoredTranscript } : {}),
         ...(preserveError ? { error: preserveError } : {}),
       });
-      void this.enterStandby();
+      void this.enterStandby(standbyError);
     } else {
       this.stop(restoredTranscript, preserveError);
     }
@@ -828,6 +1145,7 @@ export class VoiceRuntime {
     this.clearStandbyTimer();
     this.clearCueStopTimer();
     this.clearBroadcastHoldTimer();
+    this.finishBroadcastHandshake();
     this.sessionOpenedForBroadcast = false;
     this.pluginListening = undefined;
     const active = this.session;
@@ -842,15 +1160,16 @@ export class VoiceRuntime {
     if (active) {
       for (const pending of active.takePendingNotices()) {
         if (pending.onResult) {
-          this.settleNotice(pending, "session_stopped");
+          this.settleNotice(pending, error || "session_stopped");
         } else {
           this.pushPendingNotice(pending);
         }
       }
-      active.dispose("immediate");
+      active.dispose("immediate", error || undefined);
     }
     this.options.audio.stop();
     this.options.onAudioLevel?.(0);
+    this.resetCascadedStage();
     (this.options.onSessionEnd ?? this.options.cancelTask)?.();
     this.publish({
       phase: error ? "error" : preparingPreview ? "connecting" : "idle",
@@ -865,6 +1184,10 @@ export class VoiceRuntime {
   close(): void {
     this.closed = true;
     this.stop();
+    void this.modelManager?.cancel("sensevoice").catch(() => {});
+    void this.modelManager?.cancel("zipformer").catch(() => {});
+    this.modelSubscribers.clear();
+    this.stageSubscribers.clear();
     for (const pending of this.pendingNotices.splice(0)) {
       this.settleNotice(pending, "runtime_closed");
     }
@@ -901,27 +1224,27 @@ export class VoiceRuntime {
       return;
     }
     if (status.wakeWord) {
-      void this.start({ fromWakeWord: true });
+      void this.start({ fromWakeWord: true }).catch(() => {});
       return;
     }
     this.standbyTimer = setTimeout(() => this.pollStandby(generation), STANDBY_POLL_MS);
   }
 
-  private waitForAudioFocus(): void {
+  private waitForAudioFocus(sessionError = ""): void {
     const generation = ++this.standbyGeneration;
     this.clearStandbyTimer();
     this.standbyTimer = setTimeout(() => {
       if (!this.isStandbyGeneration(generation) || !this.state.wakeEnabled ||
           this.options.canAutoStandby?.() === false) return;
       const status = this.options.audio.status();
-      if (status.wakeFocus) void this.enterStandby();
+      if (status.wakeFocus) void this.enterStandby(sessionError);
       else if (status.errorCode === "ACTIVITY_PAUSED") this.stop();
       else this.failWake("wake.focus", nativeAudioFailure(status));
     }, PERMISSION_POLL_MS);
   }
 
   private failWake(stage: string, error: unknown, recovering = false): void {
-    const secret = this.credentials.resolveApiKey(this.protocol.providerId);
+    const secret = this.credentials.resolveApiKey(this.providerId);
     const failure = describeVoiceFailure(stage, error, secret);
     this.options.tracer?.start("voice.wake", "span", { traceId: "", traceName: "voice.wake" }).end({
       "langfuse.observation.level": "ERROR",
@@ -935,6 +1258,9 @@ export class VoiceRuntime {
   }
 
   private fail(message: string, failure?: VoiceSessionFailure): void {
+    const cause = Object.assign(new Error(message), failure);
+    this.finishBroadcastHandshake(cause);
+    this.pluginListening?.fail?.(cause);
     const status = this.options.audio.status();
     const code = failure?.code;
     const audioCode = status.errorCode || (failure?.stage.startsWith("audio.") ? code : undefined);
@@ -951,14 +1277,25 @@ export class VoiceRuntime {
       this.stop(undefined, message);
       return;
     }
-    this.endSession(message);
+    this.endSession(message, code === "AUDIOFOCUS_LOSS_TRANSIENT" ? "" : message);
   }
 
   private isStandbyGeneration(generation: number): boolean {
     return !this.closed && generation === this.standbyGeneration;
   }
 
-  private scheduleBroadcastStandby(active: LiveVoiceSession, delayMs: number): void {
+  private requireRealtimeProtocol(): RealtimeProtocolAdapter {
+    if (!this.protocol) {
+      throw Object.assign(
+        new Error(`Realtime protocol is unavailable for provider ${this.providerId}`),
+        { stage: "voice.protocol", code: "ERR_PROTOCOL_UNAVAILABLE" },
+      );
+    }
+    return this.protocol;
+  }
+
+  private scheduleBroadcastStandby(active: VoiceSession, delayMs: number): void {
+    if (this.broadcastRequests > 0) return;
     this.clearBroadcastHoldTimer();
     active.holdIdleFor(delayMs + 500);
     const timer = setTimeout(() => {
@@ -989,8 +1326,193 @@ export class VoiceRuntime {
     this.cueStopTimer = undefined;
   }
 
+  private requireCascadedModelManager(): CascadedModelManager {
+    if (!this.modelManager) {
+      throw new CascadedModelError(
+        "model.disk_space",
+        "ERR_CASCADED_MODELS_DIR_UNCONFIGURED",
+        "Cascaded models directory is not configured",
+      );
+    }
+    return this.modelManager;
+  }
+
+  private updateCascadedModelsSnapshot(
+    raw: Record<CascadedModelId, ModelCardStatus>,
+  ): CascadedModelsSnapshot {
+    const prevReady = this.cascadedModelsCache?.sensevoice.state === "ready";
+    const mergeCard = (id: CascadedModelId): CascadedModelCardSnapshot => {
+      const card = raw[id];
+      const progress = this.modelProgress[id];
+      if (!progress || card.state === "ready") return card;
+      return {
+        ...card,
+        state: card.state === "verifying" || progress.state === "verifying" ? "verifying" : "downloading",
+        installedBytes: Math.max(card.installedBytes, progress.downloadedBytes),
+        missingBytes: Math.max(0, card.totalBytes - Math.max(card.installedBytes, progress.downloadedBytes)),
+        progress,
+      };
+    };
+    const next: CascadedModelsSnapshot = {
+      sensevoice: mergeCard("sensevoice"),
+      zipformer: mergeCard("zipformer"),
+    };
+    this.cascadedModelsCache = next;
+    for (const listener of this.modelSubscribers) {
+      try { listener(next); } catch {}
+    }
+    const nextReady = next.sensevoice.state === "ready";
+    if (prevReady !== nextReady && !this.closed) {
+      this.refreshCredentials(this.state.wakeEnabled);
+    }
+    return next;
+  }
+
+  private emitDownloadingOverlay(modelId: CascadedModelId): void {
+    const progress = this.modelProgress[modelId];
+    if (!progress || !this.cascadedModelsCache) return;
+    const prev = this.cascadedModelsCache[modelId];
+    const downloaded = Math.min(prev.totalBytes, Math.max(prev.installedBytes, progress.downloadedBytes));
+    const next: CascadedModelsSnapshot = {
+      ...this.cascadedModelsCache,
+      [modelId]: {
+        ...prev,
+        state: progress.state === "verifying" ? "verifying" : "downloading",
+        installedBytes: downloaded,
+        missingBytes: Math.max(0, prev.totalBytes - downloaded),
+        lastError: undefined,
+        progress,
+      },
+    };
+    this.cascadedModelsCache = next;
+    for (const listener of this.modelSubscribers) {
+      try { listener(next); } catch {}
+    }
+  }
+
+  private createCascadedAudioObserver(base: VoiceAudioPort): VoiceAudioPort {
+    return {
+      requestPermission: () => base.requestPermission(),
+      start: (capture) => base.start(capture),
+      beginWake: () => base.beginWake(),
+      startWake: (ticket, resumeFocus) => base.startWake(ticket, resumeFocus),
+      stop: () => base.stop(),
+      enqueue: (pcm, rate) => base.enqueue(pcm, rate),
+      clearPlayback: () => base.clearPlayback(),
+      setMuted: (muted) => base.setMuted(muted),
+      setCaptureMode: (mode) => base.setCaptureMode(mode),
+      playReadyCue: () => base.playReadyCue(),
+      ...(base.playDockCue ? { playDockCue: (docked: boolean) => base.playDockCue!(docked) } : {}),
+      ...(base.setCascadedConfig ? { setCascadedConfig: (cfg: string) => base.setCascadedConfig!(cfg) } : {}),
+      ...(base.setPlaybackGain
+        ? {
+            setPlaybackGain: (gainLinear: number, rampMs?: number) => {
+              base.setPlaybackGain!(gainLinear, rampMs);
+              this.updateCascadedStage({ ducking: gainLinear < 0.99 });
+            },
+          }
+        : {}),
+      ...(base.drainCascadedEvents
+        ? {
+            drainCascadedEvents: () => {
+              const events = base.drainCascadedEvents!();
+              for (const evt of events) {
+                if (evt.kind === "gate_degraded") {
+                  this.updateCascadedStage({ gateDegradedReason: evt.reason || evt.stage || "gate.init" });
+                } else if (evt.kind === "speech_start") {
+                  this.updateCascadedStage({ interrupted: false });
+                } else if (evt.kind === "streaming_partial" && evt.text.trim()) {
+                  this.updateCascadedStage({ interrupted: false });
+                }
+              }
+              return events;
+            },
+          }
+        : {}),
+      ...(base.transcribeLocal
+        ? { transcribeLocal: (wavOrPcm: Uint8Array, sampleRate: number) => base.transcribeLocal!(wavOrPcm, sampleRate) }
+        : {}),
+      ...(base.speakSystemTts
+        ? { speakSystemTts: (id: string, text: string, lang: string) => base.speakSystemTts!(id, text, lang) }
+        : {}),
+      ...(base.stopSystemTts ? { stopSystemTts: () => base.stopSystemTts!() } : {}),
+      drainCapture: () => base.drainCapture(),
+      status: () => base.status(),
+    };
+  }
+
+  private applyCascadedStatePatchToStage(prevPhase: VoiceState["phase"], patch: Partial<VoiceState>): void {
+    if (patch.phase === "speaking") {
+      this.manualInterruptPending = false;
+      this.updateCascadedStage({ activity: "speaking", interrupted: false });
+      return;
+    }
+    if (patch.phase === "listening") {
+      const wasInterrupted =
+        prevPhase === "speaking" &&
+        (this.manualInterruptPending || "transcript" in patch);
+      this.manualInterruptPending = false;
+      this.updateCascadedStage({
+        activity: "listening",
+        ducking: false,
+        interrupted: wasInterrupted,
+      });
+      if (wasInterrupted) {
+        if (this.interruptedClearTimer) clearTimeout(this.interruptedClearTimer);
+        const timer = setTimeout(() => {
+          if (this.interruptedClearTimer === timer) this.interruptedClearTimer = undefined;
+          if (!this.closed && this.cascadedStage.interrupted) {
+            this.updateCascadedStage({ interrupted: false });
+          }
+        }, INTERRUPTED_BADGE_HOLD_MS);
+        (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+        this.interruptedClearTimer = timer;
+      }
+      return;
+    }
+    if (patch.phase && patch.phase !== "connecting") {
+      this.resetCascadedStage();
+    }
+  }
+
+  private resetCascadedStage(): void {
+    this.manualInterruptPending = false;
+    if (this.interruptedClearTimer) clearTimeout(this.interruptedClearTimer);
+    this.interruptedClearTimer = undefined;
+    this.updateCascadedStage({ activity: "idle", ducking: false, interrupted: false });
+  }
+
+  private updateCascadedStage(patch: Partial<CascadedStageState>): void {
+    const next: CascadedStageState = { ...this.cascadedStage, ...patch };
+    if (
+      next.activity === this.cascadedStage.activity &&
+      next.ducking === this.cascadedStage.ducking &&
+      next.interrupted === this.cascadedStage.interrupted &&
+      next.gateDegradedReason === this.cascadedStage.gateDegradedReason
+    ) {
+      return;
+    }
+    this.cascadedStage = next;
+    for (const listener of this.stageSubscribers) {
+      try { listener(this.cascadedStageState()); } catch {}
+    }
+  }
+
+  private finishBroadcastHandshake(error?: Error): void {
+    const handshake = this.broadcastHandshake;
+    this.broadcastHandshake = undefined;
+    handshake?.finish(error);
+  }
+
   private publish(patch: Partial<VoiceState>): void {
-    this.state = { ...this.state, ...patch };
+    if (patch.phase === "listening") this.finishBroadcastHandshake();
+    const next: VoiceState = { ...this.state, ...patch };
+    if (this.sessionOpenedForBroadcast) {
+      next.broadcast = true;
+    } else {
+      delete next.broadcast;
+    }
+    this.state = next;
     this.options.onState(this.snapshot());
   }
 }

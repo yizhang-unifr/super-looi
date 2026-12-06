@@ -20,7 +20,7 @@ function text(value: unknown): string | undefined {
 export function directVoiceToolName(node: TraceObservation): string | undefined {
   if (node.name !== "realtime.tool_call") return;
   const name = object(node.attributes["langfuse.observation.input"])?.name;
-  if (typeof name === "string" && name && name !== "run_agent_task" && name !== "manage_agent_task") return name;
+  if (typeof name === "string" && name && name !== "delegate_task" && name !== "run_agent_task" && name !== "manage_agent_task") return name;
 }
 
 /** Decode the stored wire receipt while preserving the tool's original result and error. */
@@ -39,9 +39,12 @@ export function readVoiceToolCall(node: TraceObservation) {
   const failed = (result?.error !== undefined && result.error !== null && result.error !== false)
     || result?.ok === false || result?.success === false
     || status === "failed" || status === "rejected" || status === "error" || attributes["langfuse.observation.level"] === "ERROR";
-  const stage = text(failure?.stage);
-  const code = text(failure?.code);
-  const error = failed ? [stage, code, text(failure?.message) ?? text(result?.error)
+  const diagnostics = object(receipt?.diagnostics);
+  const upstream = object(diagnostics?.error);
+  const stage = text(failure?.stage) ?? text(diagnostics?.stage) ?? text(attributes["langfuse.observation.metadata.failureStage"]);
+  const rawCode = failure?.code ?? upstream?.code ?? attributes["langfuse.observation.metadata.errorCode"];
+  const code = typeof rawCode === "number" ? String(rawCode) : text(rawCode);
+  const error = failed ? [stage, code, text(failure?.message) ?? text(result?.error) ?? text(upstream?.message)
     ?? text(receipt?.reason_code) ?? text(result?.reason_code) ?? text(result?.reason)
     ?? text(attributes["langfuse.observation.status_message"])].filter(Boolean).join(" · ") : undefined;
   return { input, output, status, failed, interrupted, error };

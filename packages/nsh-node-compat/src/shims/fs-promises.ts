@@ -35,6 +35,12 @@ export const chmod = async (...args: Parameters<typeof fs.chmodSync>) =>
 export const watch = fs.watch;
 export async function open(path: string, flags: string | number = "r") {
   const fd = fs.openSync(path, flags);
+  let closed = false;
+  const closeFd = () => {
+    if (closed) return;
+    closed = true;
+    fs.closeSync(fd);
+  };
   return {
     fd,
     async read(
@@ -60,35 +66,17 @@ export async function open(path: string, flags: string | number = "r") {
     async readFile(options?: Parameters<typeof fs.readFileSync>[1]) {
       return fs.readFileSync(path, options);
     },
+    createReadStream(options?: fs.ReadStreamOptions) {
+      return fs.createReadStreamFromFd(fd, options, closeFd);
+    },
     async stat() {
       return fs.fstatSync(fd);
     },
     async close() {
-      fs.closeSync(fd);
+      closeFd();
     },
   };
 }
-export default {
-  readFile,
-  writeFile,
-  appendFile,
-  stat,
-  lstat,
-  utimes,
-  access,
-  mkdir,
-  readdir,
-  rm,
-  unlink,
-  rmdir,
-  rename,
-  copyFile,
-  realpath,
-  chmod,
-  watch,
-  open,
-};
-
 export async function mkdtemp(prefix: string) {
   const path = prefix + call<string>("uuid");
   fs.mkdirSync(path);
@@ -108,3 +96,27 @@ export async function opendir(path: string) {
   };
 }
 export const statfs = async (_path: string) => unsupported("statfs");
+
+export default {
+  readFile,
+  writeFile,
+  appendFile,
+  stat,
+  lstat,
+  utimes,
+  access,
+  mkdir,
+  readdir,
+  rm,
+  unlink,
+  rmdir,
+  rename,
+  copyFile,
+  realpath,
+  chmod,
+  watch,
+  open,
+  mkdtemp,
+  opendir,
+  statfs,
+};

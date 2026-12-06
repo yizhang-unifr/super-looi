@@ -1,6 +1,6 @@
 # Super LOOI NSH app
 
-固定 NSH 0.5.0 / `f4d68f7f9f31eb7b3ecc8a4cbc31096d5c6238a1`，Rust typed class + TSX。桌宠主页提供圆眼表情、文字对话、LIVE 语音、任务停止与连接入口；管理空间分为模型、语音、家居、底座、任务与设置。Pi Agent Loop 提供文件读写、Shell、用户问答与家居工具；模型由手机直连，模型与语音凭证存系统安全存储。任务与会话保存在本机，支持重开恢复。
+固定 NSH 0.7.0 / `3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359`，Rust typed class + TSX。桌宠主页提供圆眼表情、文字对话、LIVE 语音、任务停止与连接入口；管理空间分为模型、语音、家居、底座、任务与设置。Pi Agent Loop 提供文件读写、Shell、用户问答与家居工具；模型由手机直连，模型与语音凭证存系统安全存储。任务与会话保存在本机，支持重开恢复。
 
 应用图标使用 [`assets/brand/super-looi-app-icon.png`](../../assets/brand/super-looi-app-icon.png)；`nsh.json` 的 `icon` 字段供 NSH 打包时生成 iOS `AppIcon` asset catalog 和 Android launcher 图标。[iOS 模拟器桌面截图](../../docs/artifacts/app-icon/ios-home.png)展示安装后的图标。
 
@@ -33,6 +33,17 @@ pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts package --ta
 ```
 
 Linux Shell 的构建依赖和平台实现见 [Linux Shell 说明](../../docs/nsh-linux-shell.md)。
+
+## GitHub Actions 移动端构建
+
+修改 App、工作区依赖、图标或构建配置的 PR，以及合入 `main` 的对应提交，会触发 **Mobile builds**。也可以从 Actions 页面选择分支并点击 **Run workflow**。两端独立构建，成功的产物可在该次运行的 **Artifacts** 中下载，保留 7 天。
+
+在要发布的提交上创建数字版本 tag（如 `v0.2.0`），然后用 `git push origin v0.2.0` 推送该 tag。Android 和 iOS 都打包成功后，流水线会发布对应的 **GitHub Release**，并在 **Assets** 中提供 `Super-LOOI-android-arm64.apk` 和 `Super-LOOI-ios-unsigned.ipa`。
+
+| 平台 | 下载内容 | 用途 |
+| --- | --- | --- |
+| Android | `Super LOOI.apk` | arm64 真机包，使用该次 runner 生成的调试密钥签名。 |
+| iOS | `Super-LOOI-ios-unsigned.ipa` | 包含 arm64 真机版 `Payload/Super LOOI.app`，安装到 iPhone 前需要使用匹配的证书和描述文件签名。 |
 
 ## 构建与验证命令
 

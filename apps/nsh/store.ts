@@ -1,3 +1,5 @@
+import { updatePermissionPrompts, type PendingPluginPermission } from "./runtime/plugins/permission-prompts";
+import { preparePluginUi } from "./ui/plugins/registry";
 import mossPreviewInputUrl from "./assets/moss-preview-greeting.pcm?url";
 import { VideoAccount, type XiaomiVideoLoginState, type XiaomiVideoAuthState } from "./runtime/video-account";
 import type { CameraVideoState } from "./ui/CameraVideo";
@@ -23,11 +25,11 @@ import {
   windowSize,
 } from "nsh";
 import {
+  CalendarHost,
   CredentialVault,
   DeviceCameraHost,
   DeviceMotionHost,
   LanRoomHost,
-  LocalAsrHost,
   LocalTtsHost,
   NodeCompat,
   ScheduleHost,
@@ -51,13 +53,14 @@ import {
   type LocalTtsSnapshot,
   type LocalTtsSpeakOptions,
   type LocalTtsSpeakResult,
-  LocalVoiceCascadeRuntime,
-  LOCAL_ASR_PACK_ID,
-  type LocalAsrOpResult,
-  type LocalAsrSnapshot,
-  type LocalCascadeTtsPort,
   MiotLoginFlow,
   type VoiceState,
+  type VoiceConfigurationSnapshot,
+  type CascadedModelId,
+  type CascadedModelsSnapshot,
+  type CascadedStageState,
+  type CascadedVoiceConfig,
+  type CascadedVoiceConfigurationSnapshot,
   openRuntime,
   RobotFaceController,
   isWithinQuietHours,
@@ -91,14 +94,13 @@ import {
   type NativePermissionStatusResult,
   type NativeScheduleExactAlarmStatus,
   type NativeScheduleHost,
-  type GitHubCredentialStatus,
-  type GitHubTokenVerificationResult,
   type OpenUrlResult,
 } from "./generated/looi-runtime.js";
 type TraceContext = { traceId: string; parentSpanId?: string; traceName: string; sessionId?: string };
 
 export type AppSpace =
   | "face"
+  | "decisions"
   | "models"
   | "voice"
   | "home"
@@ -109,6 +111,21 @@ export type AppSpace =
   | "plugins";
 
 export type ScheduleSubView = "rules" | "quiet";
+
+export type HostSystemPermissionKind = "calendar" | "notification" | "camera";
+export type HostSystemPermissionState =
+  | "granted"
+  | "write_only"
+  | "read_only"
+  | "denied"
+  | "undetermined"
+  | "unavailable";
+
+export interface HostSystemPermissionsSnapshot {
+  readonly calendar: HostSystemPermissionState;
+  readonly notification: HostSystemPermissionState;
+  readonly camera: HostSystemPermissionState;
+}
 export type ScheduleRuleFilter = "all" | "user" | "agent_inferred";
 export type PendingInteractionSource = "foreground" | "schedule";
 
@@ -135,39 +152,6 @@ const LANGUAGE_PREFERENCE_KEY = "language-preference";
 const APPEARANCE_PREFERENCE_KEY = "appearance-preference";
 const TASK_APPROVAL_MODE_KEY = "task-approval-mode";
 const LOCAL_TTS_PREFS_STORAGE_KEY = "local-tts-preferences-v1";
-const VOICE_MODE_STORAGE_KEY = "voice-mode-v1";
-
-const INITIAL_LOCAL_ASR_SNAPSHOT: LocalAsrSnapshot = {
-  supported: false,
-  storageDir: "",
-  pack: {
-    id: LOCAL_ASR_PACK_ID,
-    installed: false,
-    complete: false,
-    missingFiles: [],
-    bytesOnDisk: 0,
-  },
-  download: {
-    active: false,
-    packId: "",
-    stage: "",
-    downloadedBytes: 0,
-    totalBytes: 0,
-    errorCode: "",
-    errorReason: "",
-  },
-  model: {
-    loaded: false,
-    vadReady: false,
-    recognizing: false,
-    packId: "",
-  },
-  lastLang: "",
-  lastDurationMs: null,
-  lastDecodeMs: null,
-  lastRtf: null,
-  error: null,
-};
 
 const INITIAL_LOCAL_TTS_SNAPSHOT: LocalTtsSnapshot = {
   supported: false,
@@ -210,6 +194,25 @@ const INITIAL_LOCAL_TTS_SNAPSHOT: LocalTtsSnapshot = {
   lastSynthMs: null,
   lastRtf: null,
   error: null,
+};
+const DEFAULT_CASCADED_CONFIG_SNAPSHOT: CascadedVoiceConfigurationSnapshot = {
+  asrMode: "local",
+  cloudAsrBaseUrl: "",
+  hasCloudAsrApiKey: false,
+  cloudAsrModel: "",
+  llmOverride: null,
+  ttsSource: "auto",
+  ttsVoiceId: "",
+  ttsCustomBaseUrl: "",
+  hasTtsCustomApiKey: false,
+  ttsCustomModel: "",
+  pausePreset: "balanced",
+  streamingSubtitleEnabled: false,
+};
+const DEFAULT_CASCADED_STAGE: CascadedStageState = {
+  activity: "idle",
+  ducking: false,
+  interrupted: false,
 };
 
 export const INITIAL_LLM_SNAPSHOT: LlmCatalogSnapshot = {
@@ -565,15 +568,21 @@ export function createAppStore() {
   const voiceKeyHint = signal("");
   const voiceProviderId = signal("doubao");
   const voiceId = signal("");
+  const cascadedConfig = signal<CascadedVoiceConfigurationSnapshot>(DEFAULT_CASCADED_CONFIG_SNAPSHOT);
+  const cascadedModels = signal<CascadedModelsSnapshot | null>(null);
+  const cascadedStage = signal<CascadedStageState>(DEFAULT_CASCADED_STAGE);
   let voice: VoiceRuntime | undefined;
-  let localVoice: LocalVoiceCascadeRuntime | undefined;
+  let unsubscribeCascadedModels: (() => void) | undefined;
+  let unsubscribeCascadedStage: (() => void) | undefined;
+  const syncVoiceConfig = (cfg: VoiceConfigurationSnapshot) => {
+    voiceProviderId.set(cfg.providerId);
+    voiceConfigured.set(cfg.hasKey);
+    voiceConfiguredProviders.set(cfg.configuredProviders);
+    voiceKeyHint.set(cfg.keyHint ?? "");
+    voiceId.set(cfg.voiceId);
+    if (voice) cascadedConfig.set(voice.cascadedConfigSnapshot());
+  };
   let voiceTaskCoordinator: VoiceTaskCoordinator | undefined;
-  let voiceModeTouched = false;
-  let localVoiceTtsSeq = 0;
-  let localVoiceTtsOwnerToken = 0;
-  const isLocalVoiceDrivingTts = () => localVoiceTtsOwnerToken !== 0;
-  const isLocalVoiceMode = () => voiceProviderId() === "local";
-  const localAsrState = signal<LocalAsrSnapshot>(INITIAL_LOCAL_ASR_SNAPSHOT);
   const localTtsState = signal<LocalTtsSnapshot>(INITIAL_LOCAL_TTS_SNAPSHOT);
   const localTtsBusy = signal(false);
   let localTtsNextCallId = 0;
@@ -581,43 +590,13 @@ export function createAppStore() {
   let localTts: LocalTtsRuntime | undefined;
   let localTtsPendingPatch: Partial<LocalTtsPreferences> | null = null;
   const isLocalTtsActive = () =>
-    !isLocalVoiceDrivingTts() &&
-    (localTtsBusy() ||
-      localTtsState().phase === "loading" ||
-      localTtsState().phase === "speaking");
+    localTtsBusy() ||
+    localTtsState().phase === "loading" ||
+    localTtsState().phase === "speaking";
   const stopLocalTtsInternal = () => {
-    localVoiceTtsOwnerToken = 0;
     localTtsActiveCallIds.clear();
     localTtsBusy.set(false);
     localTts?.stop();
-  };
-  const computeLocalVoiceConfigured = () => {
-    const asr = localAsrState();
-    return asr.supported && asr.pack.installed && asr.pack.complete && Boolean(llmSnapshot().active);
-  };
-  const syncLocalVoiceReadiness = (autoStandby = false) => {
-    const localReady = computeLocalVoiceConfigured();
-    voiceConfiguredProviders.update((prev) => ({ ...prev, local: localReady }));
-    if (isLocalVoiceMode()) {
-      voiceConfigured.set(localReady);
-      if (
-        autoStandby &&
-        localReady &&
-        canAutoStandby() &&
-        localVoice &&
-        voiceState().wakeEnabled &&
-        ["idle", "error"].includes(voiceState().phase)
-      ) {
-        voice?.stopIdleCue();
-        void localVoice.enterStandby();
-      } else if (
-        !localReady &&
-        localVoice &&
-        !["idle", "error"].includes(localVoice.snapshot().phase)
-      ) {
-        localVoice.stop();
-      }
-    }
   };
   const stopVoiceSessionMotion = () => {
     if (!alive || !runtime) return;
@@ -631,6 +610,7 @@ export function createAppStore() {
   const configuration = signal({ baseUrl: "", model: "", hasKey: false });
   const activeSpace = signal<AppSpace>("face");
   const plugins = signal<PluginSnapshot[]>([]);
+  const permissionPrompts = signal<PendingPluginPermission[]>([]);
   const activeStage = signal<{
     pluginId: string;
     revision?: number;
@@ -656,17 +636,54 @@ export function createAppStore() {
   };
   const pluginContexts = new Map<string, PluginViewContext<any, any>>();
   let unsubscribePlugins: (() => void) | undefined;
+  let stopDevelopmentPoll = () => {};
+  let previousCatalogError = "";
+  const refreshPluginCatalog = async () => {
+    const opened = runtime;
+    if (!opened) return;
+    try {
+      await opened.plugins.refreshCatalog();
+      previousCatalogError = "";
+    } catch (error) {
+      if (alive && runtime === opened && (activeSpace() === "plugins" || opened.plugins.watchesDevelopmentPackages) && previousCatalogError !== String(error)) {
+        previousCatalogError = String(error);
+        const failure = error as { stage?: string; code?: string | number };
+        notify(`[${failure?.stage ?? "plugin.catalog"} ${failure?.code ?? ""}] ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } finally {
+      if (alive && runtime === opened) plugins.set(opened.plugins.snapshots());
+    }
+  };
   const pluginAction = async <TResult = unknown>(
     id: string,
     run: (host: NativeRuntime) => Promise<TResult>,
   ): Promise<TResult | undefined> => {
-    if (!runtime || pluginBusyById()[id]) return undefined;
+    if (!runtime || pluginBusyById()[id] === true) return undefined;
     setPluginBusy(id, true);
     setPluginUiError(id, "");
     try {
       return await run(runtime);
     } catch (error) {
-      if (alive) setPluginUiError(id, error instanceof Error ? error.message : String(error));
+      if (alive) {
+        const stage =
+          error && typeof error === "object" && typeof (error as { stage?: unknown }).stage === "string"
+            ? (error as { stage: string }).stage
+            : undefined;
+        const code =
+          error &&
+          typeof error === "object" &&
+          (typeof (error as { code?: unknown }).code === "string" ||
+            typeof (error as { code?: unknown }).code === "number")
+            ? (error as { code: string | number }).code
+            : undefined;
+        const msg = error instanceof Error ? error.message : String(error);
+        const formatted = stage
+          ? `[stage=${stage}${code !== undefined ? ` code=${code}` : ""}] ${msg}`
+          : msg;
+        setPluginUiError(id, formatted);
+        if (stage) permissionPrompts.update(items => items.map(item =>
+          item.pluginId === id && item.operations.includes(stage) ? { ...item, dismissed: false } : item));
+      }
       return undefined;
     } finally {
       if (alive) {
@@ -684,6 +701,7 @@ export function createAppStore() {
   let taskApprovalModeTouched = false;
   let wakePreferenceTouched = false;
   let wakeGuideTouched = false;
+  const decisionSettings = signal<ReturnType<NativeRuntime["decision"]["snapshot"]> | null>(null);
   const llmSnapshot = signal<LlmCatalogSnapshot>(INITIAL_LLM_SNAPSHOT);
   const localizedLlm = computed(() => {
     effectiveLocale();
@@ -789,6 +807,8 @@ export function createAppStore() {
     requestedAt?: number;
     preparedAt?: number;
     progressAt?: number;
+    audio?: "off" | "waiting" | "playing";
+    audioError?: string;
     firstTimestampMs?: number;
     frames?: number;
   }>({ phase: "idle", sessionId: null, seconds: 0, buffering: false });
@@ -1052,9 +1072,6 @@ export function createAppStore() {
   const scheduleRunningRuleId = signal<string | null>(null);
   const scheduleClockTick = signal(Date.now());
   const composeRequestNonce = signal(0);
-  const githubCredential = signal<GitHubCredentialStatus>({ configured: false });
-  const githubVerifyResult = signal<GitHubTokenVerificationResult | null>(null);
-  const githubBusy = signal(false);
   const driver = new RobotFaceController({
     onStateChange: () => face.set(driver.getState()),
   });
@@ -1071,8 +1088,46 @@ export function createAppStore() {
   let unsubscribeScheduleInteractions: (() => void) | undefined;
   let scheduleMinuteTimer: ReturnType<typeof setTimeout> | undefined;
   let runtime: NativeRuntime | undefined,
+    hostCalendarBridge: CalendarHost | undefined,
+    hostScheduleBridge: ScheduleHost | undefined,
+    hostCameraBridge: DeviceCameraHost | undefined,
     alive = true,
     sequence = 0;
+  const systemPermissions = signal<HostSystemPermissionsSnapshot>({
+    calendar: "unavailable",
+    notification: "unavailable",
+    camera: "unavailable",
+  });
+  const normalizeHostPerm = (raw: string | undefined): HostSystemPermissionState => {
+    switch (raw?.trim()) {
+      case "granted":
+      case "write_only":
+      case "read_only":
+      case "denied":
+      case "undetermined":
+        return raw.trim() as HostSystemPermissionState;
+      default:
+        return "unavailable";
+    }
+  };
+  const isCalendarReadable = (perm: HostSystemPermissionState) =>
+    perm === "granted" || perm === "read_only";
+  const refreshSystemPermissions = (syncOnCalendarGrant = false) => {
+    const prevCal = systemPermissions().calendar;
+    const next: HostSystemPermissionsSnapshot = {
+      calendar: normalizeHostPerm(hostCalendarBridge?.permissionStatus()),
+      notification: normalizeHostPerm(hostScheduleBridge?.permissionStatus()),
+      camera: normalizeHostPerm(hostCameraBridge?.permission()),
+    };
+    systemPermissions.set(next);
+    if (syncOnCalendarGrant && !isCalendarReadable(prevCal) && isCalendarReadable(next.calendar)) {
+      const calPlugin = plugins().find((p) => p.id === "calendar");
+      if (calPlugin?.enabled) {
+        void api.sendPluginCommand("calendar", { type: "sync_now", force: true }).catch(() => {});
+      }
+    }
+    return next;
+  };
   const action = (): UiAction => {
     if (!runtime) throw new Error("@looi:runtimeLocalRuntimeIsNotReady");
     const now = Date.now();
@@ -1174,7 +1229,6 @@ export function createAppStore() {
     if (permission) schedulePermission.set(permission);
     if (runtime) {
       scheduleExactAlarm.set(runtime.schedule.exactAlarmStatus());
-      githubCredential.set(runtime.github.status());
     }
   };
   const syncScheduleSync = () => {
@@ -1234,14 +1288,10 @@ export function createAppStore() {
     if (!wasDocked && nowDocked) {
       flashDockExpression("dock_snap", 1800);
       notify(uiMessage("dockAttachedToast"));
-      if (!(isLocalVoiceMode() && ["speaking", "connecting", "permission"].includes(voiceState().phase))) {
-        voice?.playDockCue(true);
-      }
+      voice?.playDockCue(true);
     } else if (wasDocked && !nowDocked && next.connected) {
       flashDockExpression("undock_float", 1400);
-      if (!(isLocalVoiceMode() && ["speaking", "connecting", "permission"].includes(voiceState().phase))) {
-        voice?.playDockCue(false);
-      }
+      voice?.playDockCue(false);
     }
   };
   const stopBodyNow = async (stopPitch = false) => {
@@ -1307,7 +1357,6 @@ export function createAppStore() {
       void stopBodyNow();
       if (voice && voice.snapshot().phase !== "idle") voice.stop();
       else voice?.stopIdleCue();
-      if (localVoice && localVoice.snapshot().phase !== "idle") localVoice.stop();
       driver.setHostPresence({
         systemCritical: "sleeping",
         dockTransient: null,
@@ -1323,6 +1372,7 @@ export function createAppStore() {
         idle: "neutral",
       });
       if (enteredForeground && ready() && runtime) {
+        refreshSystemPermissions(true);
         void syncNativeScheduleOnForeground(runtime);
       }
     }
@@ -1345,47 +1395,22 @@ export function createAppStore() {
     }
   });
   effect(() => {
-    if (!ready() || (!voice && !localVoice)) return;
-    const localMode = isLocalVoiceMode();
+    if (!ready() || !voice) return;
     if (lifecycle() !== "active" || homeLoggingIn() || oauthFlow().running) {
       stopLocalTtsInternal();
-      voice?.stopStandby();
-      if (voice && voice.snapshot().phase !== "idle") voice.stop();
-      else voice?.stopIdleCue();
-      localVoice?.stopStandby();
-      if (localVoice && localVoice.snapshot().phase !== "idle") localVoice.stop();
+      voice.stopStandby();
+      if (voice.snapshot().phase !== "idle") voice.stop();
+      else voice.stopIdleCue();
     } else if (activeSpace() !== "face" && activeSpace() !== "voice") {
-      if (voiceState().phase !== "idle") {
+      voice.stopStandby();
+      if (voiceState().phase !== "idle" && !voiceState().broadcast) {
         stopLocalTtsInternal();
-        voice?.stopStandby();
-        voice?.stop();
-        localVoice?.stopStandby();
-        localVoice?.stop();
-      } else {
-        voice?.stopStandby();
-        localVoice?.stopStandby();
+        voice.stop();
       }
-    } else if (localMode) {
-      voice?.stopStandby();
-      if (voice && voice.snapshot().phase !== "idle") voice.stop();
-      if (
-        !isLocalTtsActive() &&
-        localVoice &&
-        voiceState().wakeEnabled &&
-        voiceState().phase === "idle" &&
-        localVoice.isReadyForConversation()
-      ) {
-        voice?.stopIdleCue();
-        void localVoice.enterStandby();
-      }
-    } else {
-      localVoice?.stopStandby();
-      if (localVoice && localVoice.snapshot().phase !== "idle") localVoice.stop();
-      if (activeSpace() === "face" && voiceState().purpose === "preview") {
-        voice?.endSession();
-      } else if (!isLocalTtsActive() && voice && voiceState().wakeEnabled && voiceState().phase === "idle") {
-        void voice.enterStandby();
-      }
+    } else if (activeSpace() === "face" && voiceState().purpose === "preview") {
+      voice.endSession();
+    } else if (!isLocalTtsActive() && voiceState().wakeEnabled && voiceState().phase === "idle") {
+      void voice.enterStandby();
     }
   });
   effect(() => {
@@ -1442,14 +1467,12 @@ export function createAppStore() {
         savedWakeGuide,
         savedTaskApprovalMode,
         savedLocalTtsPrefs,
-        savedVoiceMode,
       ] = await Promise.all([
         Storage.getItem(LANGUAGE_PREFERENCE_KEY),
         Storage.getItem(APPEARANCE_PREFERENCE_KEY),
         Storage.getItem(WAKE_GUIDE_DISMISSED_KEY),
         Storage.getItem(TASK_APPROVAL_MODE_KEY),
         Storage.getItem(LOCAL_TTS_PREFS_STORAGE_KEY),
-        Storage.getItem(VOICE_MODE_STORAGE_KEY),
       ]);
       if (!alive) return;
       if (
@@ -1485,7 +1508,7 @@ export function createAppStore() {
       } catch (error) {
         xiaomiVideoLogin.update(state => ({ ...state, error: String(error) }));
       }
-      const opened = await openRuntime(new NodeCompat(), vault, { connect });
+      const opened = await openRuntime(new NodeCompat(), vault, { connect, preparePluginUi });
       if (!alive) {
         await opened.close();
         return;
@@ -1495,10 +1518,13 @@ export function createAppStore() {
         if (alive) voice?.setMarketNote(text);
       };
       opened.setYahooForegroundActive(lifecycle() === "active");
+      opened.agent.setDefaultApprovalMode(taskApprovalMode());
       opened.plugins.attachFaceController(driver);
       opened.plugins.setDeviceCameraForegroundActive(lifecycle() === "active");
       try {
-        opened.plugins.attachNativeDeviceCamera(new DeviceCameraHost());
+        const camHost = new DeviceCameraHost();
+        hostCameraBridge = camHost;
+        opened.plugins.attachNativeDeviceCamera(camHost);
       } catch {}
       opened.plugins.setDeviceMotionForegroundActive(lifecycle() === "active");
       try {
@@ -1508,13 +1534,34 @@ export function createAppStore() {
       try {
         opened.plugins.attachNativeLanRoom(new LanRoomHost());
       } catch {}
+      try {
+        const calHost = new CalendarHost();
+        hostCalendarBridge = calHost;
+        opened.plugins.attachNativeSystemCalendarHost(calHost);
+      } catch {}
       opened.plugins.setForegroundActive(lifecycle() === "active");
       plugins.set(opened.plugins.snapshots());
+      if (opened.plugins.watchesDevelopmentPackages) {
+        let stopped = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const poll = async () => {
+          await refreshPluginCatalog();
+          if (!stopped) timer = setTimeout(poll, 1200);
+        };
+        stopDevelopmentPoll = () => { stopped = true; clearTimeout(timer); };
+        void poll();
+      } else if (activeSpace() === "plugins") void refreshPluginCatalog();
       activeStage.set(opened.plugins.activeStagePresentation());
       resumableStage.set(opened.plugins.resumableStage());
       unsubscribePlugins = opened.plugins.subscribe(event => {
         if (!alive) return;
+        if (event.type === "permission_changed") {
+          permissionPrompts.update(items => updatePermissionPrompts(items, event));
+        }
         if (event.type === "state_changed") {
+          if (!event.snapshot.enabled || event.snapshot.installed === false) {
+            permissionPrompts.update(items => items.filter(item => item.pluginId !== event.pluginId));
+          }
           plugins.update(current => {
             const idx = current.findIndex(item => item.id === event.pluginId);
             if (idx < 0) return [...current, event.snapshot];
@@ -1643,6 +1690,8 @@ export function createAppStore() {
       });
       let deferInitialScheduleDrain = true;
       const scheduleHost = new ScheduleHost();
+      hostScheduleBridge = scheduleHost;
+      refreshSystemPermissions(false);
       const deferredScheduleHost: NativeScheduleHost = {
         permissionStatus: () => scheduleHost.permissionStatus(),
         requestPermission: () => scheduleHost.requestPermission(),
@@ -1802,12 +1851,14 @@ export function createAppStore() {
         conversationId: () => opened.agent.voiceConversationId(),
         defaultLanguage: effectiveLocale,
         tracer: opened.tracer,
+        llmModelManager: () => opened.agent.models,
+        cascadedModelsDir: "/home/voice-models",
         audio: sharedVoiceAudio,
-        canAutoStandby: () => !isLocalVoiceMode() && canAutoStandby(),
+        canAutoStandby,
         previewInput: async () => new Uint8Array(await (await fetch(mossPreviewInputUrl)).arrayBuffer()),
         connect,
         onState: (state) => {
-          if (!alive || isLocalVoiceMode()) return;
+          if (!alive) return;
           const previousError = voiceState().error;
           voiceState.set(state);
           if (state.phase !== "listening" && state.phase !== "speaking") {
@@ -1820,7 +1871,7 @@ export function createAppStore() {
           }
         },
         onAudioLevel: (level) => {
-          if (alive && !isLocalVoiceMode()) {
+          if (alive) {
             voiceAudioLevel.set(level);
             driver.updateAudioLevel(level);
             face.set(driver.getState());
@@ -1881,22 +1932,12 @@ export function createAppStore() {
             if (alive) localTtsState.set(snap);
           },
           beforeStartAudio: () => {
-            if (isLocalVoiceDrivingTts()) return;
             voice?.stopIdleCue();
-            if (isLocalVoiceMode()) {
-              const phase = localVoice?.snapshot().phase ?? "idle";
-              if (["connecting", "listening", "speaking"].includes(phase)) {
-                localVoice?.endSession();
-              } else {
-                localVoice?.stopStandby();
-              }
+            const phase = voice?.snapshot().phase ?? "idle";
+            if (["connecting", "listening", "speaking"].includes(phase)) {
+              voice?.endSession();
             } else {
-              const phase = voice?.snapshot().phase ?? "idle";
-              if (["connecting", "listening", "speaking"].includes(phase)) {
-                voice?.endSession();
-              } else {
-                voice?.stopStandby();
-              }
+              voice?.stopStandby();
             }
           },
         });
@@ -1918,202 +1959,42 @@ export function createAppStore() {
           },
         }));
       }
-      try {
-        const localAsrHost = new LocalAsrHost();
-        const cascadeTtsPort: LocalCascadeTtsPort = {
-          async speak(text: string) {
-            if (!localTts) {
-              return {
-                completed: false,
-                cancelled: false,
-                sentencesSpoken: 0,
-                firstChunkMs: null,
-                synthMs: 0,
-                rtf: null,
-                failure: {
-                  stage: "local_tts.init",
-                  code: "ERR_LOCAL_TTS_UNAVAILABLE",
-                  reason: "Local TTS runtime is unavailable",
-                },
-              };
-            }
-            const token = ++localVoiceTtsSeq;
-            localVoiceTtsOwnerToken = token;
-            try {
-              return await localTts.speak(text);
-            } finally {
-              if (localVoiceTtsOwnerToken === token) {
-                localVoiceTtsOwnerToken = 0;
-              }
-            }
-          },
-          stop() {
-            localVoiceTtsOwnerToken = 0;
-            localTts?.stop();
-          },
-        };
-        const cascadeRuntime = new LocalVoiceCascadeRuntime({
-          asr: localAsrHost,
-          audio: sharedVoiceAudio,
-          tts: cascadeTtsPort,
-          llm: {
-            isConfigured: () => Boolean(runtime?.agent.models.snapshot().active),
-            async sendTurn(text: string, signal: AbortSignal) {
-              if (!alive || !runtime) {
-                throw Object.assign(new Error("Local runtime is not ready"), {
-                  code: "ERR_LOCAL_VOICE_RUNTIME_UNAVAILABLE",
-                });
-              }
-              if (signal.aborted) {
-                return { answer: "" };
-              }
-              if (busy()) {
-                throw Object.assign(
-                  new Error(translateMessage("@looi:runtimeATaskIsRunningTryAgainLater")),
-                  { code: "ERR_LOCAL_VOICE_AGENT_BUSY" },
-                );
-              }
-              api.dismissWakeGuide();
-              voiceTaskRunning.set(true);
-              busy.set(true);
-              shellOutput.set(undefined);
-              let activeLocalVoiceTaskId: string | undefined;
-              try {
-                const result = await runtime.agent.run(
-                  text,
-                  action(),
-                  (event) => {
-                    if (!alive) return;
-                    if (event.taskId) activeLocalVoiceTaskId = event.taskId;
-                    if (event.interaction && event.taskId) {
-                      enqueueInteraction({
-                        ...event.interaction,
-                        taskId: event.taskId,
-                        source: "foreground",
-                      });
-                    }
-                  },
-                  {
-                    agentOnly: false,
-                    mode: "voice",
-                    approvalMode: taskApprovalMode(),
-                    onShellOutput: receiveShellOutput,
-                    defaultLanguage: effectiveLocale(),
-                  },
-                );
-                if (alive && !signal.aborted && result.answer.trim()) {
-                  message.set(result.answer);
-                  status.set("@looi:runtimeStandingBy");
-                }
-                return { answer: result.answer };
-              } finally {
-                if (alive) {
-                  busy.set(false);
-                  voiceTaskRunning.set(false);
-                  if (activeLocalVoiceTaskId) clearInteractionsForTask(activeLocalVoiceTaskId);
-                  else clearInteractionsBySource("foreground");
-                  syncBodyStatus(runtime.body.status());
-                }
-              }
-            },
-            cancelTurn() {
-              void runtime?.cancelForeground().catch(() => {});
-            },
-          },
-          wakeEnabled: voice.snapshot().wakeEnabled,
-          canAutoStandby: () => isLocalVoiceMode() && canAutoStandby(),
-          onState: (state) => {
-            if (!alive || !isLocalVoiceMode()) return;
-            const previousError = voiceState().error;
-            voiceState.set(state);
-            if (state.phase !== "listening" && state.phase !== "speaking") {
-              voiceAudioLevel.set(0);
-              driver.updateAudioLevel(0);
-              face.set(driver.getState());
-            }
-            if (state.error && state.error !== previousError && activeSpace() !== "voice") {
-              notify(state.error);
-            }
-          },
-          onAsrState: (snap) => {
-            if (!alive) return;
-            localAsrState.set(snap);
-            syncLocalVoiceReadiness(false);
-          },
-          onAudioLevel: (level) => {
-            if (alive && isLocalVoiceMode()) {
-              voiceAudioLevel.set(level);
-              driver.updateAudioLevel(level);
-              face.set(driver.getState());
-            }
-          },
-          onConversationActivity: () => opened.agent.touchVoiceConversation(),
-          onSessionEnd: stopVoiceSessionMotion,
-        });
-        localVoice = cascadeRuntime;
-        localAsrState.set(cascadeRuntime.asrSnapshot());
-      } catch (cause) {
-        const reason = cause instanceof Error ? cause.message : String(cause);
-        localAsrState.update((prev) => ({
-          ...prev,
-          error: {
-            stage: "local_asr.init",
-            code: "ERR_LOCAL_ASR_HOST_INIT",
-            reason,
-          },
-        }));
-      }
       opened.plugins.setAiBridge({
-        speak: async ({
+        prepareBroadcast: async (pluginId) => { if (alive) await voice?.prepareBroadcast(pluginId); },
+        releaseBroadcast: (pluginId) => voice?.releaseBroadcast(pluginId),
+        speak: ({
+          pluginId,
           spokenText,
           contextNote,
           delivery,
           capturePolicy,
           verbatim,
+          respectQuietHours,
           holdAliveMs,
           closeToStandbyOnComplete,
           signal,
         }) => {
-          if (isLocalVoiceMode()) {
-            if (signal?.aborted) {
-              return { completed: false, interruptedReason: "speech_cancelled" };
-            }
-            if (!localTts) {
-              return { completed: false, interruptedReason: "voice_unavailable" };
-            }
-            const onAbort = () => stopLocalTtsInternal();
-            signal?.addEventListener("abort", onAbort, { once: true });
-            try {
-              const res = await api.speakLocalTts(spokenText);
-              if (signal?.aborted || res?.cancelled) {
-                return { completed: false, interruptedReason: "speech_cancelled" };
-              }
-              if (res?.completed) return { completed: true };
-              return {
-                completed: false,
-                interruptedReason: res?.failure?.code || "local_tts_failed",
-              };
-            } finally {
-              signal?.removeEventListener("abort", onAbort);
-            }
-          }
           stopLocalTtsInternal();
           return voice
             ? voice.speak({
+                pluginId,
                 spokenText,
                 contextNote,
                 delivery,
                 capturePolicy,
                 verbatim,
+                respectQuietHours,
                 holdAliveMs,
                 closeToStandbyOnComplete,
                 signal,
               })
             : Promise.resolve({ completed: false, interruptedReason: "voice_unavailable" });
         },
-        listenUntil: async (deadlineMs, signal) => {
-          if (!alive || isLocalVoiceMode()) return;
-          await voice?.listenUntil(deadlineMs, signal);
+        listenUntil: async (deadlineMs, signal, onTranscript, pluginId) => {
+          if (alive && !voice && onTranscript) {
+            throw Object.assign(new Error("语音服务尚未就绪"), { stage: "voice.listen", code: "ERR_VOICE_UNAVAILABLE" });
+          }
+          if (alive) await voice?.listenUntil(deadlineMs, signal, onTranscript, pluginId);
         },
         onVoiceContextUpdated: (summaryPrompt) => {
           if (alive) voice?.setPluginContext(summaryPrompt, true);
@@ -2131,42 +2012,21 @@ export function createAppStore() {
       });
       if (wakePreferenceTouched) {
         voice.setWakeEnabled(voiceState().wakeEnabled, { autoStandby: false });
-        localVoice?.setWakeEnabled(voiceState().wakeEnabled, { autoStandby: false });
       }
-      configuration.set(opened.agent.models.configuration());
-      llmSnapshot.set(opened.agent.models.snapshot());
-      const voiceCfg = voice.configuration();
-      const localReadyNow = computeLocalVoiceConfigured();
-      const useLocalMode = voiceModeTouched
-        ? voiceProviderId() === "local"
-        : savedVoiceMode === "local";
-      voiceConfiguredProviders.set({
-        ...voiceCfg.configuredProviders,
-        local: localReadyNow,
+      syncVoiceConfig(voice.configuration());
+      voiceState.set(voice.snapshot());
+      unsubscribeCascadedModels = voice.subscribeCascadedModels((snap) => {
+        if (alive) {
+          cascadedModels.set(snap);
+          if (voice) syncVoiceConfig(voice.configuration());
+        }
       });
-      if (useLocalMode) {
-        voiceProviderId.set("local");
-        voiceConfigured.set(localReadyNow);
-        voiceKeyHint.set("");
-        voiceId.set("");
-        voiceState.set(
-          localVoice
-            ? localVoice.snapshot()
-            : {
-                phase: "idle",
-                muted: false,
-                wakeEnabled: voice.snapshot().wakeEnabled,
-                transcript: "",
-                error: "",
-              },
-        );
-      } else {
-        voiceConfigured.set(voiceCfg.hasKey);
-        voiceKeyHint.set(voiceCfg.keyHint ?? "");
-        voiceProviderId.set(voiceCfg.providerId);
-        voiceId.set(voiceCfg.voiceId);
-        voiceState.set(voice.snapshot());
-      }
+      unsubscribeCascadedStage = voice.subscribeCascadedStageState((next) => {
+        if (alive) cascadedStage.set(next);
+      });
+      configuration.set(opened.agent.models.configuration());
+      decisionSettings.set(opened.decision.snapshot());
+      llmSnapshot.set(opened.agent.models.snapshot());
       homeLogin = new MiotLoginFlow({
         runtime: opened.home,
         browser: () => {
@@ -2213,7 +2073,10 @@ export function createAppStore() {
     unsubscribeTaskActivity?.();
     unsubscribeScheduleActivity?.();
     unsubscribeScheduleInteractions?.();
+    stopDevelopmentPoll();
     unsubscribePlugins?.();
+    unsubscribeCascadedModels?.();
+    unsubscribeCascadedStage?.();
     if (toastTimer) clearTimeout(toastTimer);
     if (dockExpressionTimer) clearTimeout(dockExpressionTimer);
     if (scheduleExpressionTimer) clearTimeout(scheduleExpressionTimer);
@@ -2224,7 +2087,6 @@ export function createAppStore() {
     runtime?.plugins.attachFaceController(undefined);
     driver.attachRecipeSyncBridge(undefined);
     voice?.close();
-    localVoice?.dispose();
     localTts?.dispose();
     driver.dispose();
     void runtime?.close().catch(() => {});
@@ -2232,6 +2094,12 @@ export function createAppStore() {
 
   const api = {
     plugins: () => plugins(),
+    permissionPrompts,
+    activePermissionPrompt: () => lifecycle() === "active" ? permissionPrompts().find(item => !item.dismissed) : undefined,
+    setPermissionDismissed(pluginId: string, key: string, dismissed: boolean) {
+      permissionPrompts.update(items => items.map(item =>
+        item.pluginId === pluginId && item.key === key ? { ...item, dismissed } : item));
+    },
     activeStage: () => activeStage(),
     resumableStage: () => resumableStage(),
     registerStageBackInterceptor(fn: (() => boolean) | null) {
@@ -2302,15 +2170,16 @@ export function createAppStore() {
     },
     pluginBusy: () => {
       const inspected = inspectedPluginId();
-      if (inspected && pluginBusyById()[inspected]) return inspected;
+      if (inspected && pluginBusyById()[inspected] === true) return inspected;
       return Object.keys(pluginBusyById())[0] ?? "";
     },
     pluginUiError: () => {
       const inspected = inspectedPluginId();
-      return inspected ? (pluginUiErrorById()[inspected] ?? "") : "";
+      return inspected && Object.hasOwn(pluginUiErrorById(), inspected) ? pluginUiErrorById()[inspected]! : "";
     },
     refreshPlugin: (id: string) => pluginAction(id, host => host.plugins.refresh(id)),
     configurePlugin: (id: string, values: Record<string, string>) => pluginAction(id, host => host.plugins.configure(id, plugins().find(item => item.id === id)?.enabled ?? true, values, action())),
+    changePluginPackage: (id: string, operation: "install" | "uninstall") => pluginAction(id, host => host.plugins.changePackage(id, operation, action())),
     setPluginEnabled: (id: string, enabled: boolean) => pluginAction(id, host => host.plugins.setEnabled(id, enabled, action())),
     sendPluginCommand: <TCommand = unknown, TResult = unknown>(id: string, command: TCommand) =>
       pluginAction<TResult>(id, host => host.plugins.sendCommand<TCommand, TResult>(id, command, action())),
@@ -2342,8 +2211,8 @@ export function createAppStore() {
           enabled: () => snap()?.enabled ?? false,
           lifecycle: () => snap()?.lifecycle ?? "stopped",
           dependencies: () => snap()?.dependencies ?? [],
-          busy: () => Boolean(pluginBusyById()[id]),
-          uiError: () => pluginUiErrorById()[id] ?? "",
+          busy: () => pluginBusyById()[id] === true,
+          uiError: () => Object.hasOwn(pluginUiErrorById(), id) ? pluginUiErrorById()[id]! : "",
           auth: () => snap()?.auth,
           lastExecution: () => snap()?.lastExecution,
           lastError: () => snap()?.lastError,
@@ -2408,11 +2277,15 @@ export function createAppStore() {
       }
       if (space !== "home" && homeSubView() === "video_login") api.cancelXiaomiVideoLogin();
       activeSpace.set(space);
+      if (space === "plugins") void refreshPluginCatalog();
       if (space === "tasks" && ready()) {
         api.refreshTasks(tasks().offset);
       }
       if (space === "schedules" && ready()) {
         void api.refreshSchedules();
+      }
+      if (space === "settings") {
+        refreshSystemPermissions(false);
       }
     },
     backToFace() {
@@ -2476,10 +2349,33 @@ export function createAppStore() {
     },
     appearance: () => colorScheme(),
     appearanceMode: () => appearancePreference(),
+    systemPermissions: () => systemPermissions(),
+    refreshSystemPermissions: () => refreshSystemPermissions(false),
+    async openSystemAppSettings() {
+      if (!hostCalendarBridge) return false;
+      return await hostCalendarBridge.openSettings();
+    },
+    async requestSystemPermission(kind: HostSystemPermissionKind) {
+      const current = systemPermissions()[kind];
+      if (current === "denied") {
+        await hostCalendarBridge?.openSettings();
+        return refreshSystemPermissions(true)[kind];
+      }
+      if (kind === "calendar") {
+        await hostCalendarBridge?.requestPermission();
+      } else if (kind === "notification") {
+        await hostScheduleBridge?.requestPermission();
+        if (runtime) void syncNativeScheduleOnForeground(runtime);
+      } else if (kind === "camera") {
+        await hostCameraBridge?.requestPermission();
+      }
+      return refreshSystemPermissions(true)[kind];
+    },
     taskApprovalMode: () => taskApprovalMode(),
     setTaskApprovalMode(mode: TaskApprovalMode) {
       taskApprovalModeTouched = true;
       taskApprovalMode.set(mode);
+      runtime?.agent.setDefaultApprovalMode(mode);
       void Storage.setItem(TASK_APPROVAL_MODE_KEY, mode).catch((error) => {
         if (alive) fail(error);
       });
@@ -2491,6 +2387,12 @@ export function createAppStore() {
       void Storage.setItem(APPEARANCE_PREFERENCE_KEY, mode).catch((error) => {
         if (alive) fail(error);
       });
+    },
+    decisionSettings: () => decisionSettings(),
+    saveDecisionSettings(input: Parameters<NativeRuntime["decision"]["save"]>[0]) {
+      if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
+      decisionSettings.set(runtime.decision.save(input));
+      notify("@looi:runtimeModelSettingsSavedAndApplied");
     },
     llm: () => localizedLlm(),
     oauth: () => ({ ...oauthFlow(), instructions: translateMessage(oauthFlow().instructions), error: translateMessage(oauthFlow().error) }),
@@ -2512,20 +2414,12 @@ export function createAppStore() {
       if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
       const snap = await runtime.agent.models.saveApiKey(input, action());
       llmSnapshot.set(snap);
-      const refreshedVoice = voice?.refreshCredentials(!isLocalVoiceMode() && canAutoStandby(), input.providerId);
-      if (isLocalVoiceMode()) {
-        voiceConfiguredProviders.set({
-          ...(refreshedVoice?.configuredProviders ?? voiceConfiguredProviders()),
-          local: computeLocalVoiceConfigured(),
-        });
-        syncLocalVoiceReadiness(true);
-      } else {
-        voiceConfigured.set(refreshedVoice?.hasKey ?? false);
-        voiceConfiguredProviders.set({
-          ...(refreshedVoice?.configuredProviders ?? {}),
-          local: computeLocalVoiceConfigured(),
-        });
-        voiceKeyHint.set(refreshedVoice?.keyHint ?? "");
+      const refreshedVoice = voice?.refreshCredentials(canAutoStandby(), input.providerId);
+      if (refreshedVoice) syncVoiceConfig(refreshedVoice);
+      else {
+        voiceConfigured.set(false);
+        voiceConfiguredProviders.set({});
+        voiceKeyHint.set("");
       }
       if (input.providerId !== "custom") {
         await api.refreshProviderModels(input.providerId);
@@ -2547,7 +2441,6 @@ export function createAppStore() {
         );
         llmSnapshot.set(snap);
         configuration.set(runtime.agent.models.configuration());
-        syncLocalVoiceReadiness(true);
         notify(uiMessage("switchedModel", { model: modelId }));
       } catch (error) {
         fail(error);
@@ -2561,20 +2454,12 @@ export function createAppStore() {
           action(),
         );
         llmSnapshot.set(snap);
-        const refreshedVoice = voice?.refreshCredentials(!isLocalVoiceMode() && canAutoStandby(), providerId);
-        if (isLocalVoiceMode()) {
-          voiceConfiguredProviders.set({
-            ...(refreshedVoice?.configuredProviders ?? voiceConfiguredProviders()),
-            local: computeLocalVoiceConfigured(),
-          });
-          syncLocalVoiceReadiness(false);
-        } else {
-          voiceConfigured.set(refreshedVoice?.hasKey ?? false);
-          voiceConfiguredProviders.set({
-            ...(refreshedVoice?.configuredProviders ?? {}),
-            local: computeLocalVoiceConfigured(),
-          });
-          voiceKeyHint.set(refreshedVoice?.keyHint ?? "");
+        const refreshedVoice = voice?.refreshCredentials(canAutoStandby(), providerId);
+        if (refreshedVoice) syncVoiceConfig(refreshedVoice);
+        else {
+          voiceConfigured.set(false);
+          voiceConfiguredProviders.set({});
+          voiceKeyHint.set("");
         }
         configuration.set(runtime.agent.models.configuration());
         notify("@looi:runtimeProviderCredentialsRemoved");
@@ -2650,7 +2535,6 @@ export function createAppStore() {
         if (!alive || attempt !== oauthAttempt) return;
         llmSnapshot.set(snap);
         configuration.set(runtime.agent.models.configuration());
-        syncLocalVoiceReadiness(true);
         oauthFlow.set({
           running: false,
           providerId: "",
@@ -2723,85 +2607,81 @@ export function createAppStore() {
     voiceId: () => voiceId(),
     voiceProviderId: () => voiceProviderId(),
     voiceProviderLabel: () =>
-      isLocalVoiceMode()
-        ? translateMessage("@looi:voiceProviderLocal")
-        : translateMessage(
-            voice?.configuration().providerLabel ??
-              voiceProviderLabel(voiceProviderId()),
-          ),
+      translateMessage(
+        voice?.configuration().providerLabel ??
+          voiceProviderLabel(voiceProviderId()),
+      ),
     selectVoiceProvider(providerId: string) {
-      voiceModeTouched = true;
-      if (providerId === "local") {
-        stopLocalTtsInternal();
-        voice?.stopStandby();
-        voice?.stop();
-        voiceProviderId.set("local");
-        voiceKeyHint.set("");
-        voiceId.set("");
-        const localReady = computeLocalVoiceConfigured();
-        voiceConfigured.set(localReady);
-        voiceConfiguredProviders.update((prev) => ({ ...prev, local: localReady }));
-        voiceState.set(
-          localVoice
-            ? localVoice.snapshot()
-            : {
-                phase: "idle",
-                muted: false,
-                wakeEnabled: voiceState().wakeEnabled,
-                transcript: "",
-                error: "",
-              },
-        );
-        void Storage.setItem(VOICE_MODE_STORAGE_KEY, "local").catch(() => {});
-        if (
-          localReady &&
-          localVoice &&
-          canAutoStandby() &&
-          localVoice.snapshot().wakeEnabled
-        ) {
-          voice?.stopIdleCue();
-          void localVoice.enterStandby();
-        }
-        return;
-      }
-      localVoice?.stopStandby();
-      localVoice?.stop();
-      void Storage.setItem(VOICE_MODE_STORAGE_KEY, "cloud").catch(() => {});
-      voiceProviderId.set(providerId);
       if (!voice) {
+        voiceProviderId.set(providerId);
         return;
       }
       stopLocalTtsInternal();
-      const nextCfg = voice.selectProvider(providerId);
-      voiceProviderId.set(nextCfg.providerId);
-      voiceConfigured.set(nextCfg.hasKey);
-      voiceConfiguredProviders.set({
-        ...nextCfg.configuredProviders,
-        local: computeLocalVoiceConfigured(),
-      });
-      voiceKeyHint.set(nextCfg.keyHint ?? "");
-      voiceId.set(nextCfg.voiceId);
+      syncVoiceConfig(voice.selectProvider(providerId));
       voiceState.set(voice.snapshot());
+    },
+    cascadedConfig: () => cascadedConfig(),
+    cascadedModels: () => cascadedModels(),
+    cascadedStage: () => cascadedStage(),
+    updateCascadedConfig(patch: Partial<CascadedVoiceConfig>) {
+      if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
+      syncVoiceConfig(voice.setCascadedConfig(patch));
+    },
+    async refreshCascadedModels() {
+      if (!voice) return null;
+      const snap = await voice.cascadedModelsStatus();
+      if (alive) {
+        cascadedModels.set(snap);
+        syncVoiceConfig(voice.configuration());
+      }
+      return snap;
+    },
+    async downloadCascadedModel(id: CascadedModelId) {
+      if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
+      try {
+        const snap = await voice.downloadCascadedModel(id);
+        if (alive) {
+          cascadedModels.set(snap);
+          syncVoiceConfig(voice.configuration());
+        }
+      } catch (error) {
+        if (alive) {
+          await voice.cascadedModelsStatus().then((snap) => {
+            if (alive) {
+              cascadedModels.set(snap);
+              if (voice) syncVoiceConfig(voice.configuration());
+            }
+          }).catch(() => {});
+        }
+        throw error;
+      }
+    },
+    async cancelCascadedModelDownload(id: CascadedModelId) {
+      if (!voice) return;
+      const snap = await voice.cancelCascadedModelDownload(id);
+      if (alive) {
+        cascadedModels.set(snap);
+        syncVoiceConfig(voice.configuration());
+      }
+    },
+    async deleteCascadedModel(id: CascadedModelId) {
+      if (!voice) return;
+      const snap = await voice.deleteCascadedModel(id);
+      if (alive) {
+        cascadedModels.set(snap);
+        syncVoiceConfig(voice.configuration());
+      }
     },
     async startVoice() {
       api.dismissWakeGuide();
       stopLocalTtsInternal();
       try {
-        if (isLocalVoiceMode()) {
-          voice?.stopIdleCue();
-          await localVoice?.start();
-        } else {
-          await voice?.start();
-        }
+        await voice?.start();
       } catch (error) {
         fail(error);
       }
     },
     async previewVoice(voiceIdDraft?: string) {
-      if (isLocalVoiceMode()) {
-        await api.previewLocalTts();
-        return;
-      }
       stopLocalTtsInternal();
       try {
         await voice?.preview({ voiceId: voiceIdDraft });
@@ -2811,56 +2691,16 @@ export function createAppStore() {
     },
     async retryVoiceWake() {
       stopLocalTtsInternal();
-      if (isLocalVoiceMode()) {
-        voice?.stopIdleCue();
-        await localVoice?.enterStandby();
-      } else {
-        await voice?.enterStandby();
-      }
+      await voice?.enterStandby();
     },
     async restartVoiceSession() {
       api.dismissWakeGuide();
       stopLocalTtsInternal();
       try {
-        if (isLocalVoiceMode()) {
-          voice?.stopIdleCue();
-          localVoice?.stop();
-          await localVoice?.start();
-        } else {
-          await voice?.restartSession();
-        }
+        await voice?.restartSession();
       } catch (error) {
         fail(error);
       }
-    },
-    localAsrState: () => localAsrState(),
-    refreshLocalAsr() {
-      localVoice?.refreshAsr();
-      syncLocalVoiceReadiness(false);
-    },
-    async installLocalAsrPack(options?: {
-      asrUrl?: string;
-      asrSha256?: string | null;
-      vadUrl?: string;
-      vadSha256?: string | null;
-    }): Promise<LocalAsrOpResult | undefined> {
-      if (!localVoice) return undefined;
-      const result = await localVoice.installAsrPack(options);
-      if (alive) syncLocalVoiceReadiness(true);
-      return result;
-    },
-    cancelLocalAsrDownload() {
-      localVoice?.cancelAsrDownload();
-    },
-    async removeLocalAsrPack(): Promise<LocalAsrOpResult | undefined> {
-      if (!localVoice) return undefined;
-      const result = await localVoice.removeAsrPack();
-      if (alive) syncLocalVoiceReadiness(false);
-      return result;
-    },
-    async unloadLocalAsrModel() {
-      if (!localVoice) return;
-      await localVoice.unloadAsrModel();
     },
     localTtsState: () => localTtsState(),
     refreshLocalTts() {
@@ -2901,7 +2741,6 @@ export function createAppStore() {
       options?: LocalTtsSpeakOptions & { sampleText?: string },
     ): Promise<LocalTtsSpeakResult | undefined> {
       if (!localTts) return undefined;
-      localVoiceTtsOwnerToken = 0;
       const callId = ++localTtsNextCallId;
       localTtsActiveCallIds.add(callId);
       localTtsBusy.set(true);
@@ -2917,7 +2756,6 @@ export function createAppStore() {
       options?: LocalTtsSpeakOptions,
     ): Promise<LocalTtsSpeakResult | undefined> {
       if (!localTts) return undefined;
-      localVoiceTtsOwnerToken = 0;
       const callId = ++localTtsNextCallId;
       localTtsActiveCallIds.add(callId);
       localTtsBusy.set(true);
@@ -2932,86 +2770,51 @@ export function createAppStore() {
       stopLocalTtsInternal();
     },
     stopVoice() {
-      if (isLocalVoiceMode()) {
-        localVoice?.endSession();
-      } else {
-        voice?.endSession();
-      }
+      voice?.endSession();
       void stopBodyNow();
     },
     setWakeEnabled(enabled: boolean) {
       wakePreferenceTouched = true;
-      if (!voice && !localVoice) {
+      if (!voice) {
         voiceState.update((previous) => ({ ...previous, wakeEnabled: enabled }));
         return;
       }
       try {
-        voice?.setWakeEnabled(enabled, {
-          autoStandby: !isLocalVoiceMode() && canAutoStandby(),
+        voice.setWakeEnabled(enabled, {
+          autoStandby: canAutoStandby(),
         });
-        if (isLocalVoiceMode()) {
-          if (localVoice) {
-            if (enabled) voice?.stopIdleCue();
-            localVoice.setWakeEnabled(enabled, { autoStandby: canAutoStandby() });
-          } else {
-            voiceState.update((previous) => ({ ...previous, wakeEnabled: enabled }));
-          }
-        } else {
-          localVoice?.setWakeEnabled(enabled, { autoStandby: false });
-        }
       }
       catch (error) { fail(error); }
     },
     muteVoice(value: boolean) {
-      if (isLocalVoiceMode()) {
-        localVoice?.mute(value);
-      } else {
-        voice?.mute(value);
-      }
+      voice?.mute(value);
     },
     interruptVoice() {
-      if (isLocalVoiceMode()) {
-        localVoice?.interrupt();
-      } else {
-        voice?.interrupt();
-      }
+      voice?.interrupt();
       void stopBodyNow();
     },
     configureVoice(key: string) {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
       stopLocalTtsInternal();
       voice.configure(key);
-      const nextCfg = voice.configuration();
-      voiceConfiguredProviders.set({
-        ...nextCfg.configuredProviders,
-        local: computeLocalVoiceConfigured(),
-      });
-      if (!isLocalVoiceMode()) {
-        voiceConfigured.set(nextCfg.hasKey);
-        voiceKeyHint.set(nextCfg.keyHint ?? "");
-      }
+      syncVoiceConfig(voice.configuration());
     },
     clearVoiceCredentials() {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
       stopLocalTtsInternal();
       voice.clearCredentials();
-      const nextCfg = voice.configuration();
-      voiceConfiguredProviders.set({
-        ...nextCfg.configuredProviders,
-        local: computeLocalVoiceConfigured(),
-      });
-      if (!isLocalVoiceMode()) {
-        voiceConfigured.set(nextCfg.hasKey);
-        voiceKeyHint.set(nextCfg.keyHint ?? "");
-      }
+      syncVoiceConfig(voice.configuration());
     },
     configureVoiceId(id: string) {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
       voice.configureVoiceId(id);
-      if (!isLocalVoiceMode()) {
-        voiceId.set(voice.configuration().voiceId);
-      }
+      syncVoiceConfig(voice.configuration());
     },
+    agentToolInventory: () => ({
+      voice: voice?.toolInventory(),
+      foreground: runtime?.agent.taskToolInventory(true),
+      background: runtime?.agent.taskToolInventory(false),
+    }),
     ready: () => ready(),
     busy: () => busy(),
     toast: () => translateMessage(toast()),
@@ -3027,9 +2830,7 @@ export function createAppStore() {
       foregroundBusy()
         ? status()
         : voiceState().phase === "connecting"
-          ? isLocalVoiceMode()
-            ? t("localVoiceLoadingModelStatus")
-            : "@looi:runtimeConnectingLive"
+          ? "@looi:runtimeConnectingLive"
           : voiceState().phase === "speaking"
             ? "@looi:runtimeLooiIsSpeaking"
             : voiceState().phase === "listening"
@@ -3096,6 +2897,17 @@ export function createAppStore() {
     },
     homeCamera: () => homeCamera(),
     homeCameraPtzBusy: () => homeCameraPtzBusy(),
+    toggleHomeCameraAudio() {
+      const { sessionId, audio } = homeCamera();
+      if (!sessionId || !cameraHost) return;
+      const enabled = audio !== "waiting" && audio !== "playing";
+      try {
+        cameraHost.setPreviewAudio(sessionId, enabled);
+        homeCamera.update(state => ({ ...state, audio: enabled ? "waiting" : "off", audioError: undefined }));
+      } catch (error) {
+        homeCamera.update(state => ({ ...state, audio: "off", audioError: String(error) }));
+      }
+    },
     retryHomeCamera() {
       cameraRetry.update((value) => value + 1);
     },
@@ -3124,10 +2936,13 @@ export function createAppStore() {
         homeCamera.set({ phase: "error", sessionId: null, seconds: 0, buffering: false, error: event.failure ?? "camera_session_closed" });
         return;
       }
+      const audioState = cameraHost?.previewAudioState(event.sessionId) ?? "off";
+      const audio = audioState === "waiting" || audioState === "playing" ? audioState : "off";
+      const audioError = audioState === audio ? undefined : audioState;
       homeCamera.update(state => {
         const progress = event.frames > (state.frames ?? 0);
         const firstTimestampMs = state.firstTimestampMs ?? (event.frames > 0 ? event.timestampMs : undefined);
-        return { ...state, width:event.width, height:event.height, frames:event.frames, firstTimestampMs,
+        return { ...state, audio, audioError, width:event.width, height:event.height, frames:event.frames, firstTimestampMs,
           seconds:firstTimestampMs === undefined ? 0 : Math.max(0,(event.timestampMs-firstTimestampMs)/1000),
           phase:event.displayed === true ? "playing" : event.frames > 0 ? "prepared" : "loading",
           buffering:event.frames > 0 && !progress && Date.now()-(state.progressAt ?? Date.now()) > 2000,
@@ -3145,7 +2960,6 @@ export function createAppStore() {
       homeLoggingIn.set(true);
       stopLocalTtsInternal();
       voice?.stop();
-      localVoice?.stop();
       homeDevices.set({});
       try {
         const connection = await homeLogin.start(region, action());
@@ -3769,20 +3583,6 @@ export function createAppStore() {
     closeTask() {
       task.set(undefined);
     },
-    newConversation() {
-      if (!runtime || busy()) return false;
-      try {
-        runtime.agent.newConversation(action());
-        voice?.setContextNote("", true);
-        message.set("");
-        notify("@looi:runtimeNewConversationStarted");
-        status.set("@looi:runtimeStandingBy");
-        return true;
-      } catch (error) {
-        fail(error);
-        return false;
-      }
-    },
     pendingInteractions: () => pendingInteractions(),
     interaction: () => interaction(),
     interactionQueueCount: () => pendingInteractions().length,
@@ -3800,9 +3600,6 @@ export function createAppStore() {
     scheduleRunningRuleId: () => scheduleRunningRuleId(),
     scheduleClockTick: () => scheduleClockTick(),
     composeRequestNonce: () => composeRequestNonce(),
-    githubCredential: () => githubCredential(),
-    githubVerifyResult: () => githubVerifyResult(),
-    githubBusy: () => githubBusy(),
     setScheduleSubView(view: ScheduleSubView) {
       scheduleSubView.set(view);
       if (view === "quiet" && ready()) {
@@ -3957,44 +3754,6 @@ export function createAppStore() {
         fail(error);
       }
     },
-    saveGitHubToken(token: string) {
-      if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
-      const next = runtime.github.save(token, action());
-      githubCredential.set(next);
-      githubVerifyResult.set(null);
-      notify(t("githubPatSavedToast"));
-      return next;
-    },
-    async verifyGitHubToken() {
-      if (!runtime || githubBusy()) return null;
-      githubBusy.set(true);
-      try {
-        const result = await runtime.github.verify(action());
-        if (!alive) return result;
-        githubVerifyResult.set(result);
-        githubCredential.set({
-          configured: result.configured,
-          ...(result.tokenHint ? { tokenHint: result.tokenHint } : {}),
-        });
-        return result;
-      } catch (error) {
-        if (alive) fail(error);
-        return null;
-      } finally {
-        if (alive) githubBusy.set(false);
-      }
-    },
-    clearGitHubToken() {
-      if (!runtime) return;
-      try {
-        const next = runtime.github.clear(action());
-        githubCredential.set(next);
-        githubVerifyResult.set(null);
-        notify(t("githubPatClearedToast"));
-      } catch (error) {
-        fail(error);
-      }
-    },
     inspectScheduleTask(taskId: string) {
       if (!runtime || !taskId) return;
       api.openSpace("tasks");
@@ -4019,7 +3778,6 @@ export function createAppStore() {
       await runtime.agent.models.configureLegacy(value);
       configuration.set(runtime.agent.models.configuration());
       llmSnapshot.set(runtime.agent.models.snapshot());
-      syncLocalVoiceReadiness(true);
       status.set("@looi:runtimeStandingBy");
       notify("@looi:runtimeModelConfigured");
     },
