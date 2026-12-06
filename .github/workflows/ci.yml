@@ -19,6 +19,8 @@ jobs:
     name: TypeScript & Node Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      HUSKY: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -44,8 +46,10 @@ jobs:
       - name: Test packages (Node)
         run: pnpm --filter "./packages/*" --filter "!@super-looi/nsh-node-compat" test
 
-      - name: Build NSH compat probe
-        run: pnpm --filter @super-looi/nsh build:probe
+      - name: Build NSH compat probe & runtime bundle
+        run: |
+          pnpm --filter @super-looi/nsh build:probe
+          pnpm --filter @super-looi/nsh build:runtime
 
       - name: Typecheck NSH runtime
         run: pnpm --filter @super-looi/nsh exec tsc -p tsconfig.runtime.json
@@ -57,6 +61,12 @@ jobs:
     name: QuickJS & Rust Compat Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      HUSKY: "0"
+      CARGO_BUILD_RUSTC_WRAPPER: ""
+      HOST_CC: cc
+      HOST_CXX: c++
+      CC_KNOWN_WRAPPER_CUSTOM: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -94,6 +104,12 @@ jobs:
     name: NSH Check & Headless UI Tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      HUSKY: "0"
+      CARGO_BUILD_RUSTC_WRAPPER: ""
+      HOST_CC: cc
+      HOST_CXX: c++
+      CC_KNOWN_WRAPPER_CUSTOM: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -115,7 +131,7 @@ jobs:
         id: nsh-cli-cache
         with:
           path: ${{ runner.temp }}/nsh-cli
-          key: nsh-cli-${{ runner.os }}-${{ hashFiles('apps/nsh/scripts/nsh.ts') }}
+          key: nsh-cli-${{ runner.os }}-${{ hashFiles('apps/nsh/scripts/nsh.ts', 'apps/nsh/scripts/resolve-nsh.ts') }}
 
       - name: Cache Cargo (apps/nsh)
         uses: Swatinem/rust-cache@v2
