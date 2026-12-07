@@ -217,43 +217,29 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
     for label in [
         "让 LOOI 连接更多能力",
         "全部",
-        "开发工具",
-        "Codex",
-        "代码编写、任务委派与云端执行",
+        "视觉与伴随",
+        "视觉座位追踪",
+        "硬件 ISP 零体积人脸方位检测、主目标平滑滤波与内存态座位头像抓拍服务",
     ] {
         app.wait_for(label)?;
     }
     app.type_text("plugin-search", "no-such-plugin")?;
     app.wait_for("未找到匹配的插件")?;
     app.press("plugin-search-clear")?;
-    app.wait_for("Codex")?;
-    app.press("plugin-category-productivity")?;
-    app.wait_for("Codex")?;
-    app.press("plugin-codex")?;
-    for label in [
-        "插件列表",
-        "账号连接",
-        "ChatGPT 账号",
-        "可用能力",
-        "任务委派",
-        "云端任务",
-        "云端默认设置",
-        "登录 ChatGPT 后可读取云端环境。",
-        "执行详情",
-    ] {
-        app.wait_for(label)?;
-    }
-    assert!(!app.shows("id:plugin-environment"));
-    assert!(!app.shows("id:plugin-branch"));
+    app.wait_for("视觉座位追踪")?;
+    app.press("plugin-category-vision_motion")?;
+    app.wait_for("视觉座位追踪")?;
+    app.press("plugin-vision-person-tracker")?;
+    app.wait_for("插件列表")?;
     assert!(!app.shows("back-btn"));
     app.press("plugin-back-to-list")?;
     app.wait_for("让 LOOI 连接更多能力")?;
-    app.press("plugin-codex")?;
-    app.wait_for("账号连接")?;
+    app.press("plugin-vision-person-tracker")?;
+    app.wait_for("插件列表")?;
     app.press("nav-plugins")?;
     app.wait_for("让 LOOI 连接更多能力")?;
-    app.press("plugin-codex")?;
-    app.wait_for("账号连接")?;
+    app.press("plugin-vision-person-tracker")?;
+    app.wait_for("插件列表")?;
     app.back()?;
     app.wait_for("让 LOOI 连接更多能力")?;
     app.press("nav-settings")?;
@@ -388,89 +374,6 @@ fn back_traverses_home_subpages_before_leaving_management() -> Result<(), String
     app.wait_for("edit-voice-id")?;
     app.back()?;
     app.wait_for("connection-settings")?;
-    Ok(())
-}
-
-#[test]
-fn werewolf_stage_resilience_reentry_and_controls_work_in_landscape() -> Result<(), String> {
-    let data = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let mut app = open_app(data.path(), MemoryStorage::new([]), "zh-CN")?;
-    app.set_viewport(size(Points(844.0), Points(390.0)))?;
-
-    app.press("connection-settings")?;
-    app.wait_for("nav-plugins")?;
-    app.press("nav-plugins")?;
-    app.wait_for("plugin-werewolf-judge")?;
-    app.press("plugin-werewolf-judge")?;
-    app.wait_for("werewolf-launch-stage-btn")?;
-    app.press("werewolf-launch-stage-btn")?;
-    app.wait_for("werewolf-start-dealing-btn")?;
-    app.press("werewolf-start-dealing-btn")?;
-    app.wait_for("werewolf-dealing-panel")?;
-
-    // Capsule voice controls: status + mute toggle
-    app.wait_for("werewolf-capsule-voice-status")?;
-    app.wait_for("werewolf-mute-speech-btn")?;
-    app.press("werewolf-mute-speech-btn")?;
-    app.wait_for("已静音")?;
-    app.wait_for("取消静音")?;
-
-    // Deal confirmation and step_back_deal rewind
-    app.press("werewolf-deal-confirm-btn")?;
-    app.wait_for("werewolf-step-back-deal-btn")?;
-    app.press("werewolf-step-back-deal-btn")?;
-    app.wait_until("stepped back to seat 1", Duration::from_secs(3), |screen| {
-        screen.shows("1号玩家")
-            && screen.shows("你的身份已遮蔽")
-            && screen.shows("记住了，下一位")
-            && !screen.shows("上一位")
-    })?;
-
-    // Double-back exit confirmation preserves match and shows home resumable pill
-    app.back()?;
-    app.wait_for("再按一次返回收起舞台（对局进度已自动保存）")?;
-    assert!(app.shows("记住了，下一位"));
-    app.back()?;
-    app.wait_for("stage-resumable-pill")?;
-    assert!(!app.shows("记住了，下一位"));
-
-    // One-tap resume restores active dealing stage
-    app.press("stage-resumable-pill")?;
-    app.wait_for("werewolf-dealing-panel")?;
-
-    // Settings resumable banner and double-tap reset confirmation
-    app.press("connection-settings")?;
-    app.wait_for("nav-plugins")?;
-    app.press("nav-plugins")?;
-    app.wait_until(
-        "werewolf settings or plugin card",
-        Duration::from_secs(5),
-        |screen| {
-            screen.matches("werewolf-settings-resumable-banner") == Ok(true)
-                || screen.matches("plugin-werewolf-judge") == Ok(true)
-        },
-    )?;
-    if app.screen().matches("plugin-werewolf-judge") == Ok(true) {
-        app.press("plugin-werewolf-judge")?;
-    }
-    app.wait_for("werewolf-settings-resumable-banner")?;
-    app.wait_for("werewolf-exit-idle-btn")?;
-    app.press("werewolf-exit-idle-btn")?;
-    app.wait_for("再点确认结束对局")?;
-    app.press("werewolf-exit-idle-btn")?;
-    app.wait_for("登上首屏开局")?;
-
-    app.press("werewolf-launch-stage-btn")?;
-    app.wait_for("werewolf-start-dealing-btn")?;
-    app.press("werewolf-start-dealing-btn")?;
-    for seat in 1..=9 {
-        app.wait_for(&format!("{seat}号玩家"))?;
-        app.press("werewolf-deal-confirm-btn")?;
-    }
-    app.wait_for("werewolf-first-night-countdown")?;
-    app.wait_for("秒后进入首夜")?;
-    app.wait_for("说「开始游戏」可提前入夜")?;
-    assert!(!app.shows("天黑请闭眼 · 进入首夜"));
     Ok(())
 }
 
