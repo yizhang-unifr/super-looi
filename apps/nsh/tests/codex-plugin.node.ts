@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,7 +22,7 @@ const context = {
   commandTimeoutMs: 30_000,
 };
 
-function fixture() {
+function fixture(installedVersion = "0.172.0") {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "looi-codex-"));
   const database = new DatabaseSync(":memory:");
   const requests: CliRequest[] = [];
@@ -29,7 +30,7 @@ function fixture() {
   const events: PluginEvent[] = [];
   let signedIn = true;
   let login: { request: CliRequest; finish: (receipt?: Partial<CliReceipt>) => void } | undefined;
-  let cloud: Partial<CliReceipt> = { stdout: "https://chatgpt.com/codex/tasks/task_cloud_1\n" };
+  let cloud: Partial<CliReceipt> = {};
   let exec: Partial<CliReceipt> = {};
 
   const runner: CliRunner = {
@@ -58,7 +59,7 @@ function fixture() {
       pending.add(handle);
       void handle.promise.then(() => pending.delete(handle));
       queueMicrotask(() => {
-        if (request.stage === "codex.version") finish({ stdout: "codex-cli 0.167.2\n" });
+        if (request.stage === "codex.version") finish({ stdout: `codex-cli ${installedVersion || "not installed"}\n` });
         else if (request.stage === "codex.account")
           finish(
             signedIn
@@ -73,9 +74,11 @@ function fixture() {
           request.onOutput?.("stdout", JSON.stringify({ tokens: { access_token: "test-token", account_id: "test-account" } }));
           finish();
         } else if (request.operation === "install_cli") {
+          installedVersion = request.args[2]!;
           const content = fs.readFileSync(request.args[0]!);
           finish({ stdout: `codex-cli ${request.args[2]}\n`, stderr: content.toString("hex") });
-        } else if (request.stage === "cloud.submit") finish(cloud);
+        } else if (request.stage === "cloud.submit") finish({ stdout: JSON.stringify({ id: "task_cloud_1", messageId: request.args[2] }), ...cloud });
+        else if (request.stage === "cloud.status") finish(cloud);
         else if (request.stage === "codex.exec") {
           const output =
             JSON.stringify({ type: "thread.started", thread_id: "session-codex-1" }) +
@@ -101,7 +104,10 @@ function fixture() {
     },
   };
 
-  const host = new PluginHost(database, [codexDefinition({ directory, runner, archiveDirectory: directory })]);
+  const host = new PluginHost(
+    database,
+    [codexDefinition({ directory, runner, archiveDirectory: directory, cliRetryDelayMs: 0, cliMaxAttempts: 2 })],
+  );
   host.subscribe((event) => events.push(event));
   const plugin = host.get("codex") as CodexPlugin;
 
@@ -147,7 +153,7 @@ test("EXEC delegates a prompt, streams full answers and continues the explicit C
     assert.equal(outcome.sessionId, "session-codex-1");
     assert.equal(outcome.answer, "Prepared the environment.");
     assert.equal(f.snapshot().version, "1.1.0");
-    assert.equal(f.snapshot().state.cliVersion, "0.167.2");
+    assert.equal(f.snapshot().state.cliVersion, "0.172.0");
     const request = f.requests.find((r) => r.stage === "codex.exec")!;
     assert.equal(request.cwd, "/workspace/setup");
     assert.ok(request.args.includes("Create a cloud environment"));
@@ -170,17 +176,23 @@ test("Cloud starts directly with defaults and returns a distinct accepted task I
     assert.equal(outcome.outcome, "accepted");
     assert.equal(outcome.task.id, "task_cloud_1");
     assert.equal(outcome.sessionId, undefined);
-    assert.deepEqual(f.requests.at(-1)!.args, [
-      "cloud",
-      "exec",
-      "--env",
-      "video2rig",
-      "--branch",
-      "main",
-      "--",
-      "Fix video import",
-    ]);
+    assert.deepEqual(f.requests.at(-1)!.args, ["submit", "asenvcfg_base", outcome.task.messageId, "Fix video import"]);
     assert.equal(f.requests.filter((r) => r.stage === "codex.exec").length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("Cloud status returns the full reply when the process receipt holds only its tail", async () => {
+  const f = fixture();
+  try {
+    const output = JSON.stringify({ status: "completed", messages: ["reply ".repeat(4000)] });
+    const stdout = path.join(f.directory, "history.stdout");
+    fs.writeFileSync(stdout, output);
+    f.setCloud({ stdout: output.slice(-16_384), outputFiles: { stdout, stderr: stdout + ".stderr" } });
+    const query = f.plugin.tools(context).find(tool => tool.name === "codex_cloud_status")!;
+    const response = payload(await query.execute("query", { taskId: "thread_1" }));
+    assert.equal(response.statusText, output);
   } finally {
     await f.close();
   }
@@ -212,11 +224,9 @@ test("Codex registers its own approval guard via ctx.ai.interceptToolCall and su
     const updated = await f.host.sendCommand("codex", {
       type: "save_cloud_defaults",
       environment: "prod-env",
-      branch: "release",
     });
-    assert.equal((updated as { cliVersion?: string }).cliVersion, "0.167.2");
+    assert.equal((updated as { cliVersion?: string }).cliVersion, "0.172.0");
     assert.equal(f.snapshot().configuration.environment, "prod-env");
-    assert.equal(f.snapshot().configuration.branch, "release");
   } finally {
     await f.close();
   }
@@ -226,28 +236,30 @@ test("Cloud distinguishes configuration, explicit service rejection, and lost su
   const f = fixture();
   try {
     const tool = f.plugin.tools(context).find((t) => t.name === "codex_cloud")!;
-    await f.plugin.configure({ environment: "", branch: "main" });
+    await f.plugin.configure({ environment: "" });
     const missing = payload(await tool.execute("missing", { prompt: "Fix it" }));
     assert.equal(missing.outcome, "not_submitted");
     assert.equal(missing.execution.state, "not_started");
     assert.equal(f.requests.length, 0);
     f.setCloud({
       exitCode: 1,
-      stderr: "HTTP status client error (403 Forbidden) for url (https://chatgpt.com/backend-api/wham/tasks)",
-      failure: { stage: "cloud.submit", code: 403, reason: "HTTP 403 Forbidden" },
+      stderr: "Permission denied",
+      failure: { stage: "cloud.prewarm", code: 7, reason: "Permission denied" },
     });
-    const rejected = payload(await tool.execute("denied", { prompt: "Fix it", environment: "video2rig" }));
+    const rejected = payload(await tool.execute("denied", { prompt: "Fix it", environment: "asenvcfg_1" }));
     assert.equal(rejected.outcome, "not_submitted");
-    assert.equal(rejected.failure.code, 403);
+    assert.equal(rejected.failure.code, 7);
     assert.equal(rejected.execution.exitCode, 1);
     f.setCloud({
       state: "timed_out",
+      stdout: JSON.stringify({ preparedThreadId: "thread_pending" }),
       exitCode: null,
       failure: { stage: "cloud.submit", reason: "Request deadline elapsed" },
     });
-    const unknown = payload(await tool.execute("lost", { prompt: "Fix it", environment: "video2rig" }));
+    const unknown = payload(await tool.execute("lost", { prompt: "Fix it", environment: "asenvcfg_1" }));
     assert.equal(unknown.outcome, "submission_unconfirmed");
     assert.equal(unknown.execution.state, "timed_out");
+    assert.equal(unknown.task.id, "thread_pending");
     assert.equal(f.requests.filter((r) => r.stage === "cloud.submit").length, 2);
   } finally {
     await f.close();
@@ -284,7 +296,7 @@ test("plugin settings persist in v2 KV storage and disable unwinds tools, skill 
   try {
     assert.equal(host.contribution(context).tools.length, 3);
     assert.equal(host.contribution(context).skillPaths.length, 1);
-    await host.configure("codex", false, { environment: "new-environment", branch: "dev" });
+    await host.configure("codex", false, { environment: "new-environment" });
     assert.deepEqual(host.contribution(context), { tools: [], skillPaths: [] });
     assert.equal(
       await host.ai.evaluateToolCall({
@@ -301,7 +313,7 @@ test("plugin settings persist in v2 KV storage and disable unwinds tools, skill 
     assert.equal(JSON.parse(kvRow.value), "new-environment");
     await host.setEnabled("codex", true);
     assert.equal(host.contribution(context).tools.length, 3);
-    assert.equal(host.snapshots()[0].configuration.branch, "dev");
+    assert.equal(host.snapshots()[0].configuration.environment, "new-environment");
   } finally {
     await host.close();
     database.close();
@@ -322,11 +334,11 @@ test("Cloud treats known pre-submission CLI failures separately from a running b
     const tool = f.plugin.tools(context).find((t) => t.name === "codex_cloud")!;
     f.setCloud({
       exitCode: 1,
-      stderr: "environment 'missing' not found; run `codex cloud` to list available environments",
-      failure: { stage: "cloud.submit", code: 1, reason: "Environment not found" },
+      stderr: "Cloud environment not found",
+      failure: { stage: "cloud.prewarm", code: 5, reason: "Environment not found" },
     });
     assert.equal(
-      payload(await tool.execute("missing-env", { prompt: "Fix import", environment: "missing" })).outcome,
+      payload(await tool.execute("missing-env", { prompt: "Fix import", environment: "asenvcfg_missing" })).outcome,
       "not_submitted",
     );
     f.setCloud({
@@ -452,7 +464,7 @@ test("a login cleanup failure ends the authorization challenge and retains its a
       failure: {
         stage: "codex.login",
         code: "ERR_SHELL_CLEANUP",
-        reason: "Alpine iSH process cleanup was not confirmed",
+        reason: "Debian iSH process cleanup was not confirmed",
       },
     });
     await new Promise((resolve) => setImmediate(resolve));
@@ -468,18 +480,21 @@ test("a login cleanup failure ends the authorization challenge and retains its a
 });
 
 test("CLI settings install the checked stable Linux package and update the active version", async (t) => {
-  const version = "0.171.0";
+  const version = "0.173.0";
   const tarball = `https://registry.npmjs.org/@openai/codex/-/codex-${version}-linux-arm64.tgz`;
+  const archiveBytes = new Uint8Array([1, 2, 3]);
+  const archiveSha512Base64 = crypto.createHash("sha512").update(archiveBytes).digest("base64");
+  const archiveSha512Hex = crypto.createHash("sha512").update(archiveBytes).digest("hex");
   const calls = t.mock.method(globalThis, "fetch", async (url: string) => {
-    if (url === tarball) return new Response(new Uint8Array([1, 2, 3]));
+    if (url === tarball) return new Response(archiveBytes);
     return Response.json(url.endsWith("/latest")
       ? { version }
-      : { dist: { tarball, integrity: `sha512-${Buffer.alloc(64, 1).toString("base64")}` } });
+      : { dist: { tarball, integrity: `sha512-${archiveSha512Base64}` } });
   });
   const f = fixture();
   try {
     await f.host.sendCommand("codex", { type: "check_cli_update" });
-    assert.equal(f.snapshot().state.cliVersion, "0.167.2");
+    assert.equal(f.snapshot().state.cliVersion, "0.172.0");
     assert.equal(f.snapshot().state.latestCliVersion, version);
     assert.equal(f.snapshot().state.cliUpdateAvailable, true);
     await f.host.sendCommand("codex", { type: "install_cli_update" });
@@ -489,7 +504,7 @@ test("CLI settings install the checked stable Linux package and update the activ
     const [destination, digest, installedVersion] = f.requests.at(-1)!.args;
     assert.equal(path.dirname(destination!), f.directory);
     assert.equal(fs.existsSync(destination!), false);
-    assert.equal(digest, "01".repeat(64));
+    assert.equal(digest, archiveSha512Hex);
     assert.equal(installedVersion, version);
     assert.equal(f.snapshot().state.cliVersion, version);
     assert.equal(f.snapshot().state.cliUpdateAvailable, false);
@@ -498,14 +513,63 @@ test("CLI settings install the checked stable Linux package and update the activ
   }
 });
 
-test("Current cloud environments remain selectable when the legacy directory is unavailable", async (t) => {
+test("Fresh Codex installs in background without blocking start, retries transient errors, and reuses its CLI", async (t) => {
+  const f = fixture("");
+  const version = "0.173.0";
+  const tarball = `https://registry.npmjs.org/@openai/codex/-/codex-${version}-linux-arm64.tgz`;
+  const archiveBytes = new Uint8Array([1, 2, 3]);
+  const archiveSha512Base64 = crypto.createHash("sha512").update(archiveBytes).digest("base64");
+  let rejectDownload = true;
+  const fetches = t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === tarball) return rejectDownload
+      ? new Response("registry unavailable", { status: 503 })
+      : new Response(archiveBytes);
+    if (url.endsWith("/latest")) return Response.json({ version });
+    return Response.json({ dist: { tarball, integrity: `sha512-${archiveSha512Base64}` } });
+  });
+  try {
+    // Enabling / starting Codex when CLI is missing must not block startup waiting for the tarball download.
+    await f.plugin.auth.refresh();
+    assert.equal(f.snapshot().lifecycle, "active");
+    assert.equal(f.snapshot().state.cliInstallRequired, true);
+    for (let i = 0; i < 100 && f.snapshot().state.cliStatus !== "error"; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(f.snapshot().state.cliStatus, "error");
+    assert.equal(f.snapshot().state.cliError?.stage, "codex.update.download");
+    assert.equal(f.snapshot().state.cliError?.code, 503);
+    assert.equal(f.snapshot().lastError?.stage, "codex.update.download");
+    assert.equal(f.snapshot().lastError?.code, 503);
+    // 1 latest + 1 package manifest + 2 tarball attempts (initial + 1 retry)
+    assert.equal(fetches.mock.callCount(), 4);
+    assert.equal(f.requests.some(request => request.stage === "codex.account"), false);
+
+    const install = () => f.host.sendCommand("codex", { type: "install_cli" });
+    await assert.rejects(install, /registry unavailable/);
+    assert.equal(f.snapshot().lastError?.stage, "codex.update.download");
+    assert.equal(f.snapshot().lastError?.code, 503);
+    rejectDownload = false;
+    await Promise.all([install(), install()]);
+    assert.equal(f.requests.filter(request => request.operation === "install_cli").length, 1);
+    assert.equal(f.snapshot().state.cliStatus, "ready");
+    assert.equal(f.snapshot().state.cliVersion, version);
+    const count = fetches.mock.callCount();
+    await f.host.setEnabled("codex", false);
+    await f.host.setEnabled("codex", true);
+    assert.equal(f.snapshot().state.cliVersion, version);
+    assert.equal(f.snapshot().state.cliStatus, "ready");
+    assert.equal(fetches.mock.callCount(), count);
+  } finally {
+    await f.close();
+  }
+});
+
+test("Current Cloud resolves a named environment and admits a message in the selected configuration", async (t) => {
   t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
     const url = new URL(input);
     assert.equal(new Headers(init.headers).get("Authorization"), "Bearer test-token");
     assert.equal(new Headers(init.headers).get("ChatGPT-Account-Id"), "test-account");
-    if (url.pathname === "/backend-api/wham/environments") {
-      return new Response("Legacy service unavailable", { status: 503 });
-    }
+    assert.equal(url.pathname, "/api/codex-cloud/v1/environment-configs");
     if (url.searchParams.get("scope") === "workspace") {
       return Response.json({ data: [{ id: "team~asenvcfg_2", name: "Shared" }] });
     }
@@ -519,18 +583,16 @@ test("Current cloud environments remain selectable when the legacy directory is 
   try {
     await f.host.sendCommand("codex", { type: "load_cloud_environments" });
     assert.deepEqual(f.snapshot().state.cloudEnvironments, [
+      { id: "asenvcfg_base", name: "Default", scope: "user" },
       { id: "team~asenvcfg_1", name: "video2rig", scope: "user" },
       { id: "team~asenvcfg_2", name: "Shared", scope: "workspace" },
     ]);
-    assert.deepEqual(f.snapshot().lastError, {
-      stage: "cloud.directory.legacy", code: 503, reason: "Legacy service unavailable",
-    });
+    assert.equal(f.snapshot().lastError, undefined);
     assert.ok(!JSON.stringify(f.events).includes("test-token"));
     const tool = f.plugin.tools(context).find((candidate) => candidate.name === "codex_cloud")!;
-    const outcome = payload(await tool.execute("current-env", { prompt: "Fix imports", environment: "team~asenvcfg_1" }));
-    assert.equal(outcome.outcome, "not_submitted");
-    assert.equal(outcome.failure.code, "ERR_CODEX_CLOUD_ENVIRONMENT_UNSUPPORTED");
-    assert.ok(!f.requests.some((request) => request.stage === "cloud.submit"));
+    const outcome = payload(await tool.execute("current-env", { prompt: "Fix imports", environment: "video2rig" }));
+    assert.equal(outcome.outcome, "accepted");
+    assert.equal(f.requests.at(-1)?.args[1], "team~asenvcfg_1");
   } finally {
     await f.close();
   }

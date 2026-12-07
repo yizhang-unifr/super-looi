@@ -158,8 +158,8 @@ export async function verifyVoiceRuntime() {
   check(writes[0]?.session?.audio?.output?.voice === "S_LooiWarm", "custom voice ID missing from Doubao handshake");
   check(writes[0]?.session?.instructions.includes("A new conversation defaults to English"), "new voice session ignored the latest UI language");
   const tools = writes[0]?.session?.tools;
-  const runAgentTool = Array.isArray(tools)
-    ? tools.find((item: any) => item?.name === "run_agent_task")
+  const delegateTool = Array.isArray(tools)
+    ? tools.find((item: any) => item?.name === "delegate_task")
     : undefined;
   const arxivTool = Array.isArray(tools)
     ? tools.find((item: any) => item?.name === "arxiv_search")
@@ -176,9 +176,9 @@ export async function verifyVoiceRuntime() {
   check(
     Array.isArray(tools) &&
       tools.length === 5 &&
-      runAgentTool?.parameters?.properties?.prompt?.type === "string" &&
-      runAgentTool?.parameters?.required?.includes("prompt") &&
-      runAgentTool?.parameters?.additionalProperties === false &&
+      delegateTool?.parameters?.properties?.prompt?.type === "string" &&
+      delegateTool?.parameters?.required?.includes("prompt") &&
+      delegateTool?.parameters?.additionalProperties === false &&
       arxivTool?.parameters?.properties?.search_query?.type === "string" &&
       arxivTool?.parameters?.required?.includes("search_query") &&
       arxivTool?.parameters?.additionalProperties === false &&
@@ -300,7 +300,7 @@ export async function verifyVoiceRuntime() {
   const tool = {
     type: "response.function_call_arguments.done",
     call_id: "voice_task_1",
-    name: "run_agent_task",
+    name: "delegate_task",
     arguments: JSON.stringify({ prompt: "打开演示灯" }),
   };
   event(tool);

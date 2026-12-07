@@ -28,12 +28,7 @@ pub const KNOWN_PACK_IDS: [&str; 3] = [
     PACK_LOOI_VITS_ZH,
 ];
 
-const PREFERRED_ZH_FSTS: [&str; 4] = [
-    "phone.fst",
-    "date.fst",
-    "number.fst",
-    "new_heteronym.fst",
-];
+const PREFERRED_ZH_FSTS: [&str; 4] = ["phone.fst", "date.fst", "number.fst", "new_heteronym.fst"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TtsError {
@@ -646,13 +641,14 @@ pub fn extract_tar_bz2_to_staging(
         ));
     }
     if spec.id == PACK_LOOI_VITS_ZH {
-        let raw_manifest = fs::read_to_string(candidate.join("manifest.json")).map_err(|error| {
-            TtsError::new(
-                "local_tts.pack.manifest",
-                "ERR_LOCAL_TTS_INVALID_MANIFEST",
-                format!("Cannot read extracted manifest.json: {error}"),
-            )
-        })?;
+        let raw_manifest =
+            fs::read_to_string(candidate.join("manifest.json")).map_err(|error| {
+                TtsError::new(
+                    "local_tts.pack.manifest",
+                    "ERR_LOCAL_TTS_INVALID_MANIFEST",
+                    format!("Cannot read extracted manifest.json: {error}"),
+                )
+            })?;
         let _ = parse_student_manifest(&raw_manifest)?;
     }
 
@@ -677,11 +673,7 @@ pub fn extract_tar_bz2_atomic(
 
 /// Poll `fut` concurrently with an atomic cancellation flag + `Notify` so stalled network I/O
 /// aborts immediately on `cancel_download()`.
-pub async fn race_cancel<F, T>(
-    fut: F,
-    cancel: &AtomicBool,
-    notify: &Notify,
-) -> Result<T, TtsError>
+pub async fn race_cancel<F, T>(fut: F, cancel: &AtomicBool, notify: &Notify) -> Result<T, TtsError>
 where
     F: Future<Output = T>,
 {

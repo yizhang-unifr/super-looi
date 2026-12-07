@@ -582,8 +582,10 @@ export class LocalTtsRuntime {
   private ownsAudio = false;
   private loadingPackId: string | null = null;
   private activeDownloadCalls = 0;
+  private activeCascadedSynth = 0;
   private disposed = false;
   private downloadPollTimer?: ReturnType<typeof setInterval>;
+  private cascadedSynthQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: LocalTtsRuntimeOptions) {
     this.host = options.host;
@@ -770,7 +772,7 @@ export class LocalTtsRuntime {
 
   stop(): void {
     const hadPlayback = this.ownsAudio || this.phase === "speaking";
-    const hadActivity = hadPlayback || this.phase === "loading";
+    const hadActivity = hadPlayback || this.phase === "loading" || this.activeCascadedSynth > 0;
     this.generation += 1;
     this.loadingPackId = null;
     if (hadActivity) {
@@ -799,6 +801,188 @@ export class LocalTtsRuntime {
     const sample =
       options.sampleText?.trim() || localTtsPreviewSample(resolved.language);
     return this.speak(sample, options);
+  }
+
+  /** Returns true when the host supports local TTS and the active voice pack is installed and complete. */
+  isReadyForSynthesis(options: LocalTtsSpeakOptions = {}): boolean {
+    if (this.disposed || !this.host.supported()) return false;
+    const voice = this.resolveVoice(options);
+    this.packs = this.host.listPacks();
+    const packStatus = this.packs.find((p) => p.id === voice.packId);
+    return Boolean(packStatus?.installed && packStatus.complete && !packStatus.manifestError);
+  }
+
+  /**
+   * Synthesizes a single text chunk to 24 kHz mono PCM16LE without touching shared VoiceAudio.
+   * Calls are serialized so concurrent cascaded prefetch workers never contend on single-model residency.
+   */
+  synthesizePcm24k(
+    text: string,
+    options: LocalTtsSpeakOptions & { readonly signal?: AbortSignal } = {},
+  ): Promise<
+    | { readonly ok: true; readonly pcm24k: Uint8Array }
+    | { readonly ok: false; readonly cancelled: boolean; readonly failure?: LocalTtsFailure }
+  > {
+    const run = async (): Promise<
+      | { readonly ok: true; readonly pcm24k: Uint8Array }
+      | { readonly ok: false; readonly cancelled: boolean; readonly failure?: LocalTtsFailure }
+    > => {
+      if (this.disposed || options.signal?.aborted) {
+        return { ok: false, cancelled: true };
+      }
+      const trimmed = text.trim();
+      if (!trimmed) {
+        return { ok: true, pcm24k: new Uint8Array(0) };
+      }
+      if (!this.host.supported()) {
+        return {
+          ok: false,
+          cancelled: false,
+          failure: {
+            stage: "local_tts.host",
+            code: "ERR_LOCAL_TTS_UNSUPPORTED_HOST",
+            reason: "Local TTS engine is only enabled on iOS",
+          },
+        };
+      }
+      const voice = this.resolveVoice(options);
+      const speed = clampSpeed(options.speed, this.preferences.speed);
+      this.packs = this.host.listPacks();
+      const packStatus = this.packs.find((p) => p.id === voice.packId);
+      if (!packStatus?.installed) {
+        return {
+          ok: false,
+          cancelled: false,
+          failure: {
+            stage: "local_tts.pack.resolve",
+            code: "ERR_LOCAL_TTS_PACK_NOT_INSTALLED",
+            reason: `Local TTS pack '${voice.packId}' is not installed`,
+          },
+        };
+      }
+      if (packStatus.manifestError) {
+        return {
+          ok: false,
+          cancelled: false,
+          failure: {
+            stage: "local_tts.pack.manifest",
+            code: "ERR_LOCAL_TTS_INVALID_MANIFEST",
+            reason: packStatus.manifestError,
+          },
+        };
+      }
+      if (!packStatus.complete) {
+        return {
+          ok: false,
+          cancelled: false,
+          failure: {
+            stage: "local_tts.pack.resolve",
+            code: "ERR_LOCAL_TTS_INCOMPLETE_PACK",
+            reason: `Local TTS pack '${voice.packId}' is missing files: ${packStatus.missingFiles.join(", ")}`,
+          },
+        };
+      }
+
+      this.model = this.host.modelStatus();
+      let effectiveSid = voice.sid;
+      if (voice.packId === "zh-vits-theresa") {
+        const customSid =
+          options.customZhSid !== undefined
+            ? clampZhSid(options.customZhSid)
+            : options.voiceId === undefined
+              ? this.preferences.customZhSid
+              : null;
+        if (customSid !== null) effectiveSid = customSid;
+      } else if (voice.packId === "looi-vits-zh" && packStatus.manifestSid != null) {
+        effectiveSid = packStatus.manifestSid;
+      }
+
+      if (!this.model.loaded || this.model.packId !== voice.packId) {
+        this.loadingPackId = voice.packId;
+        let loadRes: LocalTtsLoadResult;
+        try {
+          loadRes = await this.host.loadModel(voice.packId);
+        } finally {
+          if (this.loadingPackId === voice.packId) {
+            this.loadingPackId = null;
+          }
+        }
+        this.model = this.host.modelStatus();
+        this.emit();
+        if (this.disposed || options.signal?.aborted) {
+          return { ok: false, cancelled: true };
+        }
+        if (!loadRes.ok) {
+          return {
+            ok: false,
+            cancelled: false,
+            failure: loadRes.failure ?? {
+              stage: "local_tts.engine.load",
+              code: "ERR_LOCAL_TTS_ENGINE_INIT",
+              reason: `Failed to load local TTS pack '${voice.packId}'`,
+            },
+          };
+        }
+        if (voice.packId === "looi-vits-zh" && loadRes.manifestSid != null) {
+          effectiveSid = loadRes.manifestSid;
+        }
+      }
+
+      if (this.disposed || options.signal?.aborted) {
+        return { ok: false, cancelled: true };
+      }
+
+      const onAbort = () => {
+        this.host.cancel();
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      this.activeCascadedSynth += 1;
+      try {
+        const synthRes = await this.host.synthesize(
+          trimmed,
+          effectiveSid,
+          speed,
+          voice.supertonicLang,
+        );
+        if (this.disposed || options.signal?.aborted || synthRes.cancelled) {
+          return { ok: false, cancelled: true };
+        }
+        if (!synthRes.ok) {
+          return {
+            ok: false,
+            cancelled: false,
+            failure: synthRes.failure ?? {
+              stage: "local_tts.engine.synthesize",
+              code: "ERR_LOCAL_TTS_SYNTH_FAILED",
+              reason: "Local TTS synthesis failed",
+            },
+          };
+        }
+        return { ok: true, pcm24k: synthRes.pcm24k };
+      } finally {
+        this.activeCascadedSynth = Math.max(0, this.activeCascadedSynth - 1);
+        options.signal?.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const next = this.cascadedSynthQueue.then(run, run);
+    this.cascadedSynthQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  /**
+   * Adapts this runtime as a CascadedLocalTtsPort for CascadedVoiceSession.
+   * Intentionally uses the user's configured local voice pack rather than `opts.lang`
+   * so cascaded synthesis never attempts to load an uninstalled language pack.
+   */
+  asCascadedTtsPort() {
+    return {
+      isReady: () => this.isReadyForSynthesis(),
+      synthesizePcm24k: (
+        text: string,
+        opts: { readonly lang?: string; readonly signal: AbortSignal },
+      ) => this.synthesizePcm24k(text, { signal: opts.signal }),
+    };
   }
 
   async speak(
@@ -907,6 +1091,21 @@ export class LocalTtsRuntime {
         effectiveSid = packStatus.manifestSid;
       }
 
+      // Preempt any active voice session before loading/switching the single resident TTS model.
+      try {
+        this.beforeStartAudio?.();
+      } catch (cause) {
+        return this.failSpeak(
+          myGen,
+          {
+            stage: "local_tts.playback.start",
+            code: "ERR_LOCAL_TTS_AUDIO_START",
+            reason: cause instanceof Error ? cause.message : String(cause),
+          },
+          touchedAudio,
+        );
+      }
+
       if (!this.model.loaded || this.model.packId !== voice.packId) {
         this.phase = "loading";
         this.loadingPackId = voice.packId;
@@ -946,7 +1145,6 @@ export class LocalTtsRuntime {
       // Ensure shared VoiceAudio is running in playback-only mode without opening microphone.
       // Always retry `start(false)` when not `"running"` so a prior transient error can recover.
       try {
-        this.beforeStartAudio?.();
         const audioStatus = this.audio.status();
         if (audioStatus.state !== "running") {
           this.audio.start(false);

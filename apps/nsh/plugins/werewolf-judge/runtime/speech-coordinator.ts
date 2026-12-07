@@ -26,6 +26,8 @@ const NON_RETRYABLE_REASONS = new Set([
   "queue_overflow",
   "barge_in",
   "preempted",
+  "provider.audio_stop: playback_timeout",
+  "provider.response_cancelled: playback_timeout",
 ]);
 
 function isNonRetryableReason(reason: string): boolean {
@@ -45,14 +47,13 @@ function isNonRetryableReason(reason: string): boolean {
  * muted broadcast isolation, single transient retry, subtitle retention, and replay.
  */
 export class JudgeSpeechCoordinator {
-  private epoch = 0;
+  private epoch = new AbortController();
   private dealingSpeech: AbortController | null = null;
   private speakBarrier: Promise<void> = Promise.resolve();
   private speaking = false;
   private mutedByHost = false;
   private lastSpokenText: string | null = null;
   private lastContextNote: string;
-  private lastCloseToStandby = false;
   private lastInterruptedReason: string | null = null;
   private degradedToSubtitles = false;
 
@@ -89,13 +90,23 @@ export class JudgeSpeechCoordinator {
     this.options.onStatusChange();
   }
 
+  waitForSpeech(): Promise<void> {
+    return this.speakBarrier;
+  }
+
+  async finishDealingPrompt(): Promise<void> {
+    if (this.speaking) await this.speakBarrier;
+    else this.cancelDealingSpeech();
+  }
+
   cancelDealingSpeech(): void {
     this.dealingSpeech?.abort();
     this.dealingSpeech = null;
   }
 
   bumpEpoch(): void {
-    this.epoch += 1;
+    this.epoch.abort();
+    this.epoch = new AbortController();
     this.cancelDealingSpeech();
     this.speaking = false;
   }
@@ -106,7 +117,6 @@ export class JudgeSpeechCoordinator {
     this.lastSpokenText = null;
     this.lastInterruptedReason = null;
     this.degradedToSubtitles = false;
-    this.lastCloseToStandby = false;
     this.lastContextNote = `[${this.options.pluginId}] 法官台词播报`;
   }
 
@@ -120,7 +130,6 @@ export class JudgeSpeechCoordinator {
   async speakSequential(options: {
     readonly text: string;
     readonly contextNote?: string;
-    readonly closeToStandbyOnComplete?: boolean;
     readonly dealing?: "seat" | "phase";
   }): Promise<void> {
     const clean = options.text.trim();
@@ -131,7 +140,6 @@ export class JudgeSpeechCoordinator {
     if (options.contextNote) {
       this.lastContextNote = options.contextNote;
     }
-    this.lastCloseToStandby = Boolean(options.closeToStandbyOnComplete);
 
     if (this.mutedByHost) {
       this.degradedToSubtitles = false;
@@ -149,14 +157,13 @@ export class JudgeSpeechCoordinator {
 
     const dealingSpeech = options.dealing ? new AbortController() : null;
     if (dealingSpeech) this.dealingSpeech = dealingSpeech;
-    const signal = dealingSpeech?.signal;
+    const signal = dealingSpeech?.signal ?? this.epoch.signal;
     const ready = options.dealing === "seat"
       ? this.options.sleep(DEALING_SEAT_SPEECH_DELAY_MS, signal)
       : undefined;
     const myEpoch = this.epoch;
-    const stale = () => signal?.aborted || myEpoch !== this.epoch;
+    const stale = () => signal.aborted;
     const contextNote = options.contextNote ?? this.lastContextNote;
-    const closeToStandbyOnComplete = Boolean(options.closeToStandbyOnComplete);
 
     const task = this.speakBarrier.then(async () => {
       if (ready) await ready;
@@ -183,8 +190,7 @@ export class JudgeSpeechCoordinator {
               capturePolicy: "muted_broadcast",
               verbatim: true,
               holdAliveMs: 20_000,
-              closeToStandbyOnComplete,
-              ...(signal ? { signal } : {}),
+              signal,
             });
           } catch (error) {
             if (stale()) return;
@@ -267,7 +273,6 @@ export class JudgeSpeechCoordinator {
     await this.speakSequential({
       text: this.lastSpokenText,
       contextNote: this.lastContextNote,
-      closeToStandbyOnComplete: this.lastCloseToStandby,
       dealing: inDealing ? "phase" : undefined,
     });
   }

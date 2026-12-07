@@ -3,6 +3,9 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { InMemoryCredentialStore, type CredentialStore } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
+  createReadTool, createWriteTool, createEditTool,
+  createPowerShellTool, createFindTool, createLsTool, createGrepTool,
+  type ExtensionAPI,
   createCodemodeExtension,
   createMcpExtension,
   createToolSearchExtension,
@@ -26,6 +29,7 @@ export interface PiSessionConfig extends ModelStreamConfig {
     commandTimeoutMs: number;
     scheduleExecutionPolicy?: AgentScheduleExecutionPolicy;
   }) => { tools: AgentTool<any>[]; skillPaths?: readonly string[] };
+  onShellExit?: (command: string, exitCode: number | null, stderr: string) => void;
   beforeToolCall?: (context: {
     callId: string;
     toolName: string;
@@ -67,6 +71,12 @@ export interface PiSessionConfig extends ModelStreamConfig {
   resources?: Omit<ConstructorParameters<typeof DefaultResourceLoader>[0], "cwd" | "agentDir" | "settingsManager">;
 }
 
+import { workspaceBashDefinition } from "../tools/bash.js";
+import { describeTool, type ToolDetails } from "./tool-inventory.js";
+import { questionToolDefinition } from "../tools/ask-user-question.js";
+import { sessionsToolDefinition } from "../tools/sessions.js";
+
+const DEFAULT_ACTIVE_TOOLS = ["read", "bash", "edit", "write", "codemode", "tool_search"];
 const BUILTIN_PI_TOOL_NAMES = [
   "read",
   "bash",
@@ -77,6 +87,21 @@ const BUILTIN_PI_TOOL_NAMES = [
   "find",
   "ls",
 ] as const;
+
+export function configuredTaskTools(workspace: string): ToolDetails[] {
+  const tools = [
+    createReadTool(workspace), createWriteTool(workspace), createEditTool(workspace),
+    workspaceBashDefinition(workspace), createPowerShellTool(workspace), createFindTool(workspace),
+    createLsTool(workspace), createGrepTool(workspace), questionToolDefinition, sessionsToolDefinition,
+  ].map(describeTool);
+  // These SDK extensions publish their definitions synchronously through registerTool.
+  const registry: Pick<ExtensionAPI, "registerTool"> = {
+    registerTool: (definition) => { tools.push(describeTool(definition)); },
+  };
+  createCodemodeExtension()(registry as ExtensionAPI);
+  createToolSearchExtension()(registry as ExtensionAPI);
+  return tools;
+}
 
 /** Bind the official SDK to App-owned credentials, resources, and model observations. */
 export async function createPiSession(input: {
@@ -89,6 +114,7 @@ export async function createPiSession(input: {
   scheduleExecutionPolicy?: AgentScheduleExecutionPolicy;
   tracer?: LangfuseTracer;
   getTraceContext: () => TraceContext | undefined;
+  getStep: () => number;
   onGeneration: (context: TraceContext) => void;
 }) {
   const { config } = input;
@@ -115,6 +141,7 @@ export async function createPiSession(input: {
   modelRuntime.streamSimple = wrapStreamFnWithLangfuse(stream, {
     tracer: input.tracer ?? NOOP_TRACER,
     getTraceContext: input.getTraceContext,
+    getStep: input.getStep,
     onGeneration: input.onGeneration,
   });
 
@@ -144,7 +171,7 @@ export async function createPiSession(input: {
   if (isCheckOnly) {
     settingsManager.applyOverrides({ defaultTools: ["read", "ls", "find", "grep"] });
   } else if (settingsManager.getDefaultTools() === undefined) {
-    settingsManager.applyOverrides({ defaultTools: ["read", "bash", "edit", "write", "codemode", "tool_search"] });
+    settingsManager.applyOverrides({ defaultTools: [...DEFAULT_ACTIVE_TOOLS] });
   }
   const failures = resources.getExtensions().errors;
   if (failures.length) {

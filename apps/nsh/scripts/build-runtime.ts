@@ -39,7 +39,7 @@ export function createLooiRuntimeSourcePlugin(runtimePackageRoot: string): Plugi
 }
 
 /** Separate from the test probe: no faux provider or acceptance fixtures ship. */
-export async function buildRuntime(options: { release?: boolean; debugTelemetry?: boolean; development?: boolean; simulator?: boolean } = {}) {
+export async function buildRuntime(options: { release?: boolean; developmentHost?: boolean; debugTelemetry?: boolean; development?: boolean; simulator?: boolean } = {}) {
   const root = resolve(import.meta.dirname, "..");
   const runtimePackageRoot = resolve(root, "../../packages/looi-runtime");
   const variables = loadRuntimeVariables(options);
@@ -50,10 +50,10 @@ export async function buildRuntime(options: { release?: boolean; debugTelemetry?
       resolveDir: root,
       contents: `
     import {installNshNativeCompat} from "../../packages/nsh-node-compat/src/native-host.ts";
+    export const developmentHost = ${options.developmentHost === true};
     export {utf8Tail} from "@super-looi/runtime/agent/shell-output";
     export {VoiceRuntime, VoiceTaskCoordinator} from "./runtime/voice.ts";
     export {LocalTtsRuntime, LOCAL_TTS_LANGUAGES, LOCAL_TTS_PACKS, LOCAL_TTS_VOICES, LOCAL_TTS_SAMPLE_RATE, localTtsVoicesForLanguage, localTtsVoiceById, localTtsPackById, localTtsPreviewSample, splitTtsSentences} from "./runtime/local-tts.ts";
-    export {LocalVoiceCascadeRuntime, LOCAL_ASR_PACK, LOCAL_ASR_PACK_ID, LOCAL_ASR_SAMPLE_RATE, formatLocalVoiceFailure} from "./runtime/local-voice-cascade.ts";
     export {MiotLoginFlow} from "./runtime/miot-login.ts";
     export {resolveApplianceCardView, packBentoTiles} from "@super-looi/home-devices";
     export {RobotFaceController, FACE_EXPRESSION_IDS, FACE_PRIORITY, isFaceExpression, getFaceExpressionBehavior} from "@super-looi/runtime/face";
@@ -61,7 +61,16 @@ export async function buildRuntime(options: { release?: boolean; debugTelemetry?
     export {parseCron, previewCronOccurrences, isWithinQuietHours} from "@super-looi/runtime/schedule";
     export async function openRuntime(host,vault,options) {
       const release=installNshNativeCompat(host);
-      try {const {MobileRuntime}=await import("./runtime/application.ts");return new MobileRuntime(vault,release,options);}
+      try {
+        const {MobileRuntime}=await import("./runtime/application.ts");
+        const developmentPackages=host.hasDevelopmentPlugins?.() ? {
+          catalog: async () => JSON.parse(await host.developmentPluginCatalog()),
+          stage: (digest,tool) => host.stageDevelopmentPlugin(digest,tool)
+        } : undefined;
+        const runtime=new MobileRuntime(vault,release,{...options,developmentPackages});
+        await runtime.plugins.restorePackages();
+        return runtime;
+      }
       catch(error){release();throw error;}
     }
   `,
@@ -113,7 +122,7 @@ export async function buildRuntime(options: { release?: boolean; debugTelemetry?
         },
       },
     ],
-    outfile: resolve(root, options.development ? "generated/looi-runtime.dev.js" : "generated/looi-runtime.js"),
+    outfile: resolve(root, options.developmentHost ? "generated/looi-runtime.dev.js" : "generated/looi-runtime.js"),
   };
   const compiler = options.development ? await context(settings) : undefined;
   if (compiler) await compiler.rebuild();
@@ -121,7 +130,23 @@ export async function buildRuntime(options: { release?: boolean; debugTelemetry?
   await writeGenerated(
     resolve(root, "generated/looi-runtime.d.ts"),
     `
-export interface VoiceState {phase:"idle"|"standby"|"permission"|"connecting"|"listening"|"speaking"|"error";muted:boolean;wakeEnabled:boolean;wakeNeedsConfiguration?:boolean;transcript:string;userTranscript?:string;purpose?:"conversation"|"preview";activeVoiceId?:string;error:string}
+export declare const developmentHost: boolean;
+export interface VoiceState {phase:"idle"|"standby"|"permission"|"connecting"|"listening"|"speaking"|"error";muted:boolean;wakeEnabled:boolean;wakeNeedsConfiguration?:boolean;transcript:string;userTranscript?:string;purpose?:"conversation"|"preview";broadcast?:boolean;activeVoiceId?:string;error:string}
+export type CascadedAsrMode = "local" | "cloud";
+export type CascadedTtsSource = "auto" | "local" | "mimo" | "minimax" | "openai" | "custom" | "system";
+export type CascadedPausePreset = "fast" | "balanced" | "patient";
+export interface CascadedLlmOverride {providerId:string;modelId:string}
+export interface CascadedVoiceConfig {asrMode:CascadedAsrMode;cloudAsrBaseUrl:string;cloudAsrApiKey:string;cloudAsrModel:string;llmOverride:CascadedLlmOverride|null;ttsSource:CascadedTtsSource;ttsVoiceId:string;ttsCustomBaseUrl:string;ttsCustomApiKey:string;ttsCustomModel:string;pausePreset:CascadedPausePreset;streamingSubtitleEnabled:boolean}
+export interface CascadedVoiceConfigurationSnapshot {asrMode:CascadedAsrMode;cloudAsrBaseUrl:string;hasCloudAsrApiKey:boolean;cloudAsrKeyHint?:string;cloudAsrModel:string;llmOverride:CascadedLlmOverride|null;ttsSource:CascadedTtsSource;ttsVoiceId:string;ttsCustomBaseUrl:string;hasTtsCustomApiKey:boolean;ttsCustomKeyHint?:string;ttsCustomModel:string;pausePreset:CascadedPausePreset;streamingSubtitleEnabled:boolean}
+export interface VoiceConfigurationSnapshot {hasKey:boolean;keyHint?:string;providerId:string;providerLabel:string;voiceId:string;configuredProviders:Record<string,boolean>;cascaded?:CascadedVoiceConfigurationSnapshot}
+export type CascadedModelId = "sensevoice" | "zipformer";
+export type ModelErrorStage = "model.disk_space" | "model.download" | "model.verify";
+export type ModelInstallState = "not_installed" | "partial" | "downloading" | "verifying" | "ready";
+export interface ModelDownloadProgress {readonly modelId:CascadedModelId;readonly state?:"downloading"|"verifying";readonly file:string;readonly fileIndex:number;readonly fileCount:number;readonly downloadedBytes:number;readonly totalBytes:number;readonly percent:number}
+export interface ModelCardStatus {readonly modelId:CascadedModelId;readonly label:string;readonly state:ModelInstallState;readonly dir:string;readonly installedBytes:number;readonly totalBytes:number;readonly missingBytes:number;readonly files:ReadonlyArray<{readonly filename:string;readonly bytes:number;readonly ready:boolean;readonly partBytes:number}>;readonly lastError?:{readonly stage:ModelErrorStage;readonly code:string;readonly statusCode?:number;readonly message:string}}
+export interface CascadedModelCardSnapshot extends ModelCardStatus {readonly progress?:ModelDownloadProgress}
+export type CascadedModelsSnapshot = Record<CascadedModelId, CascadedModelCardSnapshot>;
+export interface CascadedStageState {readonly activity:"idle"|"listening"|"thinking"|"speaking";readonly ducking:boolean;readonly interrupted:boolean;readonly gateDegradedReason?:string}
 export interface VoiceProactiveNotice {id:string;taskId?:string;traceContext?:TraceContext;spokenText:string;contextNote?:string;delivery?:"when_idle"|"interrupt";verbatim?:boolean;respectQuietHours?:boolean;onResult?:(result:{readonly completed:boolean;readonly interruptedReason?:string})=>void}
 export type VoiceTaskSubmissionResult = {status:"completed";taskId:string;answer:string}|{status:"running_in_background";taskId:string;latestSummary:string}|{status:"waiting_user_confirmation";taskId:string;interactionKind:"approval"|"question";latestSummary:string}|{status:"busy";taskId:string;latestSummary:string}|{status:"failed";taskId?:string;error:string};
 export interface VoiceTaskStatusSnapshot {taskId:string;prompt:string;state:"running"|"waiting_user"|"completed"|"failed"|"cancelled";latestSummary:string;answer?:string;error?:string}
@@ -187,35 +212,15 @@ export function localTtsPreviewSample(language:LocalTtsLanguageCode):string;
 export function splitTtsSentences(raw:string,maxChars?:number):string[];
 export class LocalTtsRuntime {
  constructor(options:{readonly host:LocalTtsNativePort;readonly audio:LocalTtsAudioPort;readonly storage?:LocalTtsStoragePort;readonly onState?:(snapshot:LocalTtsSnapshot)=>void;readonly beforeStartAudio?:()=>void;readonly pollIntervalMs?:number;readonly highWaterMs?:number;readonly maxWaitMs?:number});
- snapshot():LocalTtsSnapshot;refresh():LocalTtsSnapshot;configure(patch:Partial<LocalTtsPreferences>):LocalTtsSnapshot;installPack(packId:LocalTtsPackId,options?:{url?:string;sha256?:string}):Promise<LocalTtsOpResult>;cancelDownload():void;removePack(packId:LocalTtsPackId):Promise<LocalTtsOpResult>;unloadModel():Promise<LocalTtsSnapshot>;stop():void;dispose():void;preview(options?:LocalTtsSpeakOptions&{sampleText?:string}):Promise<LocalTtsSpeakResult>;speak(text:string,options?:LocalTtsSpeakOptions):Promise<LocalTtsSpeakResult>;
-}
-export const LOCAL_ASR_PACK_ID: "sense-voice-int8";
-export const LOCAL_ASR_SAMPLE_RATE: 16000;
-export interface LocalAsrPackSpec {readonly id:"sense-voice-int8";readonly asrUrl:string;readonly asrSha256:string;readonly vadUrl:string;readonly vadSha256:string;readonly approxBytes:number}
-export const LOCAL_ASR_PACK: LocalAsrPackSpec;
-export interface LocalAsrFailure {readonly stage:string;readonly code:string;readonly reason:string}
-export interface LocalAsrPackStatus {readonly id:string;readonly installed:boolean;readonly complete:boolean;readonly missingFiles:string[];readonly bytesOnDisk:number}
-export interface LocalAsrDownloadStatus {readonly active:boolean;readonly packId:string;readonly stage:string;readonly downloadedBytes:number;readonly totalBytes:number;readonly errorCode:string;readonly errorReason:string}
-export interface LocalAsrOpResult {readonly ok:boolean;readonly failure?:LocalAsrFailure|null}
-export interface LocalAsrModelStatus {readonly loaded:boolean;readonly vadReady:boolean;readonly recognizing:boolean;readonly packId:string}
-export interface LocalAsrLoadResult {readonly ok:boolean;readonly packId:string;readonly vadReady:boolean;readonly failure?:LocalAsrFailure|null}
-export interface LocalAsrVadPollResult {readonly ok:boolean;readonly speechDetected:boolean;readonly hasSegment:boolean;readonly bufferedSamples:number;readonly failure?:LocalAsrFailure|null}
-export interface LocalAsrTranscribeResult {readonly ok:boolean;readonly text:string;readonly lang:string;readonly durationMs:number;readonly decodeMs:number;readonly rtf:number;readonly failure?:LocalAsrFailure|null}
-export interface LocalAsrNativePort {supported():boolean;storageDir():string;packStatus():LocalAsrPackStatus;downloadStatus():LocalAsrDownloadStatus;cancelDownload():void;installPack(asrUrl:string,asrSha256:string|null|undefined,vadUrl:string,vadSha256:string|null|undefined):Promise<LocalAsrOpResult>;removePack():Promise<LocalAsrOpResult>;modelStatus():LocalAsrModelStatus;loadModel():Promise<LocalAsrLoadResult>;unloadModel():Promise<LocalAsrModelStatus>;resetVad():void;feedAudio(pcm16k:Uint8Array):LocalAsrVadPollResult;flushAndTranscribe(flush?:boolean|null,language?:string|null):Promise<LocalAsrTranscribeResult>}
-export interface LocalCascadeAudioPort {requestPermission():string;start(capture:boolean):void;beginWake():number;startWake(ticket:number,resumeFocus?:boolean):Promise<boolean>;stop():void;setCaptureMode(mode:string):void;playReadyCue():void;setMuted(muted:boolean):void;clearPlayback():void;drainCapture():Array<{readonly pcm:Uint8Array;readonly timestampMs:number;readonly sampleRate:number}>;status():{readonly state:string;readonly permission:string;readonly capture?:boolean;readonly error:string;readonly errorCode?:string;readonly wakeFocus?:string;readonly queuedPlaybackMs:number;readonly captureMode:string;readonly wakeWord:string;readonly kwsReady:boolean}}
-export interface LocalCascadeTtsPort {speak(text:string):Promise<LocalTtsSpeakResult>;stop():void}
-export interface LocalCascadeLlmPort {isConfigured():boolean;sendTurn(text:string,signal:AbortSignal):Promise<{readonly answer:string}>;cancelTurn?():void}
-export interface LocalAsrSnapshot {readonly supported:boolean;readonly storageDir:string;readonly pack:LocalAsrPackStatus;readonly download:LocalAsrDownloadStatus;readonly model:LocalAsrModelStatus;readonly lastLang:string;readonly lastDurationMs:number|null;readonly lastDecodeMs:number|null;readonly lastRtf:number|null;readonly error:LocalAsrFailure|null}
-export interface LocalVoiceCascadeOptions {readonly asr:LocalAsrNativePort;readonly audio:LocalCascadeAudioPort;readonly tts:LocalCascadeTtsPort;readonly llm:LocalCascadeLlmPort;readonly wakeEnabled?:boolean;readonly canAutoStandby?:()=>boolean;readonly onState?:(state:VoiceState)=>void;readonly onAsrState?:(snapshot:LocalAsrSnapshot)=>void;readonly onAudioLevel?:(level:number)=>void;readonly onConversationActivity?:()=>void;readonly onSessionEnd?:()=>void;readonly capturePollMs?:number;readonly standbyPollMs?:number;readonly permissionPollMs?:number;readonly downloadPollMs?:number;readonly idleSleepMs?:number;readonly now?:()=>number}
-export function formatLocalVoiceFailure(failure:LocalAsrFailure):string;
-export class LocalVoiceCascadeRuntime {
- constructor(options:LocalVoiceCascadeOptions);
- snapshot():VoiceState;asrSnapshot():LocalAsrSnapshot;refreshAsr():LocalAsrSnapshot;isReadyForConversation():boolean;installAsrPack(options?:{asrUrl?:string;asrSha256?:string|null;vadUrl?:string;vadSha256?:string|null}):Promise<LocalAsrOpResult>;cancelAsrDownload():void;removeAsrPack():Promise<LocalAsrOpResult>;unloadAsrModel():Promise<LocalAsrSnapshot>;setWakeEnabled(enabled:boolean,options?:{autoStandby?:boolean}):void;enterStandby():Promise<void>;start(options?:{fromWakeWord?:boolean}):Promise<void>;mute(value:boolean):void;interrupt():void;endSession(preserveError?:string):void;stopStandby():void;stop(error?:string):void;dispose():void;
+ snapshot():LocalTtsSnapshot;refresh():LocalTtsSnapshot;configure(patch:Partial<LocalTtsPreferences>):LocalTtsSnapshot;installPack(packId:LocalTtsPackId,options?:{url?:string;sha256?:string}):Promise<LocalTtsOpResult>;cancelDownload():void;removePack(packId:LocalTtsPackId):Promise<LocalTtsOpResult>;unloadModel():Promise<LocalTtsSnapshot>;stop():void;dispose():void;preview(options?:LocalTtsSpeakOptions&{sampleText?:string}):Promise<LocalTtsSpeakResult>;speak(text:string,options?:LocalTtsSpeakOptions):Promise<LocalTtsSpeakResult>;isReadyForSynthesis(options?:LocalTtsSpeakOptions):boolean;asCascadedTtsPort():{isReady():boolean;synthesizePcm24k(text:string,options:{readonly lang?:string;readonly signal:AbortSignal}):Promise<{readonly ok:true;readonly pcm24k:Uint8Array}|{readonly ok:false;readonly cancelled:boolean;readonly failure?:LocalTtsFailure}>};
 }
 export interface VoiceYahooStream {subscribe(symbol:string):string[];unsubscribe(symbol:string):string[];subscribed():string[]}
+export interface ToolDetails { name:string; description:string; inputSchema:string; source?:string; exposure?:string }
+export interface ToolInventory { source:"session"|"configured"; tools:ToolDetails[] }
 export class VoiceRuntime {
- constructor(options:{home?:()=>VoiceHome|undefined;schedule?:()=>VoiceSchedule|undefined;openUrl?:(url:string)=>Promise<OpenUrlResult>;yahooStream?:()=>VoiceYahooStream|undefined;isQuietHoursNow?:()=>boolean;previewInput?:()=>Promise<Uint8Array>;canAutoStandby?:()=>boolean;conversationId?:()=>string;defaultLanguage?:()=>"zh-CN"|"en-US";vault:{get(key:string):string;set(key:string,value:string):void;remove(key:string):void};audio:{requestPermission():string;start(capture:boolean):void;beginWake():number;startWake(ticket:number,resumeFocus?:boolean):Promise<boolean>;stop():void;setCaptureMode(mode:string):void;playReadyCue():void;playDockCue?(docked:boolean):void;enqueue(pcm:Uint8Array,rate:number):void;clearPlayback():void;setMuted(muted:boolean):void;drainCapture():Array<{pcm:Uint8Array;timestampMs:number;sampleRate:number}>;status():{state:string;permission:string;error:string;queuedPlaybackMs:number;captureMode:string;wakeWord:string;kwsReady:boolean}};connect:(url:string,options:{headers:Record<string,string>})=>Promise<{read():Promise<string|Uint8Array|null>;write(value:string|Uint8Array):Promise<void>;close():Promise<void>}>;onState:(state:VoiceState)=>void;onAudioLevel?:(level:number)=>void;onConversationActivity?:()=>void;requestTask?:(prompt:string,traceContext?:TraceContext)=>Promise<string>;taskBridge?:VoiceTaskBridge;controlBody?:(action:string,durationMs?:number,options?:{headDegrees?:number;brightness?:number;speed?:number;turn?:number})=>Promise<unknown>;stopVoiceMotion?:()=>Promise<unknown>;redactSecrets?:(text:string)=>string;onSessionEnd?:()=>void;cancelTask?:()=>void;tracer?:unknown;initialPluginContext?:()=>string;pluginVoiceTools?:()=>readonly PluginVoiceTool[];evaluateVoiceToolCall?:(call:{toolName:string;arguments:Record<string,unknown>})=>Promise<(Exclude<ToolCallBailResult,undefined>&{readonly pluginId?:string})|undefined>;evaluateVoiceUserTurn?:(text:string)=>Promise<(Exclude<UserTurnBailResult,undefined>&{readonly pluginId?:string})|undefined>;assembleVoiceTurn?:(text:string)=>Promise<AiTurnDraft>});
- configuration():{hasKey:boolean;keyHint?:string;providerId:string;providerLabel:string;voiceId:string;configuredProviders:Record<string,boolean>};selectProvider(providerId:string):{hasKey:boolean;keyHint?:string;providerId:string;providerLabel:string;voiceId:string;configuredProviders:Record<string,boolean>};refreshCredentials(autoStandby?:boolean,modelProviderId?:string):{hasKey:boolean;keyHint?:string;providerId:string;providerLabel:string;voiceId:string;configuredProviders:Record<string,boolean>};configure(value:string):void;configureVoiceId(value:string):void;clearCredentials():void;preview(options?:{voiceId?:string;sampleText?:string}):Promise<void>;restartSession():Promise<void>;setWakeEnabled(enabled:boolean,options?:{autoStandby?:boolean}):void;snapshot():VoiceState;enqueueNotice(notice:VoiceProactiveNotice):void;setContextNote(note:string,syncActiveSession?:boolean):void;setPluginContext(note:string,syncActiveSession?:boolean):void;setMarketNote(note:string,syncActiveSession?:boolean):void;refreshPluginVoiceTools():void;listenUntil(deadlineMs:number,signal:AbortSignal):Promise<void>;speak(options:{spokenText:string;contextNote?:string;delivery?:"when_idle"|"interrupt";capturePolicy?:"inherit"|"duplex"|"muted_broadcast";verbatim?:boolean;respectQuietHours?:boolean;holdAliveMs?:number;closeToStandbyOnComplete?:boolean;signal?:AbortSignal}):Promise<{readonly completed:boolean;readonly interruptedReason?:string}>;enterStandby():Promise<void>;start(options?:{fromWakeWord?:boolean}):Promise<void>;endSession():void;mute(value:boolean):void;interrupt():void;playDockCue(docked:boolean):void;stopIdleCue():void;stopStandby():void;stop():void;close():void;
+ toolInventory():ToolInventory;
+ constructor(options:{home?:()=>VoiceHome|undefined;schedule?:()=>VoiceSchedule|undefined;openUrl?:(url:string)=>Promise<OpenUrlResult>;yahooStream?:()=>VoiceYahooStream|undefined;localTts?:()=>{isReady():boolean;synthesizePcm24k(text:string,options:{readonly lang?:string;readonly signal:AbortSignal}):Promise<{readonly ok:true;readonly pcm24k:Uint8Array}|{readonly ok:false;readonly cancelled:boolean;readonly failure?:LocalTtsFailure}>}|undefined;isQuietHoursNow?:()=>boolean;previewInput?:()=>Promise<Uint8Array>;canAutoStandby?:()=>boolean;conversationId?:()=>string;defaultLanguage?:()=>"zh-CN"|"en-US";vault:{get(key:string):string;set(key:string,value:string):void;remove(key:string):void};audio:{requestPermission():string;start(capture:boolean):void;beginWake():number;startWake(ticket:number,resumeFocus?:boolean):Promise<boolean>;stop():void;setCaptureMode(mode:string):void;playReadyCue():void;playDockCue?(docked:boolean):void;setCascadedConfig?(configJson:string):void;setPlaybackGain?(gainLinear:number,rampMs?:number):void;drainCascadedEvents?():Array<{kind:string;pcm:Uint8Array;durationMs:number;rms:number;text:string;isEndpoint:boolean;stage:string;reason:string;utteranceId:string;charOffset:number;charLength:number;cancelled:boolean}>;transcribeLocal?(wavOrPcm:Uint8Array,sampleRate:number):Promise<string>;speakSystemTts?(utteranceId:string,text:string,lang:string):void;stopSystemTts?():void;startModelDownload?(requestJson:string):void;pollModelDownload?(modelId:string):string;cancelModelDownload?(modelId:string):void;inspectModelDir?(requestJson:string):string;deleteModelDir?(virtualDir:string):void;enqueue(pcm:Uint8Array,rate:number):void;clearPlayback():void;setMuted(muted:boolean):void;drainCapture():Array<{pcm:Uint8Array;timestampMs:number;sampleRate:number}>;status():{state:string;permission:string;error:string;queuedPlaybackMs:number;captureMode:string;wakeWord:string;kwsReady:boolean}};connect:(url:string,options:{headers:Record<string,string>})=>Promise<{read():Promise<string|Uint8Array|null>;write(value:string|Uint8Array):Promise<void>;close():Promise<void>}>;onState:(state:VoiceState)=>void;onAudioLevel?:(level:number)=>void;onConversationActivity?:()=>void;requestTask?:(prompt:string,traceContext?:TraceContext)=>Promise<string>;taskBridge?:VoiceTaskBridge;controlBody?:(action:string,durationMs?:number,options?:{headDegrees?:number;brightness?:number;speed?:number;turn?:number})=>Promise<unknown>;stopVoiceMotion?:()=>Promise<unknown>;redactSecrets?:(text:string)=>string;onSessionEnd?:()=>void;cancelTask?:()=>void;tracer?:unknown;llmModelManager?:()=>NativeAgentModels|undefined;cascadedModelsDir?:string;initialPluginContext?:()=>string;pluginVoiceTools?:()=>readonly PluginVoiceTool[];evaluateVoiceToolCall?:(call:{toolName:string;arguments:Record<string,unknown>})=>Promise<(Exclude<ToolCallBailResult,undefined>&{readonly pluginId?:string})|undefined>;evaluateVoiceUserTurn?:(text:string)=>Promise<(Exclude<UserTurnBailResult,undefined>&{readonly pluginId?:string})|undefined>;assembleVoiceTurn?:(text:string)=>Promise<AiTurnDraft>});
+ configuration():VoiceConfigurationSnapshot;selectProvider(providerId:string):VoiceConfigurationSnapshot;refreshCredentials(autoStandby?:boolean,modelProviderId?:string):VoiceConfigurationSnapshot;cascadedConfig():CascadedVoiceConfig;cascadedConfigSnapshot():CascadedVoiceConfigurationSnapshot;setCascadedConfig(patch:Partial<CascadedVoiceConfig>):VoiceConfigurationSnapshot;cascadedModelsStatus():Promise<CascadedModelsSnapshot>;downloadCascadedModel(id:CascadedModelId):Promise<CascadedModelsSnapshot>;cancelCascadedModelDownload(id:CascadedModelId):Promise<CascadedModelsSnapshot>;deleteCascadedModel(id:CascadedModelId):Promise<CascadedModelsSnapshot>;subscribeCascadedModels(listener:(snapshot:CascadedModelsSnapshot)=>void):()=>void;cascadedStageState():CascadedStageState;subscribeCascadedStageState(listener:(state:CascadedStageState)=>void):()=>void;configure(value:string):void;configureVoiceId(value:string):void;clearCredentials():void;preview(options?:{voiceId?:string;sampleText?:string}):Promise<void>;restartSession():Promise<void>;setWakeEnabled(enabled:boolean,options?:{autoStandby?:boolean}):void;snapshot():VoiceState;enqueueNotice(notice:VoiceProactiveNotice):void;setContextNote(note:string,syncActiveSession?:boolean):void;setPluginContext(note:string,syncActiveSession?:boolean):void;setMarketNote(note:string,syncActiveSession?:boolean):void;refreshPluginVoiceTools():void;prepareBroadcast(pluginId:string):Promise<void>;releaseBroadcast(pluginId:string):void;listenUntil(deadlineMs:number,signal:AbortSignal,onTranscript?:(text:string)=>boolean,pluginId?:string):Promise<void>;speak(options:{pluginId?:string;spokenText:string;contextNote?:string;delivery?:"when_idle"|"interrupt";capturePolicy?:"inherit"|"duplex"|"muted_broadcast";verbatim?:boolean;respectQuietHours?:boolean;holdAliveMs?:number;closeToStandbyOnComplete?:boolean;signal?:AbortSignal}):Promise<{readonly completed:boolean;readonly interruptedReason?:string}>;enterStandby():Promise<void>;start(options?:{fromWakeWord?:boolean}):Promise<void>;endSession():void;mute(value:boolean):void;interrupt():void;playDockCue(docked:boolean):void;stopIdleCue():void;stopStandby():void;stop():void;close():void;
 }
 export type TraceContext = {traceId:string;parentSpanId?:string;traceName:string;sessionId?:string};
 export interface UiAction {event_id:string;ui_session_id:string;kind:"tap"|"gesture"|"voice_command";captured_at:string;expires_at:string}
@@ -293,18 +298,25 @@ export interface ScheduleToolFailure {callId:string;toolName:string;stage:string
 export type ScheduleTrigger = {kind:"once";runAt:string}|{kind:"interval";everySeconds:number}|{kind:"cron";expr:string};
 export type ScheduleOrigin = "user"|"agent_inferred";
 export type ScheduleExecutionPolicy = "check_only"|"authorized_action";
+export type SchedulePrecheckRuntime = "python3"|"sh";
+export type SchedulePrecheckOutcome = "matched"|"unmatched"|"error";
+export interface SchedulePrecheck {kind:"script";entry:string;runtime?:SchedulePrecheckRuntime;timeoutSeconds?:number;description?:string}
+export interface SchedulePrecheckRuntimeState {lastCheckedAt?:string;lastTriggeredAt?:string;lastOutcome?:SchedulePrecheckOutcome;lastSummary?:string;consecutiveUnmatched:number;consecutiveErrors:number;lastError?:ScheduleFailure}
+export interface SchedulePrecheckRunMeta {outcome:SchedulePrecheckOutcome;entry:string;runtime:SchedulePrecheckRuntime;durationMs:number;summary?:string;context?:unknown}
+export type SchedulePrecheckResult = {outcome:"matched";entry:string;runtime:SchedulePrecheckRuntime;durationMs:number;summary?:string;context?:unknown}|{outcome:"unmatched";entry:string;runtime:SchedulePrecheckRuntime;durationMs:number;summary?:string}|{outcome:"error";entry:string;runtime:SchedulePrecheckRuntime;durationMs:number;error:ScheduleFailure};
+export interface ScheduleManifestError {ruleId:string;dirPath:string;error:ScheduleFailure}
 export type ScheduleRuleState = "active"|"running"|"paused"|"completed"|"expired"|"cancelled"|"unconfirmed";
 export type ScheduleRunTriggerReason = "scheduled"|"misfire_catchup"|"manual_now";
-export type ScheduleRunStatus = "running"|"succeeded"|"failed"|"awaiting_user"|"result_unconfirmed"|"missed"|"skipped";
+export type ScheduleRunStatus = "running"|"succeeded"|"failed"|"awaiting_user"|"result_unconfirmed"|"missed"|"skipped"|"precheck_unmatched";
 export type ScheduleReportSource = "schedule_report"|"fallback_answer";
 export type ScheduleImportance = "silent"|"notify";
 export interface ScheduleChain {rootRuleId:string;followUpCount:number;maxFollowUps:number}
-export interface ScheduleRule {id:string;title:string;prompt:string;origin:ScheduleOrigin;dedupeKey?:string;trigger:ScheduleTrigger;executionPolicy:ScheduleExecutionPolicy;enabled:boolean;state:ScheduleRuleState;activeRunId?:string;nextRunAt:string|null;lastRunAt?:string;lastRunId?:string;sourceSessionId?:string;sourceTaskId?:string;chain:ScheduleChain;misfireGraceSeconds:number;expiresAt?:string;createdAt:string;updatedAt:string}
-export interface ScheduleRunRecord {id:string;ruleId:string;ruleTitle:string;taskId?:string;sessionId?:string;triggerReason:ScheduleRunTriggerReason;scheduledFor:string;startedAt:string;finishedAt?:string;status:ScheduleRunStatus;sideEffectDispatched:boolean;reportSource?:ScheduleReportSource;importance?:ScheduleImportance;summary?:string;error?:ScheduleFailure;toolFailures?:ScheduleToolFailure[];followUpRuleId?:string}
+export interface ScheduleRule {id:string;title:string;prompt:string;origin:ScheduleOrigin;dedupeKey?:string;trigger:ScheduleTrigger;executionPolicy:ScheduleExecutionPolicy;enabled:boolean;state:ScheduleRuleState;activeRunId?:string;nextRunAt:string|null;lastRunAt?:string;lastRunId?:string;sourceSessionId?:string;sourceTaskId?:string;chain:ScheduleChain;misfireGraceSeconds:number;expiresAt?:string;precheck?:SchedulePrecheck;stopOnMatch?:boolean;precheckState?:SchedulePrecheckRuntimeState;definitionHash?:string;createdAt:string;updatedAt:string}
+export interface ScheduleRunRecord {id:string;ruleId:string;ruleTitle:string;taskId?:string;sessionId?:string;triggerReason:ScheduleRunTriggerReason;scheduledFor:string;startedAt:string;finishedAt?:string;status:ScheduleRunStatus;sideEffectDispatched:boolean;reportSource?:ScheduleReportSource;importance?:ScheduleImportance;summary?:string;error?:ScheduleFailure;toolFailures?:ScheduleToolFailure[];followUpRuleId?:string;precheck?:SchedulePrecheckRunMeta}
 export interface QuietHoursWindow {id:string;label?:string;startMinute:number;endMinute:number;daysOfWeek?:number[];enabled:boolean}
 export interface ScheduleSettings {autoFollowUpEnabled:boolean;maxActiveInferredRules:number;quietHoursEnabled:boolean;quietHours:QuietHoursWindow[]}
-export interface CreateScheduleRuleInput {title:string;prompt:string;origin?:ScheduleOrigin;dedupeKey?:string;trigger:ScheduleTrigger;executionPolicy?:ScheduleExecutionPolicy;enabled?:boolean;sourceSessionId?:string;sourceTaskId?:string;misfireGraceSeconds?:number;maxFollowUps?:number;followUpCount?:number;rootRuleId?:string;expiresAt?:string}
-export interface UpdateScheduleRuleInput {title?:string;prompt?:string;trigger?:ScheduleTrigger;executionPolicy?:ScheduleExecutionPolicy;enabled?:boolean;dedupeKey?:string|null;misfireGraceSeconds?:number;maxFollowUps?:number;expiresAt?:string|null}
+export interface CreateScheduleRuleInput {id?:string;title:string;prompt:string;origin?:ScheduleOrigin;dedupeKey?:string;trigger:ScheduleTrigger;executionPolicy?:ScheduleExecutionPolicy;enabled?:boolean;sourceSessionId?:string;sourceTaskId?:string;misfireGraceSeconds?:number;maxFollowUps?:number;followUpCount?:number;rootRuleId?:string;expiresAt?:string;precheck?:SchedulePrecheck;precheckScript?:string;stopOnMatch?:boolean}
+export interface UpdateScheduleRuleInput {title?:string;prompt?:string;trigger?:ScheduleTrigger;executionPolicy?:ScheduleExecutionPolicy;enabled?:boolean;dedupeKey?:string|null;misfireGraceSeconds?:number;maxFollowUps?:number;expiresAt?:string|null;precheck?:SchedulePrecheck|null;precheckScript?:string;stopOnMatch?:boolean}
 export type NativeNotificationPermissionStatus = "granted"|"denied"|"undetermined"|"unavailable";
 export interface NativePermissionStatusResult {notification:NativeNotificationPermissionStatus;exactAlarmAllowed?:boolean;exactAlarmDegraded?:boolean}
 export interface NativeUpcomingAlarm {ruleId:string;title:string;body:string;triggerAtMs:number;silent:boolean}
@@ -318,7 +330,7 @@ export interface NativeScheduleAlarmSyncResult {syncedCount:number;cancelledCoun
 export interface NativeScheduleKeepAliveState {active:boolean;hasRunningCheck:boolean;quotaExhausted:boolean;dailyUsedMs:number;dailyCapMs:number;sessionUsedMs:number;sessionCapMs:number;reason:string}
 export interface RawScheduleNativeEvent {kind:string;ruleId:string;notificationId:string;handle:string;payloadJson:string;occurredAtMs:number}
 export interface NativeScheduleHost {permissionStatus():string;requestPermission():Promise<string>;exactAlarmStatus():NativeScheduleExactAlarmStatus;openExactAlarmSettings():boolean;syncUpcomingAlarms(alarmsJson:string):NativeScheduleAlarmSyncResult;cancelAlarm(ruleId:string):boolean;syncQuietHours(quietSnapshotJson:string):void;postNotification(payloadJson:string):string;setAndroidKeepAlive(active:boolean,hasRunningCheck:boolean,nextTriggerAtMs?:number|null):NativeScheduleKeepAliveState;beginIosBackgroundGrace(label:string):string;endIosBackgroundGrace(handle:string):void;drainEvents():RawScheduleNativeEvent[];setForeground(active:boolean):void;dispose?():void}
-export interface ScheduleSnapshot {rules:ScheduleRule[];recentRuns:ScheduleRunRecord[];settings:ScheduleSettings;isQuietNow:boolean;permissionStatus?:NativePermissionStatusResult}
+export interface ScheduleSnapshot {rules:ScheduleRule[];recentRuns:ScheduleRunRecord[];settings:ScheduleSettings;isQuietNow:boolean;permissionStatus?:NativePermissionStatusResult;loadErrors?:ScheduleManifestError[];schedulesDir?:string}
 export interface ScheduleActivityEvent {kind:"rule_created"|"rule_updated"|"rule_deleted"|"run_started"|"run_settled"|"settings_updated";ruleId?:string;runId?:string}
 export type ScheduleActivityNotification = ScheduleActivityEvent & {rule?:ScheduleRule;run?:ScheduleRunRecord;merged?:boolean;isQuietHours?:boolean;foregroundActive?:boolean;notificationPosted?:boolean;notificationError?:ScheduleFailure};
 export type ScheduleInteractionEvent = {type:"requested";taskId:string;ruleId?:string;ruleTitle?:string;runId?:string;interaction:{id:string;kind:"approval"|"question";details:Record<string,unknown>;expiresAt:string}}|{type:"cleared";taskId:string;interactionId:string;taskState:string};
@@ -330,8 +342,8 @@ export interface ParsedCron {readonly expr:string;readonly minute:ParsedCronFiel
 export function parseCron(expr:string):ParsedCron;
 export function previewCronOccurrences(expr:string,count?:number,after?:Date,options?:{maxYears?:number}):Date[];
 export function isWithinQuietHours(now:Date,settings:Pick<ScheduleSettings,"quietHoursEnabled"|"quietHours">):boolean;
-import type {PluginSnapshot,PluginFailure,PluginEvent,PluginCategory,PluginManifest,PluginDependencyStatus,PluginStagePresentation,ResumableStageView,FaceStagePosture,StageDrawerDetent,PluginVoiceTool,ToolCallBailResult,UserTurnBailResult,AiTurnDraft,DetectedCameraFace,NativeDeviceCameraFrame,NativeDeviceCameraFacesFrame,NativeCroppedPortrait,NativeDeviceCameraPort,VisionBrokerAttachOptions,NativeDeviceMotionSample,NativeDeviceMotionPort,MotionBrokerAttachOptions,BodyCliffState,BodySensorPacket,LanHttpRequest,LanHttpResponse,LanRoomSession,NativeLanRoomInfo,NativeLanHttpRequest,NativeLanRoomPort} from "../runtime/plugins/shared-types.js";
-export type {PluginSnapshot,PluginFailure,PluginEvent,PluginCategory,PluginManifest,PluginDependencyStatus,PluginStagePresentation,ResumableStageView,FaceStagePosture,StageDrawerDetent,PluginVoiceTool,ToolCallBailResult,UserTurnBailResult,AiTurnDraft,DetectedCameraFace,NativeDeviceCameraFrame,NativeDeviceCameraFacesFrame,NativeCroppedPortrait,NativeDeviceCameraPort,VisionBrokerAttachOptions,NativeDeviceMotionSample,NativeDeviceMotionPort,MotionBrokerAttachOptions,BodyCliffState,BodySensorPacket,LanHttpRequest,LanHttpResponse,LanRoomSession,NativeLanRoomInfo,NativeLanHttpRequest,NativeLanRoomPort} from "../runtime/plugins/shared-types.js";
+import type {PluginSnapshot,PluginFailure,PluginEvent,PluginCategory,PluginManifest,PluginDependencyStatus,PluginStagePresentation,ResumableStageView,FaceStagePosture,StageDrawerDetent,PluginVoiceTool,PluginWebSocketConnection,ToolCallBailResult,UserTurnBailResult,AiTurnDraft,DetectedCameraFace,NativeDeviceCameraFrame,NativeDeviceCameraFacesFrame,NativeCroppedPortrait,NativeDeviceCameraPort,VisionBrokerAttachOptions,NativeDeviceMotionSample,NativeDeviceMotionPort,MotionBrokerAttachOptions,BodyCliffState,BodySensorPacket,LanHttpRequest,LanHttpResponse,LanRoomSession,NativeLanRoomInfo,NativeLanHttpRequest,NativeLanRoomPort} from "../runtime/plugins/shared-types.js";
+export type {PluginSnapshot,PluginFailure,PluginEvent,PluginCategory,PluginManifest,PluginDependencyStatus,PluginStagePresentation,ResumableStageView,FaceStagePosture,StageDrawerDetent,PluginVoiceTool,PluginWebSocketConnection,ToolCallBailResult,UserTurnBailResult,AiTurnDraft,DetectedCameraFace,NativeDeviceCameraFrame,NativeDeviceCameraFacesFrame,NativeCroppedPortrait,NativeDeviceCameraPort,VisionBrokerAttachOptions,NativeDeviceMotionSample,NativeDeviceMotionPort,MotionBrokerAttachOptions,BodyCliffState,BodySensorPacket,LanHttpRequest,LanHttpResponse,LanRoomSession,NativeLanRoomInfo,NativeLanHttpRequest,NativeLanRoomPort} from "../runtime/plugins/shared-types.js";
 export interface NativeAgentModels {
  configuration():{baseUrl:string;model:string;hasKey:boolean};
  configureLegacy(input:{baseUrl:string;model:string;apiKey:string}):Promise<void>;
@@ -350,8 +362,11 @@ export interface NativeAgentHistory {
  subscribe(listener:(historyChanged:boolean)=>void):()=>void;
 }
 export interface NativeAgentRuntime {
+ taskToolInventory(isForegroundTask:boolean):ToolInventory;
  readonly models:NativeAgentModels;
  readonly history:NativeAgentHistory;
+ defaultApprovalMode():"ask"|"local_auto"|"yolo";
+ setDefaultApprovalMode(mode:"ask"|"local_auto"|"yolo"):void;
  newConversation(action:UiAction):void;
  activeConversationId():string;
  adoptConversationSession(sessionId:string,action:UiAction):{conversationId:string};
@@ -364,6 +379,9 @@ export interface NativeAgentRuntime {
  cancelForeground():Promise<{state:string;runtimeExited:boolean;confirmed:boolean}>;
 }
 export interface NativeScheduleRuntime {
+ readonly schedulesDir:string|undefined;
+ syncFromDisk():{synced:number;removed:number;errors:ScheduleManifestError[]};
+ testPrecheck(input:{ruleId?:string;precheck?:SchedulePrecheck;precheckScript?:string;title?:string;signal?:AbortSignal}):Promise<SchedulePrecheckResult>;
  attachNative(hostOrPort:NativeScheduleHost|NativeSchedulePort|null,options?:{foregroundActive?:boolean}):Promise<void>;
  setForegroundActive(active:boolean):Promise<void>;
  handleNativeEvents(events?:readonly NativeScheduleEvent[]):Promise<{tappedRule?:ScheduleRule;tappedRun?:ScheduleRunRecord}>;
@@ -433,6 +451,9 @@ export interface NativeBodyRuntime {
  readPowerStatus():Promise<BodyStatusSnapshot>;
 }
 export interface NativePluginController {
+ readonly watchesDevelopmentPackages:boolean;
+ refreshCatalog():Promise<void>;
+ changePackage(id:string,operation:"install"|"uninstall",action:UiAction):Promise<void>;
  snapshots():PluginSnapshot[];
  startStartupPlugins():Promise<void>;
  activeStagePresentation():{pluginId:string;revision:number;presentation:PluginStagePresentation}|null;
@@ -449,7 +470,9 @@ export interface NativePluginController {
  setDeviceMotionForegroundActive(active:boolean):void;
  attachNativeLanRoom(port:NativeLanRoomPort|null):void;
  setLanRoomForegroundActive(active:boolean):void;
- setAiBridge(bridge:{speak?:(options:{pluginId:string;spokenText:string;contextNote?:string;delivery:"when_idle"|"interrupt";capturePolicy?:"inherit"|"duplex"|"muted_broadcast";verbatim?:boolean;holdAliveMs?:number;closeToStandbyOnComplete?:boolean;signal?:AbortSignal})=>Promise<{readonly completed:boolean;readonly interruptedReason?:string}>;listenUntil?:(deadlineMs:number,signal:AbortSignal)=>Promise<void>;runBackgroundTask?:(options:{pluginId:string;prompt:string})=>Promise<{readonly taskId:string;readonly answer:string}>;onVoiceContextUpdated?:(summaryPrompt:string)=>void;onVoiceToolsUpdated?:()=>void}):void;
+ attachNativeSystemCalendar(port:import("../runtime/plugins/shared-types.js").NativeSystemCalendarPort|null):void;
+ attachNativeSystemCalendarHost(host:import("../runtime/system-calendar.js").NativeSystemCalendarHost|null):void;
+ setAiBridge(bridge:{speak?:(options:{pluginId:string;spokenText:string;contextNote?:string;delivery:"when_idle"|"interrupt";capturePolicy?:"inherit"|"duplex"|"muted_broadcast";verbatim?:boolean;respectQuietHours?:boolean;holdAliveMs?:number;closeToStandbyOnComplete?:boolean;signal?:AbortSignal})=>Promise<{readonly completed:boolean;readonly interruptedReason?:string}>;prepareBroadcast?:(pluginId:string)=>Promise<void>;releaseBroadcast?:(pluginId:string)=>void;listenUntil?:(deadlineMs:number,signal:AbortSignal,onTranscript?:(text:string)=>boolean,pluginId?:string)=>Promise<void>;isQuietHoursNow?:()=>boolean;runBackgroundTask?:(options:{pluginId:string;prompt:string})=>Promise<{readonly taskId?:string;readonly sessionId?:string;readonly answer:string}>;onVoiceContextUpdated?:(summaryPrompt:string)=>void;onVoiceToolsUpdated?:()=>void}):void;
  ambientVoiceContext():string;
  voiceTools():readonly PluginVoiceTool[];
  evaluateVoiceToolCall(call:{toolName:string;arguments:Record<string,unknown>}):Promise<(Exclude<ToolCallBailResult,undefined>&{readonly pluginId:string})|undefined>;
@@ -471,6 +494,7 @@ export interface NativeGitHubCredentials {
  clear(action:UiAction):GitHubCredentialStatus;
 }
 export interface NativeRuntime {
+ readonly decision: Pick<import("../runtime/decision.js").DecisionModels,"snapshot"|"save">;
  readonly uiSessionId:string;
  readonly tracer:{start(name:string,type:"span"|"agent"|"generation"|"tool",context?:TraceContext,attributes?:Record<string,unknown>):{end(attributes?:Record<string,unknown>):void}};
  readonly agent:NativeAgentRuntime;
@@ -502,7 +526,7 @@ export class RobotFaceController {
 }
 export function verifyEd25519Signature(message:Uint8Array,signature:Uint8Array,publicKey32:Uint8Array):boolean;
 export function verifyNshPackage(rawArchive:string|Uint8Array|{readonly format:"nshpkg-v1";readonly manifest:PluginManifest;readonly runtimeEntry:string;readonly uiEntry?:string;readonly sha256:string;readonly keyId:string;readonly signature:string},options:{readonly trustedKeys:Readonly<Record<string,string|Uint8Array>>;readonly hostApiVersion?:number}):{readonly manifest:PluginManifest;readonly runtimeEntry:string;readonly uiEntry?:string;readonly sha256:string;readonly keyId:string};
-export function openRuntime(host:{request(raw:string):string;begin(kind:string,raw:string):string;wait(ticket:string):Promise<string>;close():void},vault:{get(key:string):string;set(key:string,value:string):void;remove(key:string):void},options?:{connect?:(url:string,options:{headers:Record<string,string>})=>Promise<{read():Promise<string|Uint8Array|null>;write(value:string|Uint8Array):Promise<void>;close():Promise<void>}>}):Promise<NativeRuntime>;
+export function openRuntime(host:{hasDevelopmentPlugins?():boolean;developmentPluginCatalog?():Promise<string>;stageDevelopmentPlugin?(digest:string,tool:boolean):Promise<void>;request(raw:string):string;begin(kind:string,raw:string):string;wait(ticket:string):Promise<string>;close():void},vault:{get(key:string):string;set(key:string,value:string):void;remove(key:string):void},options?:{preparePluginUi?:(id:string,factory?:(translations:object)=>{readonly pluginId:string})=>()=>void;connect?:(url:string,options?:{headers?:Record<string,string>})=>Promise<PluginWebSocketConnection>}):Promise<NativeRuntime>;
 `,
   );
   if (compiler) await compiler.watch();

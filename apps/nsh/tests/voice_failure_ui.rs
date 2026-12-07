@@ -21,24 +21,27 @@ function Probe() {{
     packs: [], download: {{ active: false, packId: "", stage: "idle", downloadedBytes: 0, totalBytes: 0, errorCode: "", errorReason: "" }},
     model: {{ loaded: false, packId: "", family: "", sampleRate: 0, numSpeakers: 0, speaking: false }},
     lastFirstChunkMs: null, lastSynthMs: null, lastRtf: null, error: null }});
-  const localAsr = signal({{ supported: false, storageDir: "",
-    pack: {{ id: "sense-voice-int8", installed: false, complete: false, missingFiles: [], bytesOnDisk: 0 }},
-    download: {{ active: false, packId: "", stage: "", downloadedBytes: 0, totalBytes: 0, errorCode: "", errorReason: "" }},
-    model: {{ loaded: false, vadReady: false, recognizing: false, packId: "" }},
-    lastLang: "", lastDurationMs: null, lastDecodeMs: null, lastRtf: null, error: null }});
-  const store = {{ voiceState: state, localTtsState: localTts, localAsrState: localAsr,
+  const cascadedConfig = signal({{ asrMode: "local", cloudAsrBaseUrl: "", hasCloudAsrApiKey: false, cloudAsrModel: "",
+    llmOverride: null, ttsSource: "auto", ttsVoiceId: "", ttsCustomBaseUrl: "", hasTtsCustomApiKey: false,
+    ttsCustomModel: "", pausePreset: "balanced", streamingSubtitleEnabled: false }});
+  const cascadedModels = signal(null);
+  const cascadedStage = signal({{ activity: "idle", ducking: false, interrupted: false }});
+  const store = {{ voiceState: state, localTtsState: localTts, cascadedConfig, cascadedModels, cascadedStage,
     llm: () => ({{ brands: [], active: null, custom: {{ api: "openai-completions", baseUrl: "", modelId: "" }} }}),
     openSpace: () => {{}}, voiceProviderLabel: () => "MOSS-Live",
     voiceProviderId: () => "moss", voiceConfigured: () => true,
     isVoiceProviderConfigured: () => true, voiceId: () => "", voiceKeyHint: () => "••••1234",
     voiceAudioLevel: () => 0, ready: () => true, notify: () => {{}},
+    selectVoiceProvider: () => {{}}, updateCascadedConfig: () => {{}},
+    refreshCascadedModels: async () => null, downloadCascadedModel: async () => {{}},
+    cancelCascadedModelDownload: async () => {{}}, deleteCascadedModel: async () => {{}},
+    configureVoice: () => {{}}, clearVoiceCredentials: () => {{}}, configureVoiceId: () => {{}},
     startVoice: async () => {{}}, previewVoice: async () => {{}}, stopVoice: () => {{}},
+    retryVoiceWake: async () => {{}}, muteVoice: () => {{}}, interruptVoice: () => {{}},
     setWakeEnabled: () => {{}}, configureLocalTts: () => {{}}, previewLocalTts: async () => {{}},
     stopLocalTts: () => {{}}, refreshLocalTts: () => {{}}, installLocalTtsPack: async () => {{}},
     removeLocalTtsPack: async () => {{}}, cancelLocalTtsDownload: () => {{}},
-    unloadLocalTtsModel: async () => {{}}, refreshLocalAsr: () => {{}},
-    installLocalAsrPack: async () => {{}}, cancelLocalAsrDownload: () => {{}},
-    removeLocalAsrPack: async () => {{}}, unloadLocalAsrModel: async () => {{}} }};
+    unloadLocalTtsModel: async () => {{}} }};
   return <View class="flex-1">
     <Button testID="permission" class="min-h-10" onPress={{() => state.set({{ ...state(), phase: "permission", error: "请允许麦克风权限" }})}}><Text>Permission</Text></Button>
     <VoiceSpaceView store={{store as any}} />

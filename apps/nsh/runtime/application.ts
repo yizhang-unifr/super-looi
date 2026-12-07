@@ -14,6 +14,7 @@ import { deviceControlInstructions } from "./device-control-instructions.js";
 import { HomeController } from "./home-controller.js";
 import { PluginController } from "./plugins/controller.js";
 import { uint8ArrayToBase64 } from "./plugins/embodied-drivers.js";
+import type { PluginWebSocketConnector } from "./plugins/host.js";
 import { ScheduleRuntime } from "./schedule.js";
 import {
   createArxivSearchTool,
@@ -28,6 +29,8 @@ import {
   type GitHubCredentials,
   type OpenUrlResult,
 } from "./tools/index.js";
+import { DecisionModels } from "./decision.js";
+import { extractPluginFailure } from "./plugins/errors.js";
 import type { Vault } from "./vault.js";
 import { directVoiceToolName } from "./voice-tool-history.js";
 import {
@@ -39,7 +42,8 @@ import {
 const AGENT_SYSTEM_PROMPT =
   deviceControlInstructions +
   "\n家居查询使用 list_home_devices；仅在用户要求控制时，再用返回的 entity_id 和 connectionId 调用 control_home_device。不要先检查底座状态。工具未提供时，说明当前未启用对应能力。" +
-  "\nPR 与云端任务只读查询：使用 github_pr_status 查询 GitHub PR 状态、checks 与 reviews；使用 codex_cloud_status 查询 Codex 云端任务状态。需要定时或延后无打扰复查同一 PR/任务时，调用 manage_schedule（origin 设为 \"agent_inferred\"，executionPolicy 设为 \"check_only\"，使用唯一 dedupeKey，prompt 必须自包含完整 owner/repo/pullNumber 或 taskId 等标识）。";
+  "\nPR 与云端任务只读查询：使用 github_pr_status 查询 GitHub PR 状态、checks 与 reviews；Codex 插件提供 codex_cloud_status 时，可查询 Codex 云端任务状态。需要自动跟踪或延后无打扰复查同一 PR/任务时，调用 manage_schedule（origin 设为 \"agent_inferred\"，executionPolicy 设为 \"check_only\"，使用唯一 dedupeKey，prompt 必须自包含完整 owner/repo/pullNumber 或 taskId 等标识）。" +
+  "\n自动化任务（原定时规则）以声明式文件夹保存在 /workspace/schedules/<id>/（含 rule.json、prompt.md、可选 precheck.py/precheck.sh 与 state.json）。当创建需要轮询监控网页、接口、文件或外部状态变化的自动化任务时，创建时应先写好确定性的 precheck 脚本（推荐 Python 3）并通过干跑验证，避免无效触发唤醒大模型；配置 precheck 时务必同时填写简明、面向用户的 precheckDescription（说明“满足什么条件时触发”），因为底层脚本路径与代码仅用于 AI 自动执行，不会展示给用户。";
 
 /** Composition root for the mobile runtime; owns shared resources and domain sub-facades. */
 export class MobileRuntime {
@@ -60,6 +64,7 @@ export class MobileRuntime {
   readonly home: HomeController;
   readonly body: BodyRuntime;
   readonly plugins: PluginController;
+  readonly decision: DecisionModels;
   readonly github: GitHubCredentials;
   onMarketNote?: (text: string) => void;
   private readonly yahooStream: YahooStream;
@@ -70,11 +75,15 @@ export class MobileRuntime {
   constructor(
     private readonly vault: Vault,
     private readonly releaseHost: () => void,
-    options: { connect?: YahooStreamConnect } = {},
+    options: {
+      developmentPackages?: import("./plugins/distribution.js").DevelopmentPackages;
+      connect?: PluginWebSocketConnector;
+      preparePluginUi?: import("./plugins/distribution.js").PluginUiLoader;
+    } = {},
   ) {
     try {
       this.yahooStream = new YahooStream({
-        connect: options.connect,
+        connect: options.connect as YahooStreamConnect | undefined,
         onMarketNote: (line) => {
           this.onMarketNote?.(line);
         },
@@ -105,13 +114,40 @@ export class MobileRuntime {
         },
       });
 
+      this.decision = new DecisionModels(vault);
       this.plugins = new PluginController({
+        decide: async (pluginId, request) => {
+          const span = this.tracer.start(`plugin.${pluginId}.ai_decide`, "generation");
+          try {
+            const result = await this.decision.decide(request);
+            span.end({ "langfuse.observation.metadata.model": result.model });
+            return result;
+          } catch (error) {
+            const failure = extractPluginFailure(error, "decision.request");
+            span.end({
+              "langfuse.observation.level": "ERROR",
+              "langfuse.observation.status_message": failure.reason,
+              "langfuse.observation.metadata.stage": failure.stage,
+              "langfuse.observation.metadata.code": failure.code,
+            });
+            throw error;
+          }
+        },
+
         database: this.database,
+        vault,
         body: this.body,
         tracer: this.tracer,
         traceContext: () => this.agent?.activeForegroundTraceContext("codex"),
-        runBackgroundTask: ({ pluginId, prompt }) =>
-          this.agent.runPluginBackgroundTask(pluginId, prompt),
+        connectWebSocket: options?.connect,
+        preparePluginUi: options?.preparePluginUi,
+        developmentPackages: options?.developmentPackages,
+        isQuietHoursNow: () => this.schedule?.isQuietHoursNow() ?? false,
+        getDefaultApprovalMode: () => this.agent?.defaultApprovalMode() ?? "ask",
+        completePluginLlm: ({ pluginId, request }) =>
+          this.agent.completePluginLlm(pluginId, request),
+        runBackgroundTask: ({ pluginId, prompt, options: taskOptions }) =>
+          this.agent.runPluginBackgroundTask(pluginId, prompt, taskOptions),
         assertUiAction: (action) => this.assertUiAction(action),
         isClosed: () => this.closed,
       });
@@ -126,6 +162,7 @@ export class MobileRuntime {
 
       this.schedule = new ScheduleRuntime({
         store: this.storage,
+        schedulesDir: "/workspace/schedules",
         getExecutor: () => this.agent?.currentExecutor(),
         getModelStreamConfig: () => this.agent?.models.resolveStreamConfig(),
         tracer: this.tracer,
@@ -193,6 +230,7 @@ export class MobileRuntime {
         beforeToolCall: (call) =>
           this.plugins.ai.evaluateToolCall({
             channel: "task",
+            sessionId: call.sessionId,
             toolName: call.toolName,
             approvalMode: call.approvalMode,
             arguments: call.arguments,
@@ -224,6 +262,7 @@ export class MobileRuntime {
             void this.schedule.reconcileDueRules().catch(() => {});
           }
         },
+        onShellExit: (command, code, stderr) => this.plugins.reportGuestCommand(command, code, this.redactSecrets(stderr)),
         onTaskPersisted: (task) => this.schedule.handlePersistedTask(task),
         onForegroundTurnSucceeded: (input) =>
           this.schedule.observeForegroundTurn(input),
@@ -285,6 +324,9 @@ export class MobileRuntime {
     let scrubbed = text;
     try {
       for (const secret of this.agent.models.secretValues()) {
+        scrubbed = scrubbed.replaceAll(secret, "[redacted]");
+      }
+      for (const secret of this.plugins?.secretValues() ?? []) {
         scrubbed = scrubbed.replaceAll(secret, "[redacted]");
       }
       for (const slot of ["home", "voice"]) {

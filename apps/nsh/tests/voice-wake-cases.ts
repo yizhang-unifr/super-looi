@@ -76,7 +76,7 @@ export async function verifyWakeRuntime() {
     check(voice.snapshot().phase === "connecting" && first.writes[0]?.type === "session.create", "wake did not initiate Realtime");
     first.push({ type: "session.created" });
     await wait(35);
-    check(voice.snapshot().phase === "listening" && starts === 1 && cues === 1, "ready cue restarted microphone or missed listening");
+    check(voice.snapshot().phase === "listening" && starts === 1 && cues === 0, "wake should enter listening silently on the existing microphone stream");
     first.push({ type: "conversation.item.input_audio_transcription.started" });
     await wait(25);
     check(!first.writes.some((item) => item.type === "response.cancel"), "user speech cancelled an idle response");
@@ -156,8 +156,8 @@ export async function verifyWakeRuntime() {
     await wait(35);
     recovered.push(null);
     await wait(45);
-    check(voice.snapshot().phase === "standby" && !voice.snapshot().error &&
-      starts === initialStarts + 1, "a network failure did not reuse healthy audio for standby");
+    check(voice.snapshot().phase === "standby" && voice.snapshot().error.includes("websocket.read") &&
+      voice.snapshot().error.includes("WS_1006") && starts === initialStarts + 1, "a network failure did not reuse healthy audio for standby");
 
     state = "error";
     audioError = "AUDIOFOCUS_LOSS_TRANSIENT";

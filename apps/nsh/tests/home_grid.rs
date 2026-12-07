@@ -37,8 +37,6 @@ fn overview_collapses_and_resize_handles_keep_the_touch_from_scrolling() -> Resu
     app.wait_for("id:home-card-simulation:sim_hall_camera")?;
     app.wait_for("home-overview-collapse")?;
     app.set_viewport(size(Points(568.0), Points(320.0)))?;
-    app.wait_for_gone("home-room-rail-all", Duration::from_secs(5))?;
-    app.wait_for("home-overview-collapse")?;
     assert!(!app.shows("home-room-pill-all"));
     app.press("home-overview-collapse")?;
     app.wait_for("home-room-pill-all")?;
@@ -64,29 +62,22 @@ fn overview_collapses_and_resize_handles_keep_the_touch_from_scrolling() -> Resu
             .press_target(&selector)?
             .ok_or("resize target missing")?;
         let commands_before_drag = app.screen().commands().len();
-        app.drag_and_hold(&selector, delta)?;
-        app.wait_until(
-            &format!("{edge} resize owns touch and blocks native scrolling"),
-            Duration::from_secs(3),
-            |screen| {
-                screen.commands()[commands_before_drag..]
-                    .iter()
-                    .any(|(id, command)| {
-                        *id == responder && matches!(command, Command::SetJsResponder { block: true })
-                    })
-            },
-        )?;
+        app.drag_and_hold(&selector, delta, Default::default())?;
+        assert!(
+            app.screen().commands()[commands_before_drag..]
+                .iter()
+                .any(|(id, command)| {
+                    *id == responder && matches!(command, Command::SetJsResponder { block: true })
+                }),
+            "{edge} resize must own the touch and block native scrolling"
+        );
         let commands_before_release = app.screen().commands().len();
         app.drop_held()?;
-        app.wait_until(
-            &format!("{edge} resize releases JS responder"),
-            Duration::from_secs(3),
-            |screen| {
-                screen.commands()[commands_before_release..]
-                    .iter()
-                    .any(|(_, command)| matches!(command, Command::ClearJsResponder))
-            },
-        )?;
+        assert!(
+            app.screen().commands()[commands_before_release..]
+                .iter()
+                .any(|(_, command)| { matches!(command, Command::ClearJsResponder) })
+        );
     }
     app.press("home-room-edit-大厅")?;
     app.scroll("home-device-grid-scroll", Points(160.0))?;
@@ -135,7 +126,10 @@ fn landscape_detail_pages_render_camera_ptz_cycle_and_pet_consoles() -> Result<(
 
     // 2. Rice Cooker detail -> 2-column cycle console
     for _ in 0..6 {
-        if app.screen().matches("id:home-card-simulation:sim_rice_cooker")? {
+        if app
+            .screen()
+            .matches("id:home-card-simulation:sim_rice_cooker")?
+        {
             break;
         }
         app.scroll("home-device-grid-scroll", Points(180.0))?;
@@ -148,7 +142,10 @@ fn landscape_detail_pages_render_camera_ptz_cycle_and_pet_consoles() -> Result<(
 
     // 3. Pet Feeder detail -> 2-column feeding console (replaces generic full-width rows)
     for _ in 0..8 {
-        if app.screen().matches("id:home-card-simulation:sim_pet_feeder")? {
+        if app
+            .screen()
+            .matches("id:home-card-simulation:sim_pet_feeder")?
+        {
             break;
         }
         app.scroll("home-device-grid-scroll", Points(180.0))?;

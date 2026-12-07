@@ -1,5 +1,6 @@
 //! AVAudioEngine ownership stays in the app crate, independent of the NSH host.
-use super::{SharedAudio, pcm};
+use super::aec::{AecEngine, AecMode, AecTelemetry, AntiAliasedResampler};
+use super::{CascadedAudioEvent, SharedAudio, pcm};
 use crate::application_lifecycle;
 use block2::RcBlock;
 use objc2::{
@@ -9,6 +10,7 @@ use objc2::{
 };
 use objc2_foundation::NSString;
 use std::{
+    ffi::{CStr, CString, c_char, c_void},
     ptr,
     sync::{
         Arc, Mutex,
@@ -16,6 +18,23 @@ use std::{
     },
     thread::JoinHandle,
 };
+
+unsafe extern "C" {
+    fn looi_player_set_gain(player_ptr: *const c_void, target_gain: f32, ramp_ms: u32);
+    fn looi_system_tts_create(
+        ctx: *mut c_void,
+        on_progress: unsafe extern "C" fn(*mut c_void, *const c_char, u32, u32),
+        on_done: unsafe extern "C" fn(*mut c_void, *const c_char, u8),
+    ) -> *mut c_void;
+    fn looi_system_tts_speak(
+        handle: *mut c_void,
+        uid: *const c_char,
+        text: *const c_char,
+        lang: *const c_char,
+    ) -> i32;
+    fn looi_system_tts_stop(handle: *mut c_void);
+    fn looi_system_tts_destroy(handle: *mut c_void);
+}
 
 static SESSION_RESTORE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
@@ -89,7 +108,11 @@ pub fn request_permission() -> Result<String, String> {
     Ok(permission())
 }
 
+include!("ios_render.rs");
+
 pub struct Audio {
+    telemetry: AecTelemetry,
+    aec: Option<Arc<AecEngine>>,
     shared: SharedAudio,
     engine: Retained<AnyObject>,
     player: Retained<AnyObject>,
@@ -99,13 +122,22 @@ pub struct Audio {
     before_category: Retained<NSString>,
     before_mode: Retained<NSString>,
     before_options: usize,
+    mixer_tap: Option<Retained<AnyObject>>,
     tap_installed: bool,
     interrupted: Arc<AtomicBool>,
     observers: Vec<Retained<AnyObject>>,
 }
 
 impl Audio {
-    pub fn start(shared: SharedAudio, capture: bool) -> Result<Self, String> {
+    pub fn aec_status(&self, _mode: AecMode) -> AecTelemetry {
+        let mut status = self.telemetry.clone();
+        if let Some(aec) = &self.aec {
+            (status.delay_ms, status.erle_db) = aec.metrics();
+        }
+        status
+    }
+
+    pub fn start(shared: SharedAudio, mode: AecMode, capture: bool) -> Result<Self, String> {
         // A new session must not race the previous session's category restore.
         let restoring = SESSION_RESTORE
             .lock()
@@ -132,6 +164,9 @@ impl Audio {
             let format: Option<Retained<AnyObject>> = msg_send![alloc, initStandardFormatWithSampleRate: pcm::PLAYBACK_RATE as f64, channels: 1u32];
             let format = format.ok_or("Cannot create voice PCM format")?;
             let mut audio = Self {
+                telemetry: AecTelemetry::idle(mode),
+                aec: None,
+                mixer_tap: None,
                 shared,
                 engine,
                 player,
@@ -150,13 +185,17 @@ impl Audio {
             } else {
                 "AVAudioSessionCategoryPlayback"
             });
-            let mode = NSString::from_str(if capture {
-                "AVAudioSessionModeVoiceChat"
-            } else {
-                "AVAudioSessionModeSpokenAudio"
-            });
+            let session_mode = NSString::from_str(
+                if capture && matches!(mode, AecMode::Auto | AecMode::System) {
+                    "AVAudioSessionModeVoiceChat"
+                } else if capture {
+                    "AVAudioSessionModeDefault"
+                } else {
+                    "AVAudioSessionModeSpokenAudio"
+                },
+            );
             let mut error: *mut AnyObject = ptr::null_mut();
-            let configured: bool = msg_send![&audio.session, setCategory: &*category, mode: &*mode, options: if capture { 12usize } else { 0usize }, error: &mut error];
+            let configured: bool = msg_send![&audio.session, setCategory: &*category, mode: &*session_mode, options: if capture { 12usize } else { 0usize }, error: &mut error];
             if !configured {
                 return Err(audio_failure("set_category", error.as_ref()));
             }
@@ -167,17 +206,53 @@ impl Audio {
             }
             if capture {
                 let input: Retained<AnyObject> = msg_send![&audio.engine, inputNode];
-                // This also enables processing on the output node. Configure it
-                // while stopped, before connecting nodes or reading their formats.
-                error = ptr::null_mut();
-                let enabled: bool =
-                    msg_send![&input, setVoiceProcessingEnabled: true, error: &mut error];
-                if !enabled {
-                    return Err(audio_failure("enable_voice_processing", error.as_ref()));
+                if matches!(mode, AecMode::Auto | AecMode::System) {
+                    error = ptr::null_mut();
+                    let ok: bool =
+                        msg_send![&input,setVoiceProcessingEnabled:true,error:&mut error];
+                    let enabled: bool = msg_send![&input, isVoiceProcessingEnabled];
+                    let query: bool =
+                        msg_send![&input,respondsToSelector:objc2::sel!(isVoiceProcessingBypassed)];
+                    let bypassed = query && {
+                        let flag: bool = msg_send![&input, isVoiceProcessingBypassed];
+                        flag
+                    };
+                    let t = &mut audio.telemetry;
+                    t.system_available = ok;
+                    t.system_enabled = enabled;
+                    t.bypassed = bypassed;
+                    t.backend = "ios_vpio".into();
+                    t.active = enabled && !bypassed;
+                    if !ok {
+                        t.detail = audio_failure("enable_voice_processing", error.as_ref());
+                    } else if !enabled {
+                        t.detail = "iOS isVoiceProcessingEnabled returned false".into();
+                    }
+                    if mode == AecMode::Auto && !t.active {
+                        if bypassed && ok {
+                            t.detail =
+                                "iOS VoiceProcessingIO bypassed; fell back to Sonora AEC3".into();
+                        }
+                        if !ok || !enabled {
+                            let default_mode = NSString::from_str("AVAudioSessionModeDefault");
+                            error = ptr::null_mut();
+                            let configured: bool =
+                                msg_send![&audio.session,setMode:&*default_mode,error:&mut error];
+                            if !configured {
+                                return Err(format!(
+                                    "{}; {}",
+                                    t.detail,
+                                    audio_failure("fallback_set_mode", error.as_ref())
+                                ));
+                            }
+                        }
+                        t.software();
+                    }
+                } else if mode == AecMode::Software {
+                    audio.telemetry.software();
                 }
-                let enabled: bool = msg_send![&input, isVoiceProcessingEnabled];
-                if !enabled {
-                    return Err("iOS audio enable_voice_processing failed: isVoiceProcessingEnabled is false after a successful request".into());
+                if audio.telemetry.backend == "sonora_aec3" {
+                    audio.aec = Some(Arc::new(AecEngine::new()));
                 }
                 audio.input = Some(input);
             }
@@ -188,15 +263,16 @@ impl Audio {
                 let format: Retained<AnyObject> = msg_send![input, outputFormatForBus: 0usize];
                 // Voice-processing I/O requires matching client formats on both
                 // nodes; the mixer converts the 24 kHz playback into this format.
-                let output: Retained<AnyObject> = msg_send![&audio.engine, outputNode];
-                let _: () =
-                    msg_send![&audio.engine, connect: &*mixer, to: &*output, format: &*format];
+                if audio.telemetry.system_enabled {
+                    let output: Retained<AnyObject> = msg_send![&audio.engine, outputNode];
+                    let _: () =
+                        msg_send![&audio.engine, connect: &*mixer, to: &*output, format: &*format];
+                }
                 let rate: f64 = msg_send![&format, sampleRate];
                 let channels: u32 = msg_send![&format, channelCount];
                 let common_format: usize = msg_send![&format, commonFormat];
                 let interleaved: bool = msg_send![&format, isInterleaved];
-                if rate < 8_000.0
-                    || rate > 192_000.0
+                if !(8_000.0..=192_000.0).contains(&rate)
                     || channels == 0
                     || channels > 8
                     || common_format != 1
@@ -204,8 +280,13 @@ impl Audio {
                 {
                     return Err("Microphone PCM format unavailable".into());
                 }
+                if let Some(aec) = audio.aec.clone() {
+                    install_render_tap(&mixer, &audio.session, aec, audio.shared.clone())?;
+                    audio.mixer_tap = Some(mixer);
+                }
+                let aec = audio.aec.clone();
                 let capture_shared = audio.shared.clone();
-                let converter = std::sync::Mutex::new(pcm::Resampler::new(rate.round() as u32));
+                let converter = Mutex::new(AntiAliasedResampler::new(rate.round() as u32));
                 let tap = RcBlock::new(move |buffer: *mut AnyObject, _time: *mut AnyObject| {
                     let Some(buffer) = buffer.as_ref() else {
                         return;
@@ -228,10 +309,26 @@ impl Audio {
                             *to += from / channels as f32;
                         }
                     }
-                    let mut bytes = Vec::with_capacity(length as usize * 4);
-                    if let Ok(mut converter) = converter.lock() {
-                        converter.push(&mono, &mut bytes);
+                    let mut raw = Vec::with_capacity(length as usize);
+                    {
+                        let mut resampler = converter.lock().unwrap_or_else(|e| e.into_inner());
+                        for sample in mono {
+                            raw.extend(resampler.push(sample).map(pcm::quantize_sample));
+                        }
                     }
+                    let mut clean = Vec::new();
+                    let pcm = if let Some(aec) = &aec {
+                        if let Err(e) = aec.process_capture_16k_i16(&raw, &mut clean) {
+                            if let Ok(mut state) = capture_shared.lock() {
+                                state.fail("AEC_PROCESS", &e);
+                            }
+                            return;
+                        }
+                        clean
+                    } else {
+                        raw
+                    };
+                    let bytes: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
                     if let Ok(mut state) = capture_shared.lock() {
                         state.captured(&bytes);
                     }
@@ -306,8 +403,20 @@ impl Audio {
         }
         unsafe {
             let _: () = msg_send![&self.player, stop];
+            if let Some(aec) = &self.aec {
+                aec.reset_render();
+            }
             let _: () = msg_send![&self.player, play];
         }
+    }
+
+    pub fn set_playback_gain(&mut self, gain_linear: f64, ramp_ms: u32) -> Result<(), String> {
+        if self.interrupted.load(Ordering::Acquire) {
+            return Err("audio.duck:ERR_INTERRUPTED:Voice audio was interrupted".into());
+        }
+        let player_ptr: *const AnyObject = Retained::as_ptr(&self.player);
+        unsafe { looi_player_set_gain(player_ptr.cast(), gain_linear as f32, ramp_ms) };
+        Ok(())
     }
 
     pub fn refresh(&mut self) {
@@ -337,89 +446,6 @@ impl Audio {
             .unwrap_or_else(|| "unavailable".into())
         }
     }
-
-    fn observe_interruptions(&mut self) -> Result<(), String> {
-        unsafe {
-            let center: Retained<AnyObject> =
-                msg_send![class(c"NSNotificationCenter")?, defaultCenter];
-            for name in [
-                UIApplicationWillResignActiveNotification,
-                UIApplicationDidEnterBackgroundNotification,
-                AVAudioSessionInterruptionNotification,
-                AVAudioSessionRouteChangeNotification,
-                AVAudioEngineConfigurationChangeNotification,
-            ] {
-                let name = name
-                    .as_ref()
-                    .ok_or("Native audio notification unavailable")?;
-                let shared = self.shared.clone();
-                let notification_name = name.to_string();
-                let interrupted = self.interrupted.clone();
-                let engine = self.engine.clone();
-                let player = self.player.clone();
-                let session = self.session.clone();
-                let block = RcBlock::new(move |_notification: *mut AnyObject| {
-                    // A one-way latch rejects resumption even when the route or
-                    // application becomes active again. This is native-only:
-                    // suspended JavaScript cannot keep the microphone running.
-                    if interrupted.swap(true, Ordering::AcqRel) {
-                        return;
-                    }
-                    if let Ok(mut state) = shared.lock() {
-                        state.error = format!("iOS audio interrupted: {notification_name}");
-                        state.capture.clear();
-                        state.partial.clear();
-                        state.clear_playback();
-                    }
-                    let _: () = msg_send![&engine, stop];
-                    let _: () = msg_send![&player, stop];
-                    let mut error: *mut AnyObject = ptr::null_mut();
-                    let _: bool = msg_send![&session, setActive: false, withOptions: 1usize, error: &mut error];
-                });
-                // nil queue delivers synchronously on the native notification
-                // posting thread. No JavaScript or NSH callbacks are involved.
-                let observer: Retained<AnyObject> = msg_send![&center, addObserverForName: name, object: ptr::null::<AnyObject>(), queue: ptr::null::<AnyObject>(), usingBlock: &*block];
-                self.observers.push(observer);
-            }
-        }
-        Ok(())
-    }
 }
-
-impl Drop for Audio {
-    fn drop(&mut self) {
-        unsafe {
-            self.interrupted.store(true, Ordering::Release);
-            if let Ok(center_class) = class(c"NSNotificationCenter") {
-                let center: Retained<AnyObject> = msg_send![center_class, defaultCenter];
-                for observer in self.observers.drain(..) {
-                    let _: () = msg_send![&center, removeObserver: &*observer];
-                }
-            }
-            let _: () = msg_send![&self.player, stop];
-            let _: () = msg_send![&self.engine, stop];
-            if self.tap_installed {
-                if let Some(input) = &self.input {
-                    let _: () = msg_send![input, removeTapOnBus: 0usize];
-                }
-            }
-            let category = self.before_category.to_string();
-            let mode = self.before_mode.to_string();
-            let options = self.before_options;
-            // Recording is already stopped. Only the blocking system-session
-            // deactivation and restore remain; no Objective-C object crosses threads.
-            let restoring = std::thread::spawn(move || {
-                objc2::rc::autoreleasepool(|_| {
-                    if let Ok(session) = session() {
-                        let category = NSString::from_str(&category);
-                        let mode = NSString::from_str(&mode);
-                        let mut error: *mut AnyObject = ptr::null_mut();
-                        let _: bool = msg_send![&session, setActive: false, withOptions: 1usize, error: &mut error];
-                        let _: bool = msg_send![&session, setCategory: &*category, mode: &*mode, options: options, error: &mut error];
-                    }
-                });
-            });
-            *SESSION_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(restoring);
-        }
-    }
-}
+include!("ios_lifecycle.rs");
+include!("ios_tts.rs");

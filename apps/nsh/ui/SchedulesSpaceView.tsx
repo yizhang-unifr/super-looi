@@ -6,6 +6,7 @@ import {
   previewCronOccurrences,
   type QuietHoursWindow,
   type ScheduleFailure,
+  type SchedulePrecheck,
   type ScheduleRule,
   type ScheduleRunRecord,
   type ScheduleTrigger,
@@ -100,6 +101,9 @@ function formatTriggerSummary(trigger: ScheduleTrigger): string {
 
 function formatFailureLine(err: ScheduleFailure): string {
   const codePart = err.code !== undefined ? ` code=${String(err.code)}` : "";
+  if (err.stage.startsWith("schedule.precheck")) {
+    return `[stage=${err.stage}${codePart}] ${t("schedulePrecheckErrorUserText")}`;
+  }
   return `[stage=${err.stage}${codePart}] ${err.reason}`;
 }
 
@@ -182,6 +186,8 @@ function runStatusLabel(status: ScheduleRunRecord["status"]): string {
       return t("scheduleRunMissed");
     case "skipped":
       return t("scheduleRunSkipped");
+    case "precheck_unmatched":
+      return t("scheduleRunPrecheckUnmatched");
   }
 }
 
@@ -331,7 +337,7 @@ export function SchedulesContextBar(props: {
   );
 }
 
-/** Schedules & Quiet Hours workspace implementing Layer 4 rules, runs, quiet windows, and GitHub PAT settings. */
+/** Schedules & Quiet Hours workspace implementing Layer 4 rules, runs, and quiet windows. */
 export function SchedulesSpaceView(props: {
   store: ReturnType<typeof createAppStore>;
   createRuleNonce: () => number;
@@ -372,8 +378,11 @@ export function SchedulesSpaceView(props: {
   const ruleDialogOpen = signal(false);
   const editingRuleId = signal<string | null>(null);
   const editingRuleOrigin = signal<"user" | "agent_inferred">("user");
+  const editingRulePrecheck = signal<SchedulePrecheck | null>(null);
+  const editingInitialTrigger = signal<ScheduleTrigger | null>(null);
   const dialogTitle = signal("");
   const dialogPrompt = signal("");
+  const dialogPrecheckDesc = signal("");
   const dialogTriggerKind = signal<TriggerKindOption>("interval");
   const dialogOnceDatetime = signal("");
   const dialogIntervalMin = signal("15");
@@ -385,8 +394,11 @@ export function SchedulesSpaceView(props: {
   const openCreateRuleDialog = () => {
     editingRuleId.set(null);
     editingRuleOrigin.set("user");
+    editingRulePrecheck.set(null);
+    editingInitialTrigger.set(null);
     dialogTitle.set("");
     dialogPrompt.set("");
+    dialogPrecheckDesc.set("");
     dialogTriggerKind.set("interval");
     dialogOnceDatetime.set(formatLocalDateTime(new Date(Date.now() + 15 * 60_000)));
     dialogIntervalMin.set("15");
@@ -400,8 +412,11 @@ export function SchedulesSpaceView(props: {
   const openEditRuleDialog = (rule: ScheduleRule) => {
     editingRuleId.set(rule.id);
     editingRuleOrigin.set(rule.origin);
+    editingRulePrecheck.set(rule.precheck ?? null);
+    editingInitialTrigger.set(rule.trigger);
     dialogTitle.set(rule.title);
     dialogPrompt.set(rule.prompt);
+    dialogPrecheckDesc.set(rule.precheck?.description ?? "");
     dialogPolicy.set(rule.executionPolicy);
     dialogRuleError.set("");
     if (rule.trigger.kind === "once") {
@@ -500,12 +515,32 @@ export function SchedulesSpaceView(props: {
     try {
       const id = editingRuleId();
       if (id) {
+        const existingPc = editingRulePrecheck();
+        const initialTrigger = editingInitialTrigger();
+        const triggerChanged =
+          !initialTrigger || JSON.stringify(initialTrigger) !== JSON.stringify(trigger);
+        const trimmedPrecheckDesc = dialogPrecheckDesc().trim();
         props.store.updateScheduleRule(id, {
           title,
           prompt,
-          trigger,
+          ...(triggerChanged ? { trigger } : {}),
           ...(editingRuleOrigin() === "user"
             ? { executionPolicy: dialogPolicy() }
+            : {}),
+          ...(existingPc
+            ? {
+                precheck: {
+                  kind: existingPc.kind,
+                  entry: existingPc.entry,
+                  ...(existingPc.runtime ? { runtime: existingPc.runtime } : {}),
+                  ...(existingPc.timeoutSeconds !== undefined
+                    ? { timeoutSeconds: existingPc.timeoutSeconds }
+                    : {}),
+                  ...(trimmedPrecheckDesc
+                    ? { description: trimmedPrecheckDesc }
+                    : {}),
+                },
+              }
             : {}),
         });
       } else {
@@ -608,10 +643,6 @@ export function SchedulesSpaceView(props: {
       quietDialogError.set(extractInlineError(error));
     }
   };
-
-  // --- GitHub PAT local draft (never echoes plaintext back after saving) ---
-  const patDraft = signal("");
-  const patError = signal("");
 
   // React to header action button triggers from SchedulesContextBar
   let lastCreateRuleNonce = 0;
@@ -758,8 +789,18 @@ export function SchedulesSpaceView(props: {
                       class="text-muted-foreground text-xs"
                       style={{ fontVariant: ["tabular-nums"], numberOfLines: 1 }}
                     >
-                      {formatTriggerSummary(rule().trigger)}
+                      {rule().precheck
+                        ? `${formatTriggerSummary(rule().trigger)} · ${t("schedulePrecheckBadge")}`
+                        : formatTriggerSummary(rule().trigger)}
                     </Text>
+                    <If when={Boolean(rule().precheck?.description?.trim())}>
+                      <Text
+                        class="text-subtle-text text-xs"
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {rule().precheck?.description?.trim() ?? ""}
+                      </Text>
+                    </If>
                     <View class="w-full flex-row items-center justify-between gap-2 pt-0.5">
                       <View class="flex-row items-center gap-1.5 shrink-0">
                         <View class={ruleStatusDotClass(rule())} />
@@ -817,8 +858,9 @@ export function SchedulesSpaceView(props: {
           <View class="gap-3.5">
             <If when={!wide()}>
               <View class="flex-row items-center">
-                <ActionButton
-                  compact
+                <IconButton
+                  icon="back"
+                  kind="outline"
                   testID="schedule-back-to-list-btn"
                   label={t("back")}
                   onPress={() => props.store.selectScheduleRule(null)}
@@ -908,8 +950,9 @@ export function SchedulesSpaceView(props: {
                     onPress={() => {}}
                   />
                 </If>
-                <ActionButton
-                  compact
+                <IconButton
+                  icon="pencil"
+                  kind="outline"
                   testID="schedule-edit-rule-btn"
                   label={t("editEllipsis")}
                   onPress={() => {
@@ -917,8 +960,8 @@ export function SchedulesSpaceView(props: {
                     if (rule) openEditRuleDialog(rule);
                   }}
                 />
-                <ActionButton
-                  compact
+                <IconButton
+                  icon="trash"
                   kind="danger"
                   testID="schedule-delete-rule-btn"
                   label={t("delete")}
@@ -996,6 +1039,66 @@ export function SchedulesSpaceView(props: {
                     })}
                   </Text>
                 </If>
+                <If when={Boolean(selectedRule()?.precheck)}>
+                  <View
+                    testID="schedule-precheck-card"
+                    class="rounded-xl border border-border bg-background px-3 py-2.5 gap-1.5"
+                  >
+                    <View class="flex-row items-center justify-between gap-2">
+                      <Text class="text-foreground text-xs font-semibold">
+                        {t("schedulePrecheckConditionTitle")}
+                      </Text>
+                      <If when={Boolean(selectedRule()?.stopOnMatch)}>
+                        <View class="rounded-full bg-secondary px-2 py-0.5 shrink-0">
+                          <Text class="text-secondary-foreground text-xs font-medium">
+                            {t("schedulePrecheckStopOnMatch")}
+                          </Text>
+                        </View>
+                      </If>
+                    </View>
+                    <Text
+                      testID="schedule-precheck-description"
+                      class="text-foreground text-sm"
+                    >
+                      {selectedRule()?.precheck?.description?.trim() ||
+                        t("schedulePrecheckConditionFallback")}
+                    </Text>
+                    <If when={Boolean(selectedRule()?.precheckState)}>
+                      <Text class="text-subtle-text text-xs">
+                        {(() => {
+                          const ps = selectedRule()?.precheckState;
+                          if (!ps) return "";
+                          const parts: string[] = [];
+                          if (ps.lastCheckedAt) {
+                            parts.push(
+                              `${t("schedulePrecheckLastCheck")}: ${formatDate(ps.lastCheckedAt)}`,
+                            );
+                          }
+                          if (ps.consecutiveUnmatched > 0) {
+                            parts.push(
+                              t("schedulePrecheckSilentCount", {
+                                count: ps.consecutiveUnmatched,
+                              }),
+                            );
+                          }
+                          if (ps.consecutiveErrors > 0) {
+                            parts.push(
+                              t("schedulePrecheckErrorCount", {
+                                count: ps.consecutiveErrors,
+                              }),
+                            );
+                          }
+                          if (ps.lastOutcome === "error" || ps.lastError) {
+                            parts.push(t("schedulePrecheckErrorUserText"));
+                          } else if (ps.lastSummary) {
+                            parts.push(ps.lastSummary);
+                          }
+                          return parts.join(" · ");
+                        })()}
+                      </Text>
+                    </If>
+                  </View>
+                </If>
                 <If when={Boolean(selectedRule()?.dedupeKey)}>
                   <Text class="text-subtle-text text-xs">
                     {`${t("scheduleDedupeKeyLabel")}: ${selectedRule()?.dedupeKey ?? ""}`}
@@ -1056,7 +1159,9 @@ export function SchedulesSpaceView(props: {
                       <If when={Boolean(run().summary)}>
                         <View selectable={true}>
                           <Text class="text-foreground text-xs">
-                            {run().summary!}
+                            {run().error?.stage?.startsWith("schedule.precheck")
+                              ? t("schedulePrecheckErrorUserText")
+                              : run().summary!}
                           </Text>
                         </View>
                       </If>
@@ -1234,149 +1339,6 @@ export function SchedulesSpaceView(props: {
             </View>
           </If>
         </View>
-
-        {/* Lightweight GitHub Read-Only PAT Card */}
-        <View
-          testID="github-pat-card"
-          class="rounded-2xl bg-card border border-border p-4 gap-3"
-        >
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <Text class="text-foreground text-sm font-semibold shrink-0">
-              {t("githubPatTitle")}
-            </Text>
-            <View
-              testID="github-pat-status-badge"
-              class={
-                props.store.githubCredential().configured
-                  ? "max-w-full rounded-full bg-verified/15 px-2.5 py-0.5"
-                  : "max-w-full rounded-full bg-muted px-2.5 py-0.5"
-              }
-            >
-              <Text
-                class={
-                  props.store.githubCredential().configured
-                    ? "text-verified text-xs font-medium"
-                    : "text-muted-foreground text-xs"
-                }
-                style={{ numberOfLines: 1 }}
-              >
-                {props.store.githubCredential().configured
-                  ? t("githubPatConfigured", {
-                      hint: props.store.githubCredential().tokenHint ?? "••••",
-                    })
-                  : t("githubPatUnconfigured")}
-              </Text>
-            </View>
-          </View>
-
-          <Text class="text-subtle-text text-xs">{t("githubPatScopeHint")}</Text>
-
-          <TextField
-            compact
-            testID="github-pat-input"
-            label={t("githubPatTitle")}
-            placeholder={t("githubPatPlaceholder")}
-            masked
-            value={patDraft()}
-            onChange={(value) => {
-              patDraft.set(value);
-              if (patError()) patError.set("");
-            }}
-          />
-
-          <If when={Boolean(patError())}>
-            <Text testID="github-pat-error" class="text-destructive text-xs">
-              {patError()}
-            </Text>
-          </If>
-
-          <View class="flex-row flex-wrap items-center gap-2">
-            <ActionButton
-              compact
-              kind="primary"
-              testID="github-pat-save-btn"
-              label={t("githubPatSave")}
-              disabled={!patDraft().trim() || props.store.githubBusy()}
-              onPress={() => {
-                patError.set("");
-                const token = patDraft().trim();
-                try {
-                  props.store.saveGitHubToken(token);
-                  patDraft.set("");
-                } catch (error) {
-                  patError.set(extractInlineError(error));
-                }
-              }}
-            />
-            <ActionButton
-              compact
-              testID="github-pat-verify-btn"
-              label={
-                props.store.githubBusy()
-                  ? t("githubPatVerifying")
-                  : t("githubPatVerify")
-              }
-              disabled={!props.store.githubCredential().configured || props.store.githubBusy()}
-              onPress={() => {
-                patError.set("");
-                void props.store.verifyGitHubToken();
-              }}
-            />
-            <ActionButton
-              compact
-              kind="danger"
-              testID="github-pat-clear-btn"
-              label={t("githubPatClear")}
-              disabled={!props.store.githubCredential().configured || props.store.githubBusy()}
-              onPress={() => {
-                patDraft.set("");
-                patError.set("");
-                props.store.clearGitHubToken();
-              }}
-            />
-          </View>
-
-          <If when={props.store.githubBusy()}>
-            <LoadingIndicator
-              inline
-              testID="github-pat-verifying-indicator"
-              label={t("githubPatVerifying")}
-            />
-          </If>
-
-          <If when={Boolean(props.store.githubVerifyResult())}>
-            <If
-              when={Boolean(props.store.githubVerifyResult()?.valid)}
-              else={
-                <View
-                  testID="github-pat-verify-error"
-                  class="rounded-xl bg-destructive/10 border border-destructive/30 p-2.5"
-                >
-                  <Text class="text-destructive text-xs">
-                    {props.store.githubVerifyResult()?.failure
-                      ? formatFailureLine(props.store.githubVerifyResult()!.failure!)
-                      : t("scheduleStateUnconfirmed")}
-                  </Text>
-                </View>
-              }
-            >
-              <View
-                testID="github-pat-verify-ok"
-                class="rounded-xl bg-verified/15 border border-verified/30 p-2.5"
-              >
-                <Text
-                  class="text-verified text-xs font-medium"
-                  style={{ fontVariant: ["tabular-nums"] }}
-                >
-                  {t("githubPatVerifyOk", {
-                    remaining: props.store.githubVerifyResult()?.rateLimit?.remaining ?? "?",
-                    limit: props.store.githubVerifyResult()?.rateLimit?.limit ?? "?",
-                  })}
-                </Text>
-              </View>
-            </If>
-          </If>
-        </View>
       </Scroll>
 
       {/* Right column: multi-window quiet hours cards */}
@@ -1447,17 +1409,18 @@ export function SchedulesSpaceView(props: {
                     />
                   </View>
                   <View class="flex-row items-center justify-end gap-2">
-                    <ActionButton
-                      compact
+                    <IconButton
+                      icon="pencil"
+                      kind="outline"
                       testID={`quiet-window-edit-${win().id}`}
-                      label={t("editEllipsis")}
+                      label={`${t("editEllipsis")} · ${win().label || formatQuietRange(win())}`}
                       onPress={() => openEditQuietDialog(win())}
                     />
-                    <ActionButton
-                      compact
+                    <IconButton
+                      icon="trash"
                       kind="danger"
                       testID={`quiet-window-delete-${win().id}`}
-                      label={t("delete")}
+                      label={`${t("delete")} · ${win().label || formatQuietRange(win())}`}
                       onPress={() => props.store.removeQuietHoursWindow(win().id)}
                     />
                   </View>
@@ -1545,6 +1508,17 @@ export function SchedulesSpaceView(props: {
                     class="h-20 py-2 rounded-xl border border-input bg-background px-3.5 text-foreground text-sm focus:border-ring focus-visible:ring-2 focus-visible:ring-ring"
                   />
                 </View>
+
+                <If when={Boolean(editingRulePrecheck())}>
+                  <TextField
+                    compact
+                    testID="rule-dialog-precheck-desc-input"
+                    label={t("schedulePrecheckDescriptionLabel")}
+                    placeholder={t("schedulePrecheckDescriptionPlaceholder")}
+                    value={dialogPrecheckDesc()}
+                    onChange={(value) => dialogPrecheckDesc.set(value)}
+                  />
+                </If>
 
                 <View class="gap-1.5">
                   <Text class="text-muted-foreground text-xs font-medium">

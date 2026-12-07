@@ -13,7 +13,10 @@ export type PluginIconName =
   | "cloud"
   | "refresh"
   | "alert"
+  | "calendar"
   | "link"
+  | "mail"
+  | "message"
   | "chevron_left"
   | "chevron_right"
   | "chevron_down";
@@ -50,7 +53,10 @@ export function normalizePluginIconName(raw: string | undefined): PluginIconName
     case "cloud":
     case "refresh":
     case "alert":
+    case "calendar":
     case "link":
+    case "mail":
+    case "message":
     case "chevron_left":
     case "chevron_right":
     case "chevron_down":
@@ -227,6 +233,23 @@ export function PluginVectorIcon(props: {
             cx.fill();
             break;
           }
+          case "calendar": {
+            cx.beginPath();
+            cx.roundRect(3.5, 5.2, 17, 15.3, 2.8);
+            cx.moveTo(8, 3.3);
+            cx.lineTo(8, 6.8);
+            cx.moveTo(16, 3.3);
+            cx.lineTo(16, 6.8);
+            cx.moveTo(3.5, 9.6);
+            cx.lineTo(20.5, 9.6);
+            cx.stroke();
+            cx.beginPath();
+            cx.arc(8.5, 13.8, 1.1, 0, Math.PI * 2);
+            cx.arc(12, 13.8, 1.1, 0, Math.PI * 2);
+            cx.arc(15.5, 13.8, 1.1, 0, Math.PI * 2);
+            cx.fill();
+            break;
+          }
           case "link": {
             cx.beginPath();
             cx.arc(9.5, 12, 3.8, Math.PI * 0.5, Math.PI * 1.5);
@@ -237,6 +260,40 @@ export function PluginVectorIcon(props: {
             cx.beginPath();
             cx.moveTo(9, 12);
             cx.lineTo(15, 12);
+            cx.stroke();
+            break;
+          }
+          case "mail": {
+            cx.beginPath();
+            cx.roundRect(3.5, 6, 17, 12, 2.2);
+            cx.stroke();
+            cx.beginPath();
+            cx.moveTo(4.2, 7.2);
+            cx.lineTo(12, 13);
+            cx.lineTo(19.8, 7.2);
+            cx.stroke();
+            break;
+          }
+          case "message": {
+            cx.beginPath();
+            cx.moveTo(6.5, 5);
+            cx.lineTo(17.5, 5);
+            cx.quadraticCurveTo(20.5, 5, 20.5, 8);
+            cx.lineTo(20.5, 14.5);
+            cx.quadraticCurveTo(20.5, 17.5, 17.5, 17.5);
+            cx.lineTo(9.8, 17.5);
+            cx.lineTo(5.2, 20.2);
+            cx.lineTo(6.2, 16.9);
+            cx.quadraticCurveTo(3.5, 16.3, 3.5, 14.5);
+            cx.lineTo(3.5, 8);
+            cx.quadraticCurveTo(3.5, 5, 6.5, 5);
+            cx.closePath();
+            cx.stroke();
+            cx.beginPath();
+            cx.moveTo(8, 10.2);
+            cx.lineTo(16, 10.2);
+            cx.moveTo(8, 13.4);
+            cx.lineTo(13.2, 13.4);
             cx.stroke();
             break;
           }

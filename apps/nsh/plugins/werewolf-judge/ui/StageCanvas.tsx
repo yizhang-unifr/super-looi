@@ -13,6 +13,7 @@ import {
   View,
 } from "nsh";
 import { Button } from "nsh/base";
+import { IconButton } from "../../../ui/Controls";
 import { DeviceCameraPreview } from "../../../ui/DeviceCameraPreview";
 import type { PluginViewContext } from "../../../ui/plugins/ui-contracts";
 import {
@@ -1607,6 +1608,11 @@ export function WerewolfNightActionBody(props: {
     st().seats.length <= 9 ? "grid grid-cols-3 gap-2" : "grid grid-cols-4 gap-1.5";
 
   return (
+    <If when={Boolean(prompt())} else={
+      <View class="flex-1 items-center justify-center">
+        <Text class="text-stage-fg text-base font-bold">{st().voiceStatus.lastSpokenText}</Text>
+      </View>
+    }>
     <If
       when={unlocked()}
       else={
@@ -1625,14 +1631,12 @@ export function WerewolfNightActionBody(props: {
           </Text>
           <View class="flex-row items-center gap-2">
             <If when={Boolean(props.onCollapseLanOverride)}>
-              <Button
+              <IconButton
+                icon="move_down"
+                kind="stage"
+                label={loc() === "en-US" ? "Collapse" : "收起"}
                 onPress={() => props.onCollapseLanOverride?.()}
-                class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
-              >
-                <Text class="text-stage-pill-fg text-xs font-medium">
-                  {loc() === "en-US" ? "Collapse" : "收起"}
-                </Text>
-              </Button>
+              />
             </If>
             <Button
               testID="werewolf-night-gate-btn"
@@ -1722,14 +1726,12 @@ export function WerewolfNightActionBody(props: {
 
           <View class="flex-row items-center gap-1.5 shrink-0">
             <If when={Boolean(props.onCollapseLanOverride)}>
-              <Button
+              <IconButton
+                icon="move_down"
+                kind="stage"
+                label={loc() === "en-US" ? "Collapse" : "收起"}
                 onPress={() => props.onCollapseLanOverride?.()}
-                class="min-h-11 px-3 rounded-xl border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
-              >
-                <Text class="text-stage-pill-fg text-xs font-medium">
-                  {loc() === "en-US" ? "Collapse" : "收起"}
-                </Text>
-              </Button>
+              />
             </If>
             <Button
               testID="werewolf-night-gate-lock-btn"
@@ -2270,6 +2272,7 @@ export function WerewolfNightActionBody(props: {
         </If>
       </View>
     </If>
+    </If>
   );
 }
 
@@ -2390,6 +2393,11 @@ function TabletopRingStage(props: {
 
       <View class="h-px bg-stage-pill-border shrink-0" />
 
+      <If when={Boolean(st().playerTranscript)}>
+        <Text testID="werewolf-speaker-transcript" class="text-stage-fg text-sm" style={{ numberOfLines: 2 }}>
+          {st().playerTranscript}
+        </Text>
+      </If>
       {/* Tabletop Seat Grid */}
       <Scroll class="flex-1 min-h-0" contentClass="min-h-full justify-center gap-2">
         <View class={seatGridClass()}>
@@ -3344,7 +3352,7 @@ function LeaveResolutionStagePanel(props: {
           <View class="flex-1 items-center justify-center gap-2 px-4">
             <WerewolfStageIcon name="waveform" tone="amber" size={28} />
             <Text class="text-stage-pill-muted text-sm text-center">
-              {st().lastJudgeSpeech ||
+              {st().playerTranscript || st().lastJudgeSpeech ||
                 (loc() === "en-US"
                   ? "Tap Finish Last Words once the player concludes."
                   : "玩家发表遗言完毕后，点击下方按钮继续游戏流程。")}

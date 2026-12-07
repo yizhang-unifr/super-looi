@@ -452,7 +452,7 @@ test("Dealing keeps Doubao connected during repeated card reveals on a slow sock
   assert.doesNotMatch(writes.findLast((frame) => frame.type === "session.update")?.session?.instructions ?? "", /狼人杀公开台面状态/);
 });
 
-test("rapid dealing changes stop old playback and announce only the current seat on the same connection", async (t) => {
+test("rapid dealing waits for audible speech and skips pending seats on the same connection", async (t) => {
   let releaseSeatPrompt: (() => void) | undefined;
   const h = await createHarness({
     sleep: (ms, signal) => {
@@ -501,10 +501,18 @@ test("rapid dealing changes stop old playback and announce only the current seat
   voice.setWakeEnabled(false);
   voice.configure("TEST_KEY");
   await h.host.startAll();
-  await h.send({ type: "open_lobby", presetId: "6p_joy" });
+  const calls: string[] = [];
   h.host.ai.setBridge({
-    speak: (options) => voice.speak(options),
-    listenUntil: (deadlineMs, signal) => voice.listenUntil(deadlineMs, signal),
+    prepareBroadcast: (pluginId) => {
+      calls.push("prepare");
+      return voice.prepareBroadcast(pluginId);
+    },
+    releaseBroadcast: (pluginId) => voice.releaseBroadcast(pluginId),
+    speak: (options) => {
+      calls.push("speak");
+      return voice.speak(options);
+    },
+    listenUntil: (deadlineMs, signal, receive, pluginId) => voice.listenUntil(deadlineMs, signal, receive, pluginId),
   });
   const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
   const event = async (data: Record<string, unknown>) => {
@@ -514,35 +522,46 @@ test("rapid dealing changes stop old playback and announce only the current seat
   const spoken = () => writes.filter((frame) => frame.type === "speech_text_buffer.commit").map((frame) => frame.text);
   const cancelled = () => writes.filter((frame) => frame.type === "response.cancel").length;
 
+  await h.send({ type: "open_lobby", presetId: "6p_joy" });
+  await settle();
+  assert.deepEqual(calls, ["prepare", "speak"]);
+  assert.deepEqual(spoken(), []);
+  await event({ type: "session.created" });
+  assert.match(spoken().at(-1) ?? "", /欢迎/);
+  assert.ok(writes.some((frame) => frame.type === "input_audio_mute.commit"));
+  await event({ type: "response.done", response: { id: "welcome", status: "completed" } });
+  writes.length = 0;
   await h.send({ type: "start_dealing" });
   await settle();
-  await event({ type: "session.created" });
   assert.match(spoken().at(-1) ?? "", /1 号玩家/);
   await event({ type: "response.output_audio.delta", response_id: "seat1", delta: Buffer.alloc(9600, 1).toString("base64") });
   await new Promise<void>((resolve) => setTimeout(resolve, 60));
   assert.ok(playbackBytes > 0, "opening announcement is audible");
 
-  await h.send({ type: "confirm_seat_dealt", seat: 1 });
-  assert.equal(playbackBytes, 0, "switching seats clears native playback immediately");
+  const advance = h.send({ type: "confirm_seat_dealt", seat: 1 });
+  await settle();
+  assert.equal(h.readState().dealingCurrentSeat, 1);
+  assert.ok(playbackBytes > 0);
+  await event({ type: "response.output_audio.done", response_id: "seat1" });
+  await event({ type: "response.done", response: { id: "seat1", status: "completed" } });
+  assert.equal(h.readState().dealingCurrentSeat, 1);
+  playbackBytes = 0;
+  await advance;
   await h.send({ type: "confirm_seat_dealt", seat: 2 });
   await h.send({ type: "step_back_deal" });
   assert.equal(h.readState().dealingCurrentSeat, 2);
-  assert.equal(spoken().length, 1, "intermediate seat prompts do not reach the provider");
-  assert.equal(cancelled(), 1);
-  await event({ type: "response.output_audio.delta", response_id: "seat1", delta: Buffer.alloc(9600, 1).toString("base64") });
-  assert.equal(playbackBytes, 0, "late audio from the cancelled response is discarded");
-  await event({ type: "response.done", response: { id: "seat1", status: "cancelled" } });
+  assert.equal(spoken().length, 1);
+  assert.equal(cancelled(), 0);
   releaseSeatPrompt?.();
   await settle();
   assert.deepEqual(spoken().slice(1), ["已退回至 2 号玩家，请重新查看并确认底牌。"]);
 
-  await event({ type: "response.canceled", response_id: "seat1" });
-  assert.equal(h.readState().voiceStatus.speaking, true, "late cancellation does not finish the new prompt");
+  assert.equal(h.readState().voiceStatus.speaking, true);
 
   // The latest request was sent but the provider has yet to start producing it.
   await h.send({ type: "set_judge_voice_muted", muted: true });
   await settle();
-  assert.equal(cancelled(), 2);
+  assert.equal(cancelled(), 1);
   await event({ type: "response.done", response: { id: "seat2", status: "cancelled" } });
   await h.send({ type: "confirm_seat_dealt", seat: 2 });
   assert.equal(spoken().length, 2);
@@ -560,6 +579,62 @@ test("rapid dealing changes stop old playback and announce only the current seat
   assert.equal(connections, 1);
   assert.deepEqual(errors, []);
   assert.equal(h.readState().voiceStatus.degradedToSubtitles, false);
+});
+
+test("muting or leaving the stage releases a seat change waiting on playback", async (t) => {
+  for (const interrupt of ["mute", "exit"]) {
+    const started = Promise.withResolvers<void>();
+    const h = await createHarness({
+      speakImpl: async ({ signal }) => {
+        started.resolve();
+        await new Promise<void>((resolve) => {
+          if (signal!.aborted) resolve();
+          else signal!.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { completed: false, interruptedReason: "preempted" };
+      },
+    });
+    t.after(async () => { await h.dispose(); h.db.close(); });
+    await h.host.startAll();
+    await h.send({ type: "open_lobby", presetId: "6p_joy" });
+    await h.send({ type: "start_dealing" });
+    await started.promise;
+    const advance = h.send({ type: "confirm_seat_dealt", seat: 1 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(h.readState().dealingCurrentSeat, 1);
+    if (interrupt === "mute") await h.send({ type: "set_judge_voice_muted", muted: true });
+    else h.host.stage.exitPluginStage(WEREWOLF_PLUGIN_ID);
+    await advance;
+    assert.equal(h.readState().dealingCurrentSeat, 2);
+  }
+});
+
+test("the outgoing night role stays masked until its close-eyes line finishes", async (t) => {
+  const started = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const h = await createHarness({
+    speakImpl: async ({ spokenText }) => {
+      if (spokenText === "狼人请闭眼。") {
+        started.resolve();
+        await finished.promise;
+      }
+      return { completed: true };
+    },
+  });
+  t.after(async () => { finished.resolve(); await h.dispose(); h.db.close(); });
+  await h.host.startAll();
+  await h.send({ type: "open_lobby", presetId: "6p_joy" });
+  await h.send({ type: "start_dealing" });
+  for (let seat = 1; seat <= 6; seat++) await h.send({ type: "confirm_seat_dealt", seat });
+  await h.send({ type: "begin_first_night" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const next = h.send({ type: "submit_wolf_action", targetSeat: null });
+  await started.promise;
+  assert.equal(h.readState().phase, "night_wolf");
+  assert.equal(h.readState().nightPrompt, null);
+  finished.resolve();
+  await next;
+  assert.equal(h.readState().phase, "night_witch");
 });
 
 async function advance6pMatchToDay(
@@ -997,6 +1072,7 @@ test("Scenario 2: Cold reboot restores persisted match_checkpoint_v1 into hostPa
       await run2.send({ type: "confirm_seat_dealt", seat: s });
     }
     await run2.send({ type: "begin_first_night" });
+    await new Promise<void>((resolve) => setImmediate(resolve));
     await run2.send({ type: "submit_wolf_action", targetSeat: 5 });
     assert.equal(run2.readState().phase, "night_witch");
     await run2.send({ type: "set_night_gate", unlocked: true });
@@ -1089,7 +1165,7 @@ test("Scenario 3: Voice muted_broadcast + verbatim prompt + recovery after conne
     connect: async () => {
       if (failConnectOnce) {
         failConnectOnce = false;
-        throw new Error("[stage=ws.connect code=ECONNREFUSED] simulated initial connect error");
+        throw Object.assign(new Error("simulated initial connect error"), { code: "ECONNREFUSED" });
       }
       const incoming: string[] = [];
       let reader: ((v: string | null) => void) | undefined;
@@ -1131,10 +1207,11 @@ test("Scenario 3: Voice muted_broadcast + verbatim prompt + recovery after conne
   voice.setWakeEnabled(true);
   voice.configure("TEST_KEY");
 
-  // A failed connection restores local wake listening.
-  await voice.start().catch(() => {});
+  // Preparation reports the original handshake failure even when wake listening resumes.
+  await assert.rejects(voice.prepareBroadcast(WEREWOLF_PLUGIN_ID), { stage: "websocket.connect", code: "ECONNREFUSED" });
   assert.equal(voice.snapshot().phase, "standby");
-  assert.equal(voice.snapshot().error, "");
+  assert.match(voice.snapshot().error, /websocket.connect/);
+  assert.match(voice.snapshot().error, /ECONNREFUSED/);
 
   // Night muted_broadcast reconnects from standby and keeps the session muted.
   const nightSpeakPromise = voice.speak({
@@ -1168,6 +1245,23 @@ test("Scenario 3: Voice muted_broadcast + verbatim prompt + recovery after conne
   countdownCapture.abort();
   assert.equal(voice.snapshot().muted, true);
 
+  const handshakes = () => socketWrites.filter((frame) => frame.type === "session.create").length;
+  const seatTranscripts: string[] = [];
+  for (const seat of [1, 2, 3]) {
+    const controller = new AbortController();
+    const turn = voice.listenUntil(Date.now() + 10_000, controller.signal, (text) => {
+      seatTranscripts.push(seat + ":" + text);
+      return true;
+    });
+    activeSocketPush!({ type: "input_audio_buffer.speech_started", item_id: String(seat) });
+    activeSocketPush!({ type: "conversation.item.input_audio_transcription.completed", item_id: String(seat), text: "发言" + seat });
+    await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    await turn;
+  }
+  assert.deepEqual(seatTranscripts, ["1:发言1", "2:发言2", "3:发言3"]);
+  assert.equal(handshakes(), 1);
+
   // Day speak with closeToStandbyOnComplete=true automatically returns cleanly to standby with no error
   const daySpeakPromise = voice.speak({
     spokenText: "昨晚是个平安夜",
@@ -1200,6 +1294,20 @@ test("Scenario 3: Voice muted_broadcast + verbatim prompt + recovery after conne
   assert.equal(voice.snapshot().muted, false);
   captureFromStandby.abort();
   assert.equal(voice.snapshot().muted, true);
+  const seatCapture = new AbortController();
+  const heard: string[] = [];
+  const seatListening = voice.listenUntil(Date.now() + 10_000, seatCapture.signal, (text) => {
+    heard.push(text);
+    return true;
+  });
+  voice.mute(true);
+  voice.mute(false);
+  activeSocketPush!({ type: "input_audio_buffer.speech_started", item_id: "seat-speech" });
+  activeSocketPush!({ type: "conversation.item.input_audio_transcription.completed", item_id: "seat-speech", text: "蓝色雨伞" });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.deepEqual(heard, ["蓝色雨伞"]);
+  seatCapture.abort();
+  await seatListening;
   voice.mute(true);
   const captureWithMutedMic = new AbortController();
   await voice.listenUntil(Date.now() + 10_000, captureWithMutedMic.signal);
@@ -1270,6 +1378,34 @@ test("Scenario 3: Voice muted_broadcast + verbatim prompt + recovery after conne
     { role: "assistant", content: "当前由 3 号玩家发言。" },
   ]);
   session.dispose("immediate");
+});
+
+test("judge keeps the timed-out line as a subtitle and lets the host replay it once", async () => {
+  const spoken: string[] = [];
+  let replay = false;
+  const h = await createHarness({
+    speakImpl: async ({ spokenText }) => {
+      spoken.push(spokenText);
+      return replay ? { completed: true } : { completed: false, interruptedReason: "provider.audio_stop: playback_timeout" };
+    },
+  });
+  try {
+    await h.host.startAll();
+    await h.send({ type: "open_lobby", presetId: "6p_joy" });
+    await h.send({ type: "start_dealing" });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const failed = h.readState().voiceStatus;
+    assert.equal(failed.degradedToSubtitles, true);
+    assert.equal(failed.lastInterruptedReason, "provider.audio_stop: playback_timeout");
+    assert.equal(spoken.filter(text => text === failed.lastSpokenText).length, 1);
+    replay = true;
+    await h.send({ type: "replay_last_speech" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(spoken.filter(text => text === failed.lastSpokenText).length, 2);
+    assert.equal(h.readState().voiceStatus.degradedToSubtitles, false);
+  } finally {
+    await h.dispose();
+  }
 });
 
 test("Scenario 4: enqueueOperation mutex serialization + JudgeSpeechCoordinator retry, degraded error retention, mute, and replay", async () => {

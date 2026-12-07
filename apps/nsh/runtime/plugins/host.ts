@@ -13,14 +13,20 @@ import type {
   PluginLanRoomCapability,
   PluginLifecycleState,
   PluginManifest,
+  PluginNetworkCapability,
+  PluginPaths,
   PluginRuntime,
+  PluginSecretCapability,
   PluginSnapshot,
   PluginStorage,
+  PluginSystemCalendarCapability,
   PluginTaskContext,
   PluginVisionCapability,
   PluginMotionCapability,
+  PluginWebSocketConnection,
   ResumableStageView,
 } from "./contracts.js";
+import type { Vault } from "../vault.js";
 import { createEffectScope } from "./effect-scope.js";
 import { extractPluginFailure, PluginKernelError } from "./errors.js";
 import {
@@ -36,12 +42,24 @@ import {
 } from "./service-registry.js";
 import { PluginStageManager } from "./stage-manager.js";
 
+export type PluginWebSocketConnector = (
+  url: string,
+  options?: { headers?: Record<string, string> },
+) => Promise<PluginWebSocketConnection>;
+
 export interface PluginHostHardwareDrivers {
   createFaceCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginFaceCapability | undefined;
   createBodyCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginBodyCapability | undefined;
   createVisionCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginVisionCapability | undefined;
   createMotionCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginMotionCapability | undefined;
+  createSystemCalendarCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginSystemCalendarCapability | undefined;
   createLanCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginLanRoomCapability | undefined;
+  createSecretCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginSecretCapability | undefined;
+  createNetworkCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginNetworkCapability | undefined;
+  resolvePluginPaths?: (pluginId: string) => PluginPaths;
+  vault?: Vault;
+  connectWebSocket?: PluginWebSocketConnector;
+  onSecretValuesChanged?: (pluginId: string, values: readonly string[]) => void;
   aiBridge?: DualLoopAiBusBridge;
 }
 
@@ -55,6 +73,7 @@ interface ManagedPluginEntry {
   lifecycle: PluginLifecycleState;
   state: Record<string, unknown>;
   auth?: PluginAuthSnapshot;
+  permissions?: Map<string, Extract<PluginEvent, { type: "permission_changed" }>>;
   lastExecution?: CliReceipt;
   lastError?: PluginFailure;
   scope?: EffectScope;
@@ -91,6 +110,7 @@ export class PluginHost {
   private readonly entries = new Map<string, ManagedPluginEntry>();
   private readonly listeners = new Set<(event: PluginEvent) => void>();
   private readonly foregroundListeners = new Map<string, Set<(active: boolean) => void>>();
+  private readonly pluginSecretsByPluginId = new Map<string, readonly string[]>();
   private foregroundActive = true;
   readonly services: PluginServiceBroker;
   readonly stage: PluginStageManager;
@@ -310,6 +330,209 @@ export class PluginHost {
     };
   }
 
+  private createBuiltinSecretCapability(manifest: PluginManifest): PluginSecretCapability | undefined {
+    const vault = this.drivers.vault;
+    if (!vault || !manifest.permissions.includes("storage.secrets")) {
+      return undefined;
+    }
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(manifest.id)) {
+      throw new PluginKernelError({
+        stage: `plugin:${manifest.id}:secrets.init`,
+        code: "ERR_PLUGIN_INVALID_SECRET_SLOT",
+        pluginId: manifest.id,
+        reason: `Plugin ID "${manifest.id}" cannot map to a credential vault slot`,
+      });
+    }
+    const slot = `plugin.${manifest.id}`;
+    const validateInnerKey = (key: string, stage: string): string => {
+      if (typeof key !== "string" || !/^[a-zA-Z0-9._-]{1,128}$/.test(key)) {
+        throw new PluginKernelError({
+          stage,
+          code: "ERR_PLUGIN_INVALID_SECRET_KEY",
+          pluginId: manifest.id,
+          reason: `Invalid secret key "${String(key)}"`,
+        });
+      }
+      return key;
+    };
+    const syncSecrets = (map: Record<string, string>, notify: boolean): void => {
+      const values = Object.values(map).filter((val) => val.length >= 4);
+      this.pluginSecretsByPluginId.set(manifest.id, values);
+      if (notify) {
+        this.drivers.onSecretValuesChanged?.(manifest.id, values);
+      }
+    };
+    const readMap = (stage: string, notify = false): Record<string, string> => {
+      const raw = vault.get(slot);
+      if (!raw || !raw.trim()) {
+        syncSecrets({}, notify);
+        return {};
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        throw new PluginKernelError({
+          stage,
+          code: "ERR_PLUGIN_SECRETS_CORRUPT",
+          pluginId: manifest.id,
+          reason: `Secret storage for plugin "${manifest.id}" is corrupted`,
+          cause: error,
+        });
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new PluginKernelError({
+          stage,
+          code: "ERR_PLUGIN_SECRETS_CORRUPT",
+          pluginId: manifest.id,
+          reason: `Secret storage for plugin "${manifest.id}" must be a key-value map`,
+        });
+      }
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "string") {
+          out[k] = v;
+        }
+      }
+      syncSecrets(out, notify);
+      return out;
+    };
+    const writeMap = (map: Record<string, string>): void => {
+      const entries = Object.entries(map);
+      if (entries.length === 0) {
+        vault.remove(slot);
+      } else {
+        vault.set(slot, JSON.stringify(map));
+      }
+      syncSecrets(map, true);
+    };
+
+    // Hydrate existing secrets at mount time so tracer & redactSecrets protect them from startup.
+    readMap(`plugin:${manifest.id}:secrets.init`, true);
+
+    return {
+      get: (key: string) => {
+        const normalizedKey = validateInnerKey(key, `plugin:${manifest.id}:secrets.get`);
+        return readMap(`plugin:${manifest.id}:secrets.get`)[normalizedKey];
+      },
+      set: (key: string, value: string) => {
+        const stage = `plugin:${manifest.id}:secrets.set`;
+        const normalizedKey = validateInnerKey(key, stage);
+        if (typeof value !== "string" || value.length === 0 || value.length > 16_384) {
+          throw new PluginKernelError({
+            stage,
+            code: "ERR_PLUGIN_INVALID_SECRET_VALUE",
+            pluginId: manifest.id,
+            reason: `Secret value for "${normalizedKey}" must be a non-empty string within 16384 chars`,
+          });
+        }
+        const map = readMap(stage);
+        map[normalizedKey] = value;
+        writeMap(map);
+      },
+      delete: (key: string) => {
+        const stage = `plugin:${manifest.id}:secrets.delete`;
+        const normalizedKey = validateInnerKey(key, stage);
+        const map = readMap(stage);
+        if (normalizedKey in map) {
+          delete map[normalizedKey];
+          writeMap(map);
+        }
+      },
+      keys: () => Object.keys(readMap(`plugin:${manifest.id}:secrets.keys`)),
+    };
+  }
+
+  private createBuiltinNetworkCapability(
+    manifest: PluginManifest,
+    defaultScope: EffectScope,
+  ): PluginNetworkCapability | undefined {
+    const connector = this.drivers.connectWebSocket;
+    if (!connector || !manifest.permissions.includes("network.websocket")) {
+      return undefined;
+    }
+    return {
+      connectWebSocket: async (url, options, targetScope = defaultScope) => {
+        const stage = `plugin:${manifest.id}:network.connectWebSocket`;
+        if (this.closing || !targetScope.active) {
+          throw new PluginKernelError({
+            stage,
+            code: "ERR_PLUGIN_SCOPE_DISPOSED",
+            pluginId: manifest.id,
+            reason: `Cannot open WebSocket on disposed scope for "${manifest.id}"`,
+          });
+        }
+        let parsedUrl: URL;
+        try {
+          parsedUrl = new URL(url);
+        } catch (error) {
+          throw new PluginKernelError({
+            stage,
+            code: "ERR_PLUGIN_INVALID_URL",
+            pluginId: manifest.id,
+            reason: `Invalid WebSocket URL "${url}"`,
+            cause: error,
+          });
+        }
+        if (parsedUrl.protocol !== "wss:" && parsedUrl.protocol !== "ws:") {
+          throw new PluginKernelError({
+            stage,
+            code: "ERR_PLUGIN_INVALID_URL",
+            pluginId: manifest.id,
+            reason: `WebSocket URL must use ws: or wss:, got "${parsedUrl.protocol}"`,
+          });
+        }
+
+        const raw = await connector(url, options);
+        if (this.closing || !targetScope.active) {
+          await raw.close(1000, "plugin_scope_disposed").catch(() => {});
+          throw new PluginKernelError({
+            stage,
+            code: "ERR_PLUGIN_SCOPE_DISPOSED",
+            pluginId: manifest.id,
+            reason: `Plugin scope disposed while establishing WebSocket for "${manifest.id}"`,
+          });
+        }
+
+        let closed = false;
+        let detachDispose = () => {};
+        const closeSafely = async (code?: number | null, reason?: string | null) => {
+          if (closed) return;
+          closed = true;
+          detachDispose();
+          await raw.close(code ?? 1000, reason ?? "normal_closure").catch(() => {});
+        };
+        detachDispose = targetScope.onDispose(() => closeSafely(1000, "plugin_scope_disposed"));
+
+        return {
+          write: (data) => raw.write(data),
+          read: () => raw.read(),
+          close: (code, reason) => closeSafely(code, reason),
+          get closeCode() {
+            return raw.closeCode ?? null;
+          },
+          get closeReason() {
+            return raw.closeReason ?? null;
+          },
+          dispose: () => {
+            detachDispose();
+            raw.dispose?.();
+          },
+        };
+      },
+    };
+  }
+
+  secretValues(): string[] {
+    const out: string[] = [];
+    for (const values of this.pluginSecretsByPluginId.values()) {
+      for (const secret of values) {
+        out.push(secret);
+      }
+    }
+    return out;
+  }
+
   private mountEntrySync(entry: ManagedPluginEntry): void {
     if ((entry.runtime && entry.scope?.active) || entry.mounting) return;
     const manifest = entry.definition.manifest;
@@ -317,12 +540,25 @@ export class PluginHost {
     entry.scope = scope;
     entry.mounting = true;
 
+    const paths: PluginPaths = this.drivers.resolvePluginPaths?.(manifest.id) ?? {
+      dataDir: `/home/agent/plugins/${manifest.id}`,
+      cacheDir: `/home/agent/plugins/${manifest.id}/cache`,
+    };
+
+    const secrets =
+      this.drivers.createSecretCapability?.(manifest, scope) ??
+      this.createBuiltinSecretCapability(manifest);
+    const network =
+      this.drivers.createNetworkCapability?.(manifest, scope) ??
+      this.createBuiltinNetworkCapability(manifest, scope);
+
     const context: PluginContext<any> = {
       manifest,
       scope,
       forkScope: (label) => scope.fork(label),
       services: this.services.createScopedRegistry(manifest, scope),
       storage: entry.storage,
+      paths,
       enabled: () => entry.enabled && !this.closing,
       lifecycle: () => entry.lifecycle,
       ensureStarted: async () => {
@@ -401,15 +637,35 @@ export class PluginHost {
         entry.lastError = structuredClone(failure);
         this.publishSnapshot(entry);
       },
-      publish: (event) => this.emit(event),
+      publish: (event) => {
+        if (!scope.active) return;
+        if (event.type === "permission_changed") {
+          const update = { ...event, pluginId: manifest.id };
+          if (update.request) (entry.permissions ??= new Map()).set(update.operation, structuredClone(update));
+          else entry.permissions?.delete(update.operation);
+          this.emit(update);
+          return;
+        }
+        this.emit(event);
+      },
       face: this.drivers.createFaceCapability?.(manifest, scope),
       body: this.drivers.createBodyCapability?.(manifest, scope),
       vision: this.drivers.createVisionCapability?.(manifest, scope),
       motion: this.drivers.createMotionCapability?.(manifest, scope),
+      calendar: this.drivers.createSystemCalendarCapability?.(manifest, scope),
       lan: this.drivers.createLanCapability?.(manifest, scope),
+      secrets,
+      network,
       ai: this.ai.createScopedCapability(manifest, scope),
       stage: this.stage.createScopedCapability(manifest, scope),
     };
+
+    scope.onDispose(() => {
+      for (const operation of entry.permissions?.keys() ?? []) {
+        this.emit({ type: "permission_changed", pluginId: manifest.id, operation });
+      }
+      entry.permissions = undefined;
+    });
 
     try {
       entry.runtime = entry.definition.create(context);
@@ -439,6 +695,7 @@ export class PluginHost {
       description: manifest.summary["zh-CN"],
       category: manifest.category,
       version: manifest.version,
+      installed: true,
       enabled: entry.enabled,
       lifecycle: entry.lifecycle,
       state: entry.state,
@@ -502,8 +759,36 @@ export class PluginHost {
     return this.buildSnapshot(this.requireEntry(id));
   }
 
+  reportGuestCommand(command: string, exitCode: number | null, stderr: string): void {
+    // Only direct CLI invocations can attribute a shell result to one plugin.
+    const invocation = /^\s*(?:\/usr\/local\/bin\/)?([\w-]+)\s+([\w-]+)\s+([+\w-]+)(?:\s|$)/.exec(command);
+    if (!invocation) return;
+    for (const entry of this.entries.values()) {
+      const cli = entry.runtime?.guestCommand;
+      if (!entry.enabled || !entry.scope?.active || !cli || cli.executable !== invocation[1]) continue;
+      const operation = invocation[2] + "." + invocation[3];
+      if (stderr.trim()) {
+        const json = stderr.slice(stderr.indexOf("{")).trim();
+        let envelope;
+        try {
+          envelope = JSON.parse(json);
+        } catch { /* Commands may also emit plain-text diagnostics. */ }
+        if (envelope?.ok === false && (envelope.error?.type === "authorization" || envelope.error?.subtype === "challenge_required")) {
+          cli.onResult(operation, envelope.error);
+          return;
+        }
+      }
+      if (exitCode === 0 && !/[|;&\n]/.test(command) && !/(?:^|\s)--(?:dry-run|help)(?:\s|$)/.test(command)) cli.onResult(operation);
+    }
+  }
+
   subscribe(listener: (event: PluginEvent) => void): () => void {
     this.listeners.add(listener);
+    for (const entry of this.entries.values()) {
+      if (entry.enabled && entry.scope?.active) {
+        for (const update of entry.permissions?.values() ?? []) listener(structuredClone(update));
+      }
+    }
     return () => {
       this.listeners.delete(listener);
     };
@@ -998,10 +1283,36 @@ export class PluginHost {
       });
     }
 
-    const existingEntry = this.entries.get(verified.manifest.id);
+    return this.installDefinition(definition);
+  }
+
+  async uninstall(id: string, removed?: () => void): Promise<void> {
+    const entry = this.requireEntry(id);
+    if (entry.definition.manifest.builtinCore) throw new PluginKernelError({
+      stage: "plugin.uninstall", code: "ERR_PLUGIN_CORE", reason: id,
+    });
+    const topology = validateAndSortPluginTopology(this.snapshots().filter(p => p.id !== id).map(p => p.manifest));
+    await this.enqueue(entry, () => this.deactivateInternal(entry, "disabled"));
+    await entry.definition.uninstall?.();
+    this.database.exec("SAVEPOINT remove_plugin");
+    try {
+      this.database.prepare("DELETE FROM plugin_installations WHERE id = ?").run(id);
+      removed?.();
+      this.database.exec("RELEASE remove_plugin");
+    } catch (error) {
+      this.database.exec("ROLLBACK TO remove_plugin; RELEASE remove_plugin");
+      throw error;
+    }
+    this.entries.delete(id);
+    this.topology = topology;
+    this.services.updateTopology(topology);
+  }
+
+  async installDefinition(definition: PluginDefinition<any, any>, options: { restoring?: boolean; mounted?: () => void } = {}): Promise<PluginSnapshot<any>> {
+    const existingEntry = this.entries.get(definition.manifest.id);
     const nextManifests: PluginManifest[] = [];
     for (const id of this.topology.bootOrder) {
-      if (id === verified.manifest.id) {
+      if (id === definition.manifest.id) {
         nextManifests.push(definition.manifest);
       } else {
         nextManifests.push(this.entries.get(id)!.definition.manifest);
@@ -1050,6 +1361,7 @@ export class PluginHost {
         existingEntry.state = structuredClone(
           (definition.initialState(existingEntry.storage) ?? {}) as Record<string, unknown>,
         );
+        options.mounted?.();
         if (wasEnabled) {
           existingEntry.enabled = true;
           await this.activateInternal(existingEntry);
@@ -1072,8 +1384,8 @@ export class PluginHost {
       | undefined;
 
     const enabled = savedRow ? Boolean(savedRow.enabled) : true;
-    const installedVersion = savedRow ? savedRow.installed_version : definition.manifest.version;
-    if (!savedRow || savedRow.source !== "marketplace") {
+    const installedVersion = definition.migrate && savedRow ? savedRow.installed_version : definition.manifest.version;
+    if (!savedRow || savedRow.source !== "marketplace" || installedVersion !== savedRow.installed_version) {
       this.saveInstallationRow(
         definition.manifest.id,
         enabled,
@@ -1100,7 +1412,10 @@ export class PluginHost {
     this.topology = nextTopology;
     this.services.updateTopology(nextTopology);
 
-    if (enabled) {
+    options.mounted?.();
+    if (enabled && options.restoring && entry.migrated && this.services.areHardDependenciesSatisfied(definition.manifest)) {
+      this.mountEntrySync(entry);
+    } else if (enabled && (!options.restoring || !entry.migrated)) {
       await this.enqueue(entry, () => this.activateInternal(entry));
       await this.reconcileWaitingPlugins();
     } else {

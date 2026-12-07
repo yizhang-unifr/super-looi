@@ -1,7 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { networkInterfaces } from "node:os";
+import { developmentKeys } from "./development-plugins.js";
+import { resolveNsh, revision } from "./resolve-nsh.js";
+import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { nativePluginEnvironment, patchIosApp } from "./native-plugins.mjs";
 import { runIosDevice } from "./ios-device.mjs";
@@ -9,56 +11,17 @@ import { buildRuntime } from "./build-runtime.js";
 import { isIosSimulatorBuild, isLangfuseRunning, pickBuildVariables } from "./build-env.mjs";
 import { prepareLinuxShell } from "./prepare-linux-shell.mjs";
 import { prepareSherpaKws } from "./prepare-sherpa-kws.mjs";
-import { prepareDevCli } from "./prepare-dev-cli.mjs";
+import { prepareAndroidRuntime, prepareDevCli } from "./prepare-dev-cli.mjs";
 
 const app = resolve(import.meta.dirname, "..");
 const repo = resolve(app, "../..");
-const revision = "f4d68f7f9f31eb7b3ecc8a4cbc31096d5c6238a1";
+
 const config = existsSync(resolve(repo, ".env"))
   ? parseEnv(readFileSync(resolve(repo, ".env"), "utf8"))
   : {};
-const valid = (binary: string) => {
-  const result = spawnSync(binary, ["--version"], { encoding: "utf8" });
-  return (
-    result.status === 0 &&
-    result.stdout.includes("nsh 0.5.0") &&
-    result.stdout.includes(revision.slice(0, 7))
-  );
-};
-let binary = [config.NSH_CLI_PATH, process.env.NSH_CLI_PATH, "nsh"].find(
-  (candidate): candidate is string => Boolean(candidate && valid(candidate)),
-);
-if (!binary) {
-  const checkout = resolve(homedir(), ".cache/super-looi/nsh", revision);
-  const run = (command: string, args: string[], cwd?: string) => {
-    const result = spawnSync(command, args, { cwd, stdio: "inherit" });
-    if (result.status !== 0)
-      throw new Error(
-        `${command} failed while preparing NSH ${revision.slice(0, 7)}`,
-      );
-  };
-  if (!existsSync(resolve(checkout, ".git"))) {
-    mkdirSync(dirname(checkout), { recursive: true });
-    run("git", [
-      "clone",
-      "--filter=blob:none",
-      "--no-checkout",
-      "https://github.com/longbridge/nsh",
-      checkout,
-    ]);
-    run("git", ["checkout", "--detach", revision], checkout);
-  }
-  const actual = spawnSync("git", ["rev-parse", "HEAD"], {
-    cwd: checkout,
-    encoding: "utf8",
-  });
-  if (actual.status !== 0 || actual.stdout.trim() !== revision)
-    throw new Error("NSH cache revision mismatch");
-  binary = resolve(checkout, "target/debug/nsh");
-  if (!valid(binary))
-    run("cargo", ["build", "--locked", "-p", "nsh-cli"], checkout);
-  if (!valid(binary)) throw new Error("NSH CLI version verification failed");
-}
+// NSH also runs Cargo in its external CLI checkout and generated host projects.
+process.env.CARGO_BUILD_RUSTC_WRAPPER ??= "kache";
+let binary = resolveNsh(config);
 const [command = "check", ...args] = process.argv.slice(2);
 const option = (name: string) => {
   const index = args.indexOf(name);
@@ -70,16 +33,43 @@ const target = option("--target");
 const isIos = command.endsWith("-ios") || target === "ios" || target === "ios-simulator";
 const isAndroid = command.endsWith("-android") || target === "android";
 const iosSimulator = isIosSimulatorBuild(command, target, option("--device"));
-const devToolchain =
-  (command === "dev" ||
-    command === "run" ||
-    ((command === "test" || command.startsWith("ui-")) && (isIos || isAndroid))) &&
-  !args.includes("--help")
-    ? prepareDevCli(binary, revision)
-    : undefined;
+process.env.LOOI_PLUGIN_PUBLIC_KEY = (process.env.LOOI_PLUGIN_PUBLIC_KEY || config.LOOI_PLUGIN_PUBLIC_KEY || "").trim();
+delete process.env.LOOI_PLUGIN_DEV_URL;
+if ((command === "dev" || command === "run") && !args.includes("--help")) {
+  const keys = developmentKeys(binary);
+  process.env.LOOI_PLUGIN_PUBLIC_KEY = readFileSync(resolve(keys, "root.pub"), "utf8").trim();
+  const addresses = Object.values(networkInterfaces()).flat();
+  const host = process.env.LOOI_PLUGIN_DEV_HOST ?? config.LOOI_PLUGIN_DEV_HOST ??
+    (iosSimulator || isAndroid || (command === "dev" && target === "ios") ? "127.0.0.1" : addresses.find(a => a?.family === "IPv4" && !a.internal)?.address ?? "127.0.0.1");
+  const port = process.env.LOOI_PLUGIN_DEV_PORT ?? config.LOOI_PLUGIN_DEV_PORT ?? "38371";
+  if (isAndroid && host === "127.0.0.1") {
+    const serial = option("--device");
+    const forwarded = spawnSync("adb", [...(serial ? ["-s", serial] : []), "reverse", `tcp:${port}`, `tcp:${port}`], {encoding:"utf8"});
+    if (forwarded.status !== 0) throw new Error(`plugin.dev.adb: ${forwarded.error ?? forwarded.stderr}`);
+  }
+  process.env.LOOI_PLUGIN_DEV_URL = `http://${host}:${port}`;
+  console.log(`[plugin.dev] ${process.env.LOOI_PLUGIN_DEV_URL}`);
+  const watcher = spawn(process.execPath, ["--import","tsx","scripts/watch-plugins.ts"], {
+    cwd: app, env: {...process.env, LOOI_PLUGIN_DEV_PORT:port, NSH_CLI_PATH:binary}, stdio:["ignore","inherit","inherit","ipc"],
+  });
+  await new Promise<void>((done,reject) => {
+    watcher.once("message", () => done());
+    watcher.once("error", reject);
+    watcher.once("exit", code => reject(new Error(`plugin.dev server exited: ${code}`)));
+  });
+  process.once("exit", () => watcher.kill());
+  watcher.unref();
+  watcher.channel?.unref();
+}
+if (command === "package" && !(/^[A-Za-z0-9+/]{43}=$/.test(process.env.LOOI_PLUGIN_PUBLIC_KEY) && Buffer.from(process.env.LOOI_PLUGIN_PUBLIC_KEY, "base64").toString("base64") === process.env.LOOI_PLUGIN_PUBLIC_KEY)) {
+  throw new Error("Mobile packages require a 32-byte base64 LOOI_PLUGIN_PUBLIC_KEY");
+}
+const devToolchain = args.includes("--help") ? undefined : prepareDevCli(binary, revision);
 if (devToolchain) binary = devToolchain.binary;
-// Keep development bundles below the host's WebSocket frame limit.
-if ((command === "dev" || command === "run") && !args.includes("--release")) {
+// Keep mobile host bundles compact during development and on-device tests.
+if ((command === "dev" || command === "run" ||
+    ((command === "test" || command.startsWith("ui-")) && (isIos || isAndroid))) &&
+    !args.includes("--release")) {
   args.push("--release");
 }
 if (command === "dev" && target === "ios") {
@@ -102,7 +92,7 @@ if (command === "run" && androidDevice) {
 }
 // Generated business code must be fresh even for a clean checkout's direct run.
 const runtimeBuild = command !== "--help" && command !== "--version"
-  ? await buildRuntime({ release: command === "package" || command.startsWith("release-"), debugTelemetry: command === "run" || command === "dev", development: command === "dev", simulator: iosSimulator })
+  ? await buildRuntime({ release: command === "package" || command.startsWith("release-"), developmentHost: command === "run" || command === "dev", debugTelemetry: command === "run" || command === "dev", development: command === "dev", simulator: iosSimulator })
   : undefined;
 const buildVariables = pickBuildVariables(config);
 if (command === "build" || command === "package" || target === "android" || target === "ios" || target === "ios-simulator" || command.endsWith("-android") || command.endsWith("-ios"))
@@ -118,13 +108,11 @@ const nativeEnvironment = nativePluginEnvironment(buildVariables, {
     command !== "package" &&
     (command.endsWith("-ios") || target === "ios" || target === "ios-simulator"),
 });
-if ((command === "test" || command.startsWith("ui-")) && (isIos || isAndroid)) {
-  nativeEnvironment.NSH_TEST_RELEASE = "1";
-}
+if (isAndroid && devToolchain) prepareAndroidRuntime(revision, command !== "package", nativeEnvironment);
 if (command === "dev" && target === "ios" && devToolchain) {
   nativeEnvironment.NSH_DEV_HOST_SOURCE = devToolchain.source;
 }
-if (command === "dev") {
+if (command === "dev" || command === "run") {
   const runtime = resolve(app, "generated/looi-runtime.dev.js");
   nativeEnvironment.NSH_DEV_RESOLVE_ALIAS = JSON.stringify({
     "./generated/looi-runtime.js": runtime,
@@ -137,8 +125,10 @@ if (isAndroid && option("--device")) {
   const connected = inventory.split("\n").map(line=>line.trim().split(/\s+/)).some(fields=>fields[0]===requested && fields[1]==="device");
   if (!connected) throw new Error(`Android device is not connected: ${requested}`);
   const index = args.indexOf("--device");
-  if (index >= 0) args.splice(index,2);
-  else args.splice(args.findIndex(arg=>arg.startsWith("--device=")),1);
+  if (command !== "run" && command !== "dev") {
+    if (index >= 0) args.splice(index,2);
+    else args.splice(args.findIndex(arg=>arg.startsWith("--device=")),1);
+  }
 }
 if (isIos && (command === "run" || command.startsWith("probe-") || command.startsWith("linux-"))) {
   const device = option("--device");
@@ -198,7 +188,7 @@ const standardUiSteps =
     'await app.press("brand-zai")',
     'await app.waitFor("标准 API (国内 BigModel)")',
     `await app.screenshot(${JSON.stringify(resolve(repo, `docs/artifacts/nsh-node-compat/${uiTarget}-settings-zai.png`))})`,
-    'await app.press("nav-voice")',
+    'await app.press("model-tab-voice")',
     'await app.waitFor("语音服务")',
     `await app.screenshot(${JSON.stringify(resolve(repo, `docs/artifacts/nsh-node-compat/${uiTarget}-settings-voice.png`))})`,
     'await app.press("nav-body")',
@@ -234,7 +224,7 @@ const bilingualUiSteps = [
     "await app.press(\"brand-custom\")",
     "await app.waitFor(\"Custom endpoint · Selectable protocol\")",
     `await app.screenshot(${JSON.stringify(resolve(repo, "docs/artifacts/multilingual/ios-custom-en.png"))})`,
-    "await app.press(\"nav-voice\")",
+    "await app.press(\"model-tab-voice\")",
     "await app.waitFor(\"Voice service\")",
     `await app.screenshot(${JSON.stringify(resolve(repo, "docs/artifacts/multilingual/ios-voice-en.png"))})`,
     "await app.press(\"nav-home\")",

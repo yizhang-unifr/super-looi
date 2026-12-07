@@ -4,6 +4,8 @@ use super::pack::{ModelFamily, ResolvedPack, TtsError};
 #[cfg(not(target_os = "ios"))]
 use std::sync::atomic::AtomicU64;
 
+pub(crate) const PLAYBACK_RATE: u32 = 24_000;
+
 #[derive(Clone, Debug)]
 pub struct GeneratedPcm {
     pub cancelled: bool,
@@ -14,13 +16,59 @@ pub struct GeneratedPcm {
     pub rtf: f64,
 }
 
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+fn encode_sample(sample: f32) -> [u8; 2] {
+    let sample = if sample.is_finite() { sample } else { 0.0 };
+    let value = (sample.clamp(-1.0, 1.0) * 32768.0)
+        .round()
+        .clamp(-32768.0, 32767.0) as i16;
+    value.to_le_bytes()
+}
+
+/// Resample mono `[-1.0, 1.0]` f32 audio into mono PCM16LE bytes at `output_rate`.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn resample_to_pcm16(samples: &[f32], input_rate: u32, output_rate: u32) -> Vec<u8> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let step = input_rate.max(1) as f64 / output_rate.max(1) as f64;
+    let estimated_samples = ((samples.len() as f64) * (output_rate.max(1) as f64)
+        / (input_rate.max(1) as f64))
+        .ceil() as usize
+        + 4;
+    let mut output = Vec::with_capacity(estimated_samples * 2);
+    let mut previous: Option<f32> = None;
+    let mut next_output = 0.0_f64;
+    for (position, &sample) in samples.iter().enumerate() {
+        let current = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        match previous {
+            None => {
+                output.extend_from_slice(&encode_sample(current));
+                next_output = step;
+            }
+            Some(prev) => {
+                while next_output <= position as f64 {
+                    let fraction = (next_output - (position - 1) as f64) as f32;
+                    output.extend_from_slice(&encode_sample(prev + (current - prev) * fraction));
+                    next_output += step;
+                }
+            }
+        }
+        previous = Some(current);
+    }
+    output
+}
+
 #[cfg(target_os = "ios")]
 mod ios {
     use super::{
         super::pack::{ModelFamily, ResolvedPack, ResolvedPackFiles, TtsError},
-        GeneratedPcm,
+        GeneratedPcm, PLAYBACK_RATE, resample_to_pcm16,
     };
-    use crate::audio::pcm::{PLAYBACK_RATE, resample_to_pcm16};
     use serde_json::json;
     use std::{
         ffi::{CString, c_char, c_void},
@@ -163,8 +211,9 @@ mod ios {
         sample_rate: i32,
     }
 
-    type ProgressCallback =
-        Option<unsafe extern "C" fn(samples: *const f32, n: i32, progress: f32, arg: *mut c_void) -> i32>;
+    type ProgressCallback = Option<
+        unsafe extern "C" fn(samples: *const f32, n: i32, progress: f32, arg: *mut c_void) -> i32,
+    >;
 
     unsafe extern "C" {
         fn SherpaOnnxCreateOfflineTts(config: *const SherpaOnnxOfflineTtsConfig) -> *const c_void;

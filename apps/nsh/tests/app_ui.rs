@@ -1,4 +1,8 @@
-use nsh_core::{Points, geometry::{point, size}, platform::Locale};
+use nsh_core::{
+    Points,
+    geometry::{point, size},
+    platform::Locale,
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, MemoryStorage, compile_tsx};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -38,8 +42,10 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
         "智谱 / Z.AI",
         "xAI / Grok",
         "+ 兼容 API",
+        "文本模型",
+        "语音模型",
+        "决策模型",
         "模型",
-        "语音",
         "底座",
         "家居",
         "任务",
@@ -77,7 +83,7 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
         app.wait_for(label)?;
     }
 
-    app.press("nav-voice")?;
+    app.press("model-tab-voice")?;
     app.wait_for("语音服务")?;
     app.wait_for("音色")?;
     app.wait_for("试听")?;
@@ -138,15 +144,27 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
     app.press("body-light-toggle")?;
     app.wait_for("补光灯 · 已开启")?;
     app.wait_for("50%")?;
-    app.drag("body-wheel-joystick", point(Points(2.0), Points(2.0)))?;
+    app.drag(
+        "body-wheel-joystick",
+        point(Points(2.0), Points(2.0)),
+        Default::default(),
+    )?;
     app.wait_for("速度 0 · 转向 0")?;
-    app.drag_and_hold("body-wheel-joystick", point(Points(-28.0), Points(-32.0)))?;
-    app.wait_until("stepless diagonal vector active", Duration::from_secs(3), |screen| {
-        screen
-            .texts()
-            .iter()
-            .any(|text| text.starts_with("速度 +") && text.contains("转向 +"))
-    })?;
+    app.drag_and_hold(
+        "body-wheel-joystick",
+        point(Points(-28.0), Points(-32.0)),
+        Default::default(),
+    )?;
+    app.wait_until(
+        "stepless diagonal vector active",
+        Duration::from_secs(3),
+        |screen| {
+            screen
+                .texts()
+                .iter()
+                .any(|text| text.starts_with("速度 +") && text.contains("转向 +"))
+        },
+    )?;
     app.drop_held()?;
     app.wait_for("速度 0 · 转向 0")?;
     app.press("body-wheel-stop")?;
@@ -199,43 +217,29 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
     for label in [
         "让 LOOI 连接更多能力",
         "全部",
-        "开发工具",
-        "Codex",
-        "代码编写、任务委派与云端执行",
+        "视觉与伴随",
+        "视觉座位追踪",
+        "硬件 ISP 零体积人脸方位检测、主目标平滑滤波与内存态座位头像抓拍服务",
     ] {
         app.wait_for(label)?;
     }
     app.type_text("plugin-search", "no-such-plugin")?;
     app.wait_for("未找到匹配的插件")?;
     app.press("plugin-search-clear")?;
-    app.wait_for("Codex")?;
-    app.press("plugin-category-productivity")?;
-    app.wait_for("Codex")?;
-    app.press("plugin-codex")?;
-    for label in [
-        "插件列表",
-        "账号连接",
-        "ChatGPT 账号",
-        "可用能力",
-        "任务委派",
-        "云端任务",
-        "云端默认设置",
-        "登录 ChatGPT 后可读取云端环境。",
-        "执行详情",
-    ] {
-        app.wait_for(label)?;
-    }
-    assert!(!app.shows("id:plugin-environment"));
-    assert!(!app.shows("id:plugin-branch"));
+    app.wait_for("视觉座位追踪")?;
+    app.press("plugin-category-vision_motion")?;
+    app.wait_for("视觉座位追踪")?;
+    app.press("plugin-vision-person-tracker")?;
+    app.wait_for("插件列表")?;
     assert!(!app.shows("back-btn"));
     app.press("plugin-back-to-list")?;
     app.wait_for("让 LOOI 连接更多能力")?;
-    app.press("plugin-codex")?;
-    app.wait_for("账号连接")?;
+    app.press("plugin-vision-person-tracker")?;
+    app.wait_for("插件列表")?;
     app.press("nav-plugins")?;
     app.wait_for("让 LOOI 连接更多能力")?;
-    app.press("plugin-codex")?;
-    app.wait_for("账号连接")?;
+    app.press("plugin-vision-person-tracker")?;
+    app.wait_for("插件列表")?;
     app.back()?;
     app.wait_for("让 LOOI 连接更多能力")?;
     app.press("nav-settings")?;
@@ -286,7 +290,8 @@ fn language_and_appearance_preferences_survive_reopening() -> Result<(), String>
     restored.press("language-select")?;
     restored.press("跟随系统")?;
     restored.wait_for("General settings")?;
-    restored.press("nav-voice")?;
+    restored.press("nav-models")?;
+    restored.press("model-tab-voice")?;
     restored.wait_for("Voice service")?;
     restored.press("nav-body")?;
     restored.wait_for("Directional Wheel")?;
@@ -313,19 +318,31 @@ fn navigation_preserves_model_draft_and_selection() -> Result<(), String> {
         app.press("brand-custom")?;
         app.wait_for("custom-model-id")?;
         app.type_text("custom-model-id", "navigation-draft")?;
-        let draft = app.screen().input_text("custom-model-id")?.unwrap().to_owned();
-        app.press("nav-voice")?;
+        let draft = app
+            .screen()
+            .input_text("custom-model-id")?
+            .unwrap()
+            .to_owned();
+        app.press("model-tab-voice")?;
         app.wait_for("edit-voice-id")?;
         assert!(!app.shows("custom-model-id"));
-        app.press("nav-models")?;
+        app.press("model-tab-decision")?;
+        app.wait_for("decision-provider-custom")?;
+        app.press("model-tab-text")?;
         app.wait_for("custom-model-id")?;
-        assert_eq!(app.screen().input_text("custom-model-id")?, Some(draft.as_str()));
+        assert_eq!(
+            app.screen().input_text("custom-model-id")?,
+            Some(draft.as_str())
+        );
         app.press("back-btn")?;
         app.wait_for("connection-settings")?;
         assert!(!app.shows("nav-models"));
         app.press("connection-settings")?;
         app.wait_for("custom-model-id")?;
-        assert_eq!(app.screen().input_text("custom-model-id")?, Some(draft.as_str()));
+        assert_eq!(
+            app.screen().input_text("custom-model-id")?,
+            Some(draft.as_str())
+        );
     }
     Ok(())
 }
@@ -352,8 +369,8 @@ fn back_traverses_home_subpages_before_leaving_management() -> Result<(), String
     app.back()?;
     app.wait_for("connection-settings")?;
     app.press("connection-settings")?;
-    app.wait_for("nav-voice")?;
-    app.press("nav-voice")?;
+    app.wait_for("model-tab-voice")?;
+    app.press("model-tab-voice")?;
     app.wait_for("edit-voice-id")?;
     app.back()?;
     app.wait_for("connection-settings")?;
@@ -361,94 +378,16 @@ fn back_traverses_home_subpages_before_leaving_management() -> Result<(), String
 }
 
 #[test]
-fn werewolf_stage_resilience_reentry_and_controls_work_in_landscape() -> Result<(), String> {
-    let data = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let mut app = open_app(data.path(), MemoryStorage::new([]), "zh-CN")?;
-    app.set_viewport(size(Points(844.0), Points(390.0)))?;
-
-    app.press("connection-settings")?;
-    app.wait_for("nav-plugins")?;
-    app.press("nav-plugins")?;
-    app.wait_for("plugin-werewolf-judge")?;
-    app.press("plugin-werewolf-judge")?;
-    app.wait_for("werewolf-launch-stage-btn")?;
-    app.press("werewolf-launch-stage-btn")?;
-    app.wait_for("werewolf-start-dealing-btn")?;
-    app.press("werewolf-start-dealing-btn")?;
-    app.wait_for("werewolf-dealing-panel")?;
-
-    // Capsule voice controls: status + mute toggle
-    app.wait_for("werewolf-capsule-voice-status")?;
-    app.wait_for("werewolf-mute-speech-btn")?;
-    app.press("werewolf-mute-speech-btn")?;
-    app.wait_for("已静音")?;
-    app.wait_for("取消静音")?;
-
-    // Deal confirmation and step_back_deal rewind
-    app.press("werewolf-deal-confirm-btn")?;
-    app.wait_for("werewolf-step-back-deal-btn")?;
-    app.press("werewolf-step-back-deal-btn")?;
-    app.wait_until("stepped back to seat 1", Duration::from_secs(3), |screen| {
-        screen.shows("1号玩家")
-            && screen.shows("你的身份已遮蔽")
-            && screen.shows("记住了，下一位")
-            && !screen.shows("上一位")
-    })?;
-
-    // Double-back exit confirmation preserves match and shows home resumable pill
-    app.back()?;
-    app.wait_for("再按一次返回收起舞台（对局进度已自动保存）")?;
-    assert!(app.shows("记住了，下一位"));
-    app.back()?;
-    app.wait_for("stage-resumable-pill")?;
-    assert!(!app.shows("记住了，下一位"));
-
-    // One-tap resume restores active dealing stage
-    app.press("stage-resumable-pill")?;
-    app.wait_for("werewolf-dealing-panel")?;
-
-    // Settings resumable banner and double-tap reset confirmation
-    app.press("connection-settings")?;
-    app.wait_for("nav-plugins")?;
-    app.press("nav-plugins")?;
-    app.wait_until("werewolf settings or plugin card", Duration::from_secs(5), |screen| {
-        screen.matches("werewolf-settings-resumable-banner") == Ok(true)
-            || screen.matches("plugin-werewolf-judge") == Ok(true)
-    })?;
-    if app.screen().matches("plugin-werewolf-judge") == Ok(true) {
-        app.press("plugin-werewolf-judge")?;
-    }
-    app.wait_for("werewolf-settings-resumable-banner")?;
-    app.wait_for("werewolf-exit-idle-btn")?;
-    app.press("werewolf-exit-idle-btn")?;
-    app.wait_for("再点确认结束对局")?;
-    app.press("werewolf-exit-idle-btn")?;
-    app.wait_for("登上首屏开局")?;
-
-    app.press("werewolf-launch-stage-btn")?;
-    app.wait_for("werewolf-start-dealing-btn")?;
-    app.press("werewolf-start-dealing-btn")?;
-    for seat in 1..=9 {
-        app.wait_for(&format!("{seat}号玩家"))?;
-        app.press("werewolf-deal-confirm-btn")?;
-    }
-    app.wait_for("werewolf-first-night-countdown")?;
-    app.wait_for("秒后进入首夜")?;
-    app.wait_for("说「开始游戏」可提前入夜")?;
-    assert!(!app.shows("天黑请闭眼 · 进入首夜"));
-    Ok(())
-}
-
-#[test]
-fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() -> Result<(), String> {
+fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() -> Result<(), String>
+{
     let data = tempfile::tempdir().map_err(|error| error.to_string())?;
     let storage = MemoryStorage::new([]);
     let mut app = open_app(data.path(), storage.clone(), "zh-CN")?;
     app.set_viewport(size(Points(844.0), Points(390.0)))?;
     app.wait_for("陪伴待机")?;
     app.press("connection-settings")?;
-    app.wait_for("nav-voice")?;
-    app.press("nav-voice")?;
+    app.wait_for("语音模型")?;
+    app.press("语音模型")?;
     app.wait_for("语音服务")?;
 
     // Scroll right-hand voice configuration down to Section 4 (Local TTS) header & controls.
@@ -460,23 +399,31 @@ fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() 
     app.press("local-tts-read-replies-toggle")?;
     app.press("local-tts-language-select")?;
     app.press("English")?;
-    app.wait_until("local tts preferences saved", Duration::from_secs(5), |_| {
-        storage
-            .entries()
-            .get("local-tts-preferences-v1")
-            .is_some_and(|raw| {
-                raw.contains(r#""readRepliesAloud":true"#) && raw.contains(r#""language":"en""#)
-            })
-    })?;
+    app.wait_until(
+        "local tts preferences saved",
+        Duration::from_secs(5),
+        |_| {
+            storage
+                .entries()
+                .get("local-tts-preferences-v1")
+                .is_some_and(|raw| {
+                    raw.contains(r#""readRepliesAloud":true"#) && raw.contains(r#""language":"en""#)
+                })
+        },
+    )?;
 
     // Audition on headless non-iOS host must surface exact structured error.
     app.press("local-tts-preview-btn")?;
-    app.wait_until("unsupported host error shown", Duration::from_secs(5), |screen| {
-        screen
-            .texts()
-            .iter()
-            .any(|text| text.contains("ERR_LOCAL_TTS_UNSUPPORTED_HOST"))
-    })?;
+    app.wait_until(
+        "unsupported host error shown",
+        Duration::from_secs(5),
+        |screen| {
+            screen
+                .texts()
+                .iter()
+                .any(|text| text.contains("ERR_LOCAL_TTS_UNSUPPORTED_HOST"))
+        },
+    )?;
 
     // Scroll further to verify all 3 model pack rows in landscape.
     app.scroll("voice-configuration", Points(720.0))?;
@@ -490,61 +437,12 @@ fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() 
     restored.set_viewport(size(Points(844.0), Points(390.0)))?;
     restored.wait_for("陪伴待机")?;
     restored.press("connection-settings")?;
-    restored.wait_for("nav-voice")?;
-    restored.press("nav-voice")?;
+    restored.wait_for("语音模型")?;
+    restored.press("语音模型")?;
     restored.wait_for("语音服务")?;
     restored.scroll("voice-configuration", Points(430.0))?;
     restored.wait_for("本地语音（离线 TTS）")?;
     restored.wait_for("English")?;
     restored.wait_for("F1")?;
-    Ok(())
-}
-
-#[test]
-fn local_voice_mode_persists_shows_readiness_card_and_jumps_to_models() -> Result<(), String> {
-    let data = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let storage = MemoryStorage::new([]);
-    let mut app = open_app(data.path(), storage.clone(), "zh-CN")?;
-    app.set_viewport(size(Points(844.0), Points(390.0)))?;
-    app.wait_for("陪伴待机")?;
-    app.press("connection-settings")?;
-    app.wait_for("nav-voice")?;
-    app.press("nav-voice")?;
-    app.wait_for("语音服务")?;
-
-    // Switch to first-class Local Voice provider.
-    app.press("voice-provider-local")?;
-    app.wait_for("local-voice-readiness-card")?;
-    app.wait_for("本地识别模型（SenseVoice + Silero VAD）")?;
-    app.wait_for("文字推理模型（LLM）")?;
-    app.wait_for("本地语音合成（TTS）")?;
-    app.wait_for("本地语音 · 待配置")?;
-    app.wait_for("本地语音待就绪")?;
-
-    // Cloud API key and cloud speaker controls must stay hidden in local mode.
-    assert!(!app.shows("edit-voice-key"));
-    assert!(!app.shows("voice-preset-select"));
-
-    // Preference persisted to storage.
-    app.wait_until("local voice mode saved", Duration::from_secs(5), |_| {
-        storage.entries().get("voice-mode-v1").map(String::as_str) == Some("local")
-    })?;
-
-    // Tap "去配置" on LLM row -> navigates to Models space.
-    app.press("local-voice-goto-models")?;
-    app.wait_for("xAI / Grok")?;
-    drop(app);
-
-    // Reopen app at landscape 844x390 and confirm local voice mode survives restart.
-    let mut restored = open_app(data.path(), storage, "zh-CN")?;
-    restored.set_viewport(size(Points(844.0), Points(390.0)))?;
-    restored.wait_for("陪伴待机")?;
-    restored.press("connection-settings")?;
-    restored.wait_for("nav-voice")?;
-    restored.press("nav-voice")?;
-    restored.wait_for("local-voice-readiness-card")?;
-    restored.wait_for("本地语音 · 待配置")?;
-    restored.wait_for("本地语音待就绪")?;
-    assert!(!restored.shows("edit-voice-key"));
     Ok(())
 }

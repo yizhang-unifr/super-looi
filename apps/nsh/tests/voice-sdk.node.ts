@@ -231,6 +231,8 @@ test("OpenAI writes both tool results before requesting one continuation after r
 
 test("MOSS combines confirmed tool outputs into one continuation and ignores repeated acknowledgments", async (t) => {
   const h = await fixture(t, createMossLiveProtocol(), [fixtureTool()]);
+  h.push({ action: "input.speech.started", data: { turn_id: "u" } });
+  h.push({ action: "input.transcript.done", data: { turn_id: "u", text: "查两个文件" } });
   h.push({
     action: "response.function_call_arguments.done",
     data: { run_id: "r", call_id: "c1", name: "read", arguments: "{}" },
@@ -289,7 +291,16 @@ test("MOSS combines confirmed tool outputs into one continuation and ignores rep
     h.writes.filter((frame) => frame.action === "response.create").length,
     1,
   );
+  h.push({ action: "response.audio.started", data: { run_id: "continued" } });
+  await flush();
+  const turn = h.records.find(node => node.name === "realtime.user_turn")!;
+  const initial = h.records.find(node => node.attributes["langfuse.observation.metadata.responseId"] === "r" && node.type === "generation")!;
+  assert.equal(initial.parentSpanId, turn.spanId);
+  const continued = h.records.find(node => node.attributes["langfuse.observation.metadata.responseId"] === "continued")!;
+  assert.equal(continued.parentSpanId, initial.spanId);
+  assert.deepEqual(continued.attributes["langfuse.observation.metadata.sourceCallIds"], ["c1", "c2"]);
   const calls = h.records.filter(record => record.name === "realtime.tool_call");
+  assert.ok(calls.every(call => call.parentSpanId === initial.spanId));
   assert.equal(new Set(calls.map(record => record.spanId)).size, 2);
   assert.equal(calls.filter(record => record.endedAt !== undefined).length, 2);
 });
@@ -373,4 +384,45 @@ test("a tool result survives a failed send and keeps the delivery error on its t
   assert.equal(failedDelivery?.attributes["langfuse.observation.metadata.failureStage"], "tool.output");
   assert.equal(failedDelivery?.attributes["langfuse.observation.metadata.errorCode"], "EPIPE");
   assert.match(String(failedDelivery?.attributes["langfuse.observation.status_message"]), /socket write rejected/);
+});
+
+test("capture ticks keep their deadline and drain at most three real frames", async (t) => {
+  const { tick, scheduleTick } = await import("../runtime/voice/live-tick.js");
+  const { VoiceAudioPipeline } = await import("../runtime/voice/audio-pipeline.js");
+  const pipeline = new VoiceAudioPipeline();
+  let time = 100;
+  t.mock.method(performance, "now", () => time);
+  let delay = 0;
+  t.mock.method(globalThis, "setTimeout", (_fn, ms) => { delay = ms; return 1; });
+  const frames = Array.from({ length: 5 }, (_, n) => ({
+    pcm: new Uint8Array(640).fill(n + 1), timestampMs: n * 20, sampleRate: 16000,
+  }));
+  const writes: number[] = [];
+  const audio = {
+    status: () => ({ state: "running", queuedPlaybackMs: 0 }),
+    drainCapture: () => frames.splice(0),
+  };
+  const session = {
+    options: { audio, onAudioLevel: () => { time += 7; } },
+    audioPipeline: pipeline, purpose: "conversation",
+    sendAudio: async (frame: Uint8Array) => { writes.push(frame[0]); },
+    scheduleTick, tick,
+  };
+  tick.call(session as any);
+  await flush();
+  assert.equal(delay, 13);
+  assert.deepEqual(writes, [1, 2, 3]);
+  time = 147;
+  tick.call(session as any);
+  await flush();
+  assert.equal(delay, 6);
+  assert.deepEqual(writes, [1, 2, 3, 4, 5]);
+  time = 500;
+  tick.call(session as any);
+  await flush();
+  assert.equal(delay, 20);
+  assert.deepEqual(writes, [1, 2, 3, 4, 5, 0]);
+  delay = -1;
+  scheduleTick.call({ ...session, disposed: true } as any);
+  assert.equal(delay, -1);
 });

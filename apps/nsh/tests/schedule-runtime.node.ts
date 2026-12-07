@@ -622,7 +622,7 @@ test("Codex plugin exposes codex_cloud_status in normal & check_only modes and e
 
   const db = new DatabaseSync(":memory:");
   let lastCmdArgs: string[] = [];
-  let cliMode: "ok" | "unauth" | "http404" = "ok";
+  let cliMode: "ok" | "unauth" | "notFound" = "ok";
 
   const codexDef = codexDefinition({
     directory: path.join(tempCodexRoot, "plugins", "codex"),
@@ -676,7 +676,7 @@ test("Codex plugin exposes codex_cloud_status in normal & check_only modes and e
           };
         }
         lastCmdArgs = [...req.args];
-        if (cliMode === "http404") {
+        if (cliMode === "notFound") {
           return {
             id,
             cancel: () => {},
@@ -687,11 +687,11 @@ test("Codex plugin exposes codex_cloud_status in normal & check_only modes and e
               state: "execution_failed",
               exitCode: 1,
               stdout: "",
-              stderr: "GET https://chatgpt.com/backend-api/wham/tasks/task_x failed: HTTP 404 Not Found",
+              stderr: "Thread not found",
               failure: {
                 stage: req.stage,
-                code: 1,
-                reason: "GET https://chatgpt.com/backend-api/wham/tasks/task_x failed: HTTP 404 Not Found",
+                code: 5,
+                reason: "Thread not found",
               },
             }),
           };
@@ -752,7 +752,7 @@ test("Codex plugin exposes codex_cloud_status in normal & check_only modes and e
       new AbortController().signal,
     );
     assert.equal(Boolean((okRes as any).isError), false, JSON.stringify(okRes));
-    assert.deepEqual(lastCmdArgs, ["cloud", "status", "--", "task_cloud_1234"]);
+    assert.deepEqual(lastCmdArgs, ["status", "task_cloud_1234"]);
     assert.match((okRes.content[0] as { text: string }).text, /completed/);
 
     // Invalid taskId (non-matching characters) rejected cleanly
@@ -764,15 +764,15 @@ test("Codex plugin exposes codex_cloud_status in normal & check_only modes and e
     assert.equal((badRes as any).isError, true);
     assert.equal((badRes.details as any).failure.code, "ERR_INVALID_ARGUMENT");
 
-    // HTTP 404 failure preserves exact status code in details.failure
-    cliMode = "http404";
-    const err404Res = await statusTool.execute(
+    // Preserve the gRPC NOT_FOUND code in the tool receipt.
+    cliMode = "notFound";
+    const notFoundRes = await statusTool.execute(
       "call_3",
       { taskId: "task_cloud_9999" },
       new AbortController().signal,
     );
-    assert.equal((err404Res as any).isError, true);
-    assert.equal((err404Res.details as any).failure.code, 404);
+    assert.equal((notFoundRes as any).isError, true);
+    assert.equal((notFoundRes.details as any).failure.code, 5);
     cliMode = "ok";
 
     // Unauthenticated status failure returns structured details.failure
@@ -1649,5 +1649,132 @@ test("MobileRuntime bundle: GitHub PAT guards, adoptConversationSession persiste
     void releaseScheduleToolGate;
   } finally {
     await runtime2.close();
+  }
+});
+
+test("manage_schedule creates declarative folder with precheck dry-run, rolls back broken script, and supports test_precheck + reload", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nsh-sched-precheck-"));
+  const schedulesDir = path.join(root, "schedules");
+  const db = new DatabaseSync(path.join(root, "looi.sqlite"));
+  const store = new SqliteRuntimeStore(db);
+  const engine = new ScheduleEngine({
+    store,
+    schedulesDir,
+    getExecutor: () => undefined,
+  });
+  const tools = createScheduleTools({ engine });
+  const manageTool = tools.find((item) => item.name === "manage_schedule")!;
+
+  try {
+    // 1. Broken precheck script fails automatic dry-run and rolls back folder + SQLite rule.
+    const badRes = await manageTool.execute("call-bad", {
+      action: "create",
+      ruleId: "bad-watcher",
+      title: "Bad watcher",
+      prompt: "Should roll back",
+      triggerKind: "interval",
+      everySeconds: 120,
+      precheckScript: "import sys\nsys.stderr.write('syntax probe fail')\nsys.exit(3)\n",
+    });
+    assert.equal(badRes.isError, true);
+    assert.equal(engine.getRule("bad-watcher"), undefined);
+    assert.equal(fs.existsSync(path.join(schedulesDir, "bad-watcher")), false);
+
+    // 2. Valid precheck script succeeds dry-run and persists declarative directory.
+    const goodRes = await manageTool.execute("call-good", {
+      action: "create",
+      ruleId: "good-watcher",
+      title: "Good watcher",
+      prompt: "Summarize new change.",
+      triggerKind: "interval",
+      everySeconds: 120,
+      stopOnMatch: true,
+      precheckScript: 'import json\nprint(json.dumps({"trigger": False, "summary": "baseline ok"}))\n',
+    });
+    assert.notEqual(goodRes.isError, true);
+    const details = goodRes.details as {
+      created: boolean;
+      ruleDir: string;
+      precheckDryRun?: { outcome: string; summary?: string };
+    };
+    assert.equal(details.created, true);
+    assert.equal(details.ruleDir, path.join(schedulesDir, "good-watcher"));
+    assert.equal(details.precheckDryRun?.outcome, "unmatched");
+    assert.equal(details.precheckDryRun?.summary, "baseline ok");
+    assert.ok(fs.existsSync(path.join(details.ruleDir, "rule.json")));
+    assert.ok(fs.existsSync(path.join(details.ruleDir, "prompt.md")));
+    assert.ok(fs.existsSync(path.join(details.ruleDir, "precheck.py")));
+
+    // 3. action="test_precheck" runs inline script safely without mutating the saved rule.
+    const testRes = await manageTool.execute("call-test", {
+      action: "test_precheck",
+      precheckEntry: "probe.py",
+      precheckScript: 'print(\'{"trigger": true, "summary": "inline hit"}\')\n',
+    });
+    assert.equal((testRes.details as { result: { outcome: string; summary?: string } }).result.outcome, "matched");
+
+    // 4. External edit to prompt.md + action="reload" updates SQLite rule.
+    fs.writeFileSync(path.join(details.ruleDir, "prompt.md"), "Edited externally\n");
+    const reloadRes = await manageTool.execute("call-reload", { action: "reload" });
+    assert.equal((reloadRes.details as { synced: number }).synced, 1);
+    assert.equal(engine.getRule("good-watcher")?.prompt, "Edited externally");
+
+    // 5. precheckDescription stores on create and updates without overwriting or running dry-run.
+    const descCreateRes = await manageTool.execute("call-create-desc", {
+      action: "create",
+      ruleId: "desc-watcher",
+      title: "PR 监控",
+      prompt: "Notify user",
+      triggerKind: "interval",
+      everySeconds: 120,
+      precheckDescription: "  当 PR #42 的所有 CI 通过时触发  ",
+      precheckScript: 'import sys\nprint(\'{"trigger": false, "summary": "waiting"}\')\n',
+    });
+    const descCreated = descCreateRes.details as {
+      rule: { precheck?: { entry: string; description?: string } };
+      ruleDir: string;
+    };
+    assert.equal(descCreated.rule.precheck?.description, "当 PR #42 的所有 CI 通过时触发");
+
+    // Write a failing exit(9) script to prove updating only precheckDescription skips dry-run & preserves script.
+    const descScriptPath = path.join(descCreated.ruleDir, "precheck.py");
+    fs.writeFileSync(descScriptPath, "import sys\nsys.exit(9)\n");
+    const descUpdateRes = await manageTool.execute("call-update-desc", {
+      action: "update",
+      ruleId: "desc-watcher",
+      precheckDescription: "当 PR #42 通过检查且合入主干后触发",
+    });
+    const descUpdated = descUpdateRes.details as {
+      updated: boolean;
+      rule: { precheck?: { entry: string; description?: string } };
+      precheckDryRun?: unknown;
+    };
+    assert.equal(descUpdated.updated, true);
+    assert.equal(descUpdated.precheckDryRun, undefined);
+    assert.equal(descUpdated.rule.precheck?.entry, "precheck.py");
+    assert.equal(
+      descUpdated.rule.precheck?.description,
+      "当 PR #42 通过检查且合入主干后触发",
+    );
+    assert.equal(fs.readFileSync(descScriptPath, "utf8"), "import sys\nsys.exit(9)\n");
+
+    const badDescRes = await manageTool.execute("call-create-desc-only", {
+      action: "create",
+      ruleId: "desc-only-bad",
+      title: "Missing script",
+      prompt: "Notify",
+      triggerKind: "interval",
+      everySeconds: 120,
+      precheckDescription: "没有脚本的描述",
+    });
+    assert.equal(badDescRes.isError, true);
+    assert.match(
+      JSON.stringify(badDescRes),
+      /precheckDescription requires precheck configuration/,
+    );
+  } finally {
+    await engine.close();
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

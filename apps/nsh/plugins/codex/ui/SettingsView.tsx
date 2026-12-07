@@ -10,7 +10,8 @@ import {
 } from "nsh";
 import { Button } from "nsh/base";
 import { t } from "../../../i18n";
-import { ActionButton, SelectField, TextField } from "../../../ui/Controls";
+import { ActionButton, IconButton, LoadingIndicator, SelectField } from "../../../ui/Controls";
+import { formatCliDownloadProgress } from "../../../ui/plugins/cli-progress";
 import { PluginVectorIcon } from "../../../ui/plugins/PluginVectorIcon";
 import type { PluginViewContext } from "../../../ui/plugins/ui-contracts";
 import type { CodexPluginCommand, CodexPluginState } from "../contracts";
@@ -19,10 +20,9 @@ export function CodexSettingsView(props: {
   ctx: PluginViewContext<CodexPluginState, CodexPluginCommand>;
 }) {
   const environment = signal("");
-  const branch = signal("");
   const details = signal(false);
   const cloudLoading = signal(false);
-  const updateAction = signal<"check_cli_update" | "install_cli_update" | undefined>(undefined);
+  const updateAction = signal<"install_cli" | "check_cli_update" | "install_cli_update" | undefined>(undefined);
 
   const wide = () => windowSize().width >= 600;
   const busy = () => props.ctx.busy();
@@ -51,8 +51,13 @@ export function CodexSettingsView(props: {
       cloudLoading.set(false);
     }
   };
+  const isCliInstalling = () =>
+    state()?.cliStatus === "installing" ||
+    updateAction() === "install_cli" ||
+    updateAction() === "install_cli_update";
+  const isCliError = () => state()?.cliStatus === "error";
   const updateCli = async () => {
-    const type = state()?.cliUpdateAvailable ? "install_cli_update" : "check_cli_update";
+    const type = state()?.cliInstallRequired ? "install_cli" : state()?.cliUpdateAvailable ? "install_cli_update" : "check_cli_update";
     updateAction.set(type);
     try {
       await props.ctx.sendCommand({ type });
@@ -61,8 +66,10 @@ export function CodexSettingsView(props: {
     }
   };
   const updateLabel = () => {
-    if (updateAction() === "install_cli_update") return t("pluginCliInstalling");
+    if (isCliInstalling()) return t("pluginCliInstalling");
     if (updateAction() === "check_cli_update") return t("pluginCliChecking");
+    if (isCliError() && state()?.cliInstallRequired) return t("pluginCliRetryInstall");
+    if (state()?.cliInstallRequired) return t("pluginCliFirstInstall");
     if (state()?.cliUpdateAvailable) return `${t("pluginCliInstall")} ${state()?.latestCliVersion}`;
     return t("pluginCliCheck");
   };
@@ -71,12 +78,10 @@ export function CodexSettingsView(props: {
     const st = props.ctx.state();
     const cfg = props.ctx.configuration();
     const envVal = st?.environment ?? cfg.environment ?? "";
-    const branchVal = st?.branch ?? cfg.branch ?? "";
-    const nextKey = JSON.stringify([props.ctx.pluginId, envVal, branchVal]);
+    const nextKey = JSON.stringify([props.ctx.pluginId, envVal]);
     if (syncedKey !== nextKey) {
       syncedKey = nextKey;
       environment.set(envVal);
-      branch.set(branchVal);
     }
   });
 
@@ -100,6 +105,8 @@ export function CodexSettingsView(props: {
 
   const statusDotClass = () => {
     if (!enabled()) return "w-2 h-2 rounded-full bg-subtle-text";
+    if (isCliInstalling()) return "w-2 h-2 rounded-full bg-warning";
+    if (isCliError()) return "w-2 h-2 rounded-full bg-destructive";
     const a = auth()?.state;
     if (a === "signed_in") return "w-2 h-2 rounded-full bg-verified";
     if (a === "authorizing") return "w-2 h-2 rounded-full bg-warning";
@@ -109,6 +116,9 @@ export function CodexSettingsView(props: {
 
   const statusLabel = () => {
     if (!enabled()) return t("pluginDisabled");
+    if (isCliInstalling()) return formatCliDownloadProgress(state()?.cliProgress, props.ctx.locale(), t("pluginCliInstalling"));
+    if (isCliError()) return t("pluginCliError");
+    if (state()?.cliInstallRequired) return t("pluginCliMissing");
     if (authorizing()) return t("pluginAuthorizing");
     if (signedIn()) return t("pluginSignedIn");
     if (auth()?.state === "unavailable") return t("pluginAccountUnavailable");
@@ -183,7 +193,7 @@ export function CodexSettingsView(props: {
               </View>
 
               <View class="shrink-0">
-                <If when={!signedIn() && !authorizing()}>
+                <If when={Boolean(state()?.cliVersion) && !signedIn() && !authorizing()}>
                   <ActionButton
                     testID="plugin-login"
                     compact
@@ -251,8 +261,9 @@ export function CodexSettingsView(props: {
                     );
                   }}
                 />
-                <ActionButton
-                  compact
+                <IconButton
+                  icon="copy"
+                  kind="outline"
                   label={t("copyLink")}
                   onPress={() => {
                     const url = auth()?.url;
@@ -271,32 +282,46 @@ export function CodexSettingsView(props: {
               </Text>
             </If>
 
-            <If when={Boolean(state()?.cliVersion)}>
-              <View class="border-t border-border pt-2.5 flex-row flex-wrap items-center justify-between gap-2">
-                <View class="gap-0.5">
-                  <Text testID="plugin-cli-version" class="text-foreground text-xs font-mono">
-                    Codex CLI {state()?.cliVersion}
-                  </Text>
-                  <If when={Boolean(state()?.latestCliVersion && !state()?.cliUpdateAvailable)}>
-                    <Text class="text-muted-foreground text-xs">{t("pluginCliUpToDate")}</Text>
-                  </If>
+            <If when={Boolean(state()?.cliVersion || state()?.cliInstallRequired || isCliInstalling() || isCliError())}>
+              <View class="border-t border-border pt-2.5 gap-2">
+                <View class="flex-row flex-wrap items-center justify-between gap-2">
+                  <View class="flex-1 min-w-0 gap-0.5">
+                    <Text testID="plugin-cli-version" class="text-foreground text-xs font-mono">
+                      Codex CLI {state()?.cliVersion ?? ""}
+                    </Text>
+                    <If when={Boolean(state()?.latestCliVersion && !state()?.cliUpdateAvailable)}>
+                      <Text class="text-muted-foreground text-xs">{t("pluginCliUpToDate")}</Text>
+                    </If>
+                  </View>
+                  <ActionButton
+                    testID="plugin-cli-update"
+                    compact
+                    kind={isCliError() ? "primary" : undefined}
+                    label={updateLabel()}
+                    disabled={busy() || authorizing() || !enabled() || isCliInstalling()}
+                    onPress={() => { void updateCli(); }}
+                  />
                 </View>
-                <ActionButton
-                  testID="plugin-cli-update"
-                  compact
-                  label={updateLabel()}
-                  disabled={busy() || authorizing() || !enabled()}
-                  onPress={() => { void updateCli(); }}
-                />
+
+                <If when={isCliInstalling()}>
+                  <LoadingIndicator
+                    inline
+                    label={formatCliDownloadProgress(
+                      state()?.cliProgress,
+                      props.ctx.locale(),
+                      t("pluginCliInstalling"),
+                    )}
+                  />
+                </If>
               </View>
             </If>
 
             <If when={!catalogFailure() && Boolean(diagnosticError())}>
-              <View class="rounded-xl bg-muted border border-destructive px-3 py-2">
-                <Text testID="plugin-error" class="text-destructive text-xs">
+              <Scroll class="max-h-28 rounded-xl bg-muted border border-destructive px-3 py-2">
+                <Text testID="plugin-error" class="text-destructive text-xs font-mono">
                   {diagnosticError()}
                 </Text>
-              </View>
+              </Scroll>
             </If>
           </View>
 
@@ -376,33 +401,19 @@ export function CodexSettingsView(props: {
                     ...(catalog() ?? []).map((entry) => ({
                       value: entry.id,
                       title: entry.name,
-                      group: t(entry.scope === "legacy" ? "pluginCloudLegacy" : entry.scope === "workspace" ? "pluginCloudWorkspace" : "pluginCloudPersonal"),
+                      group: t(entry.scope === "workspace" ? "pluginCloudWorkspace" : "pluginCloudPersonal"),
                     })),
                   ]}
                   value={selectedEnvironment()?.id ?? ""}
                   disabled={busy()}
                   onChange={(value) => {
-                    if (selectedEnvironment()?.id !== value) branch.set("");
                     environment.set(value);
                   }}
                 />
               </If>
 
-              <If when={selectedEnvironment()?.scope === "legacy"}>
-                <TextField
-                  testID="plugin-branch"
-                  compact
-                  label={t("pluginBranch")}
-                  value={branch()}
-                  onChange={branch.set}
-                  placeholder={t("pluginBranchCliDefault")}
-                />
-              </If>
-              <If when={Boolean(selectedEnvironment() && selectedEnvironment()?.scope !== "legacy")}>
+              <If when={Boolean(selectedEnvironment())}>
                 <Text class="text-muted-foreground text-xs">{t("pluginCloudSavedBranch")}</Text>
-                <If when={Boolean(state()?.currentCloudSubmitUnsupported)}>
-                  <Text testID="plugin-cloud-compatibility" class="text-foreground text-xs font-medium">{t("pluginCloudCurrentUnavailable")}</Text>
-                </If>
               </If>
 
               <View class="flex-row flex-wrap justify-between gap-2 pt-0.5">
@@ -428,7 +439,6 @@ export function CodexSettingsView(props: {
                       if (!selected) return;
                       void props.ctx.configure({
                         environment: selected.id,
-                        branch: selected.scope === "legacy" ? branch() : "",
                       }).then(() => {
                         if (!props.ctx.uiError()) props.ctx.notify(t("pluginSettingsSaved"));
                       });

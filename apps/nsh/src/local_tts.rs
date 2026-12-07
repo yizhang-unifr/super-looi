@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 mod ffi;
 mod pack;
 
-use crate::audio::pcm::PLAYBACK_RATE;
+use crate::local_tts::ffi::PLAYBACK_RATE;
 use ffi::OfflineTtsEngine;
 use pack::{
     DownloadProgress, ResolvedPackFiles, TtsError, download_and_stage_pack, inspect_all_packs,
@@ -728,9 +728,10 @@ mod tests {
 
     #[test]
     fn parses_valid_and_rejects_invalid_student_manifest() {
-        let default_sid =
-            parse_student_manifest(r#"{"name":"LOOI Student","version":"1.0","sample_rate":22050}"#)
-                .unwrap();
+        let default_sid = parse_student_manifest(
+            r#"{"name":"LOOI Student","version":"1.0","sample_rate":22050}"#,
+        )
+        .unwrap();
         assert_eq!(default_sid.sid, 0);
         assert_eq!(default_sid.sample_rate, Some(22050));
         assert_eq!(default_sid.name.as_deref(), Some("LOOI Student"));
@@ -882,7 +883,9 @@ mod tests {
 
         #[cfg(not(target_os = "ios"))]
         {
-            let err = OfflineTtsEngine::load(&resolved).err().expect("non-iOS error");
+            let err = OfflineTtsEngine::load(&resolved)
+                .err()
+                .expect("non-iOS error");
             assert_eq!(err.stage, "local_tts.host");
             assert_eq!(err.code, "ERR_LOCAL_TTS_UNSUPPORTED_HOST");
         }

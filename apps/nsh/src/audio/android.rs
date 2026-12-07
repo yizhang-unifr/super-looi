@@ -1,21 +1,24 @@
 //! AAudio is loaded on demand, so Android <26 can still load the application.
-use super::{SharedAudio, pcm};
+use super::aec::{AecEngine, AecMode, AecTelemetry};
+use super::{CascadedAudioEvent, SharedAudio, pcm};
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JString, JValue},
+    sys::{jboolean, jint},
 };
 use std::{
     collections::VecDeque,
     ffi::{CStr, c_char, c_void},
     ptr,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
 };
 
 static JAVA: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
+static SYSTEM_TTS_SHARED: Mutex<Option<Arc<Mutex<SharedAudio>>>> = Mutex::new(None);
 
 /// Registered by the app-owned Application plugin, independent of JNI_OnLoad.
 #[unsafe(no_mangle)]
@@ -121,263 +124,52 @@ pub fn request_permission() -> Result<String, String> {
     java_string("requestVoicePermission")
 }
 
-type Handle = *mut c_void;
-type SetInt = unsafe extern "C" fn(Handle, i32);
-type ResultCall = unsafe extern "C" fn(Handle) -> i32;
-type GetInt = unsafe extern "C" fn(Handle) -> i32;
-type GetLong = unsafe extern "C" fn(Handle) -> i64;
-type Transfer = unsafe extern "C" fn(Handle, *mut c_void, i32, i64) -> i32;
-
-#[link(name = "dl")]
-unsafe extern "C" {
-    fn dlopen(name: *const c_char, flags: i32) -> Handle;
-    fn dlsym(handle: Handle, name: *const c_char) -> Handle;
+fn attach_voice_aec(session_id: i32) -> Result<String, String> {
+    with_java(|env, class| {
+        let value = env
+            .call_static_method(
+                class,
+                "attachVoiceAec",
+                "(I)Ljava/lang/String;",
+                &[JValue::Int(session_id)],
+            )?
+            .l()?;
+        let value = JString::from(value);
+        Ok(env.get_string(&value)?.into())
+    })
 }
 
-struct Api {
-    create: unsafe extern "C" fn(*mut Handle) -> i32,
-    delete: ResultCall,
-    set_direction: SetInt,
-    set_rate: SetInt,
-    set_channels: SetInt,
-    set_format: SetInt,
-    set_usage: Option<SetInt>,
-    set_input_preset: Option<SetInt>,
-    open: unsafe extern "C" fn(Handle, *mut Handle) -> i32,
-    close: ResultCall,
-    start: ResultCall,
-    stop: ResultCall,
-    pause: ResultCall,
-    flush: ResultCall,
-    state: GetInt,
-    wait: unsafe extern "C" fn(Handle, i32, *mut i32, i64) -> i32,
-    rate: GetInt,
-    channels: GetInt,
-    format: GetInt,
-    device: GetInt,
-    read: Transfer,
-    write: Transfer,
-    frames_written: GetLong,
-    frames_read: GetLong,
-}
+include!("android_tts_events.rs");
 
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+include!("aaudio.rs");
 
-impl Api {
-    fn await_state(
-        &self,
-        handle: Handle,
-        expected: i32,
-        running: &AtomicBool,
-    ) -> Result<(), String> {
-        for _ in 0..10 {
-            if !running.load(Ordering::Acquire) {
-                return Err("Voice audio was stopped".into());
-            }
-            let current = unsafe { (self.state)(handle) };
-            if current == expected {
-                return Ok(());
-            }
-            let mut next = current;
-            let result = unsafe { (self.wait)(handle, current, &mut next, 20_000_000) };
-            if result != 0 {
-                return Err("Native audio state transition failed or timed out".into());
-            }
-        }
-        Err("Native audio state transition did not complete".into())
-    }
-
-    fn clear_output(&self, handle: Handle, running: &AtomicBool) -> Result<(), String> {
-        if unsafe { (self.pause)(handle) } != 0 {
-            return Err("Native speaker could not pause safely".into());
-        }
-        self.await_state(handle, 6, running)?; // PAUSED
-        if unsafe { (self.flush)(handle) } != 0 {
-            return Err("Native speaker could not clear queued speech".into());
-        }
-        self.await_state(handle, 8, running)?; // FLUSHED
-        if unsafe { (self.start)(handle) } != 0 {
-            return Err("Native speaker could not resume".into());
-        }
-        self.await_state(handle, 4, running) // STARTED
-    }
-
-    fn get() -> Result<&'static Self, String> {
-        API.get_or_init(Self::load).as_ref().map_err(Clone::clone)
-    }
-    fn load() -> Result<Self, String> {
-        // The handle deliberately lives for the process lifetime. Function
-        // pointers must remain valid until the last audio worker exits.
-        unsafe {
-            let library = dlopen(c"libaaudio.so".as_ptr(), 2);
-            if library.is_null() {
-                return Err("Native voice audio requires Android API 26 or later".into());
-            }
-            fn symbol(library: Handle, name: &CStr) -> Result<Handle, String> {
-                let pointer = unsafe { dlsym(library, name.as_ptr()) };
-                if pointer.is_null() {
-                    Err("Native AAudio API unavailable on this Android version".into())
-                } else {
-                    Ok(pointer)
-                }
-            }
-            macro_rules! required {
-                ($name:literal, $ty:ty) => {
-                    std::mem::transmute::<Handle, $ty>(symbol(library, $name)?)
-                };
-            }
-            macro_rules! optional {
-                ($name:literal) => {{
-                    let p = dlsym(library, $name.as_ptr());
-                    if p.is_null() {
-                        None
-                    } else {
-                        Some(std::mem::transmute::<Handle, SetInt>(p))
-                    }
-                }};
-            }
-            Ok(Self {
-                create: required!(
-                    c"AAudio_createStreamBuilder",
-                    unsafe extern "C" fn(*mut Handle) -> i32
-                ),
-                delete: required!(c"AAudioStreamBuilder_delete", ResultCall),
-                set_direction: required!(c"AAudioStreamBuilder_setDirection", SetInt),
-                set_rate: required!(c"AAudioStreamBuilder_setSampleRate", SetInt),
-                set_channels: required!(c"AAudioStreamBuilder_setChannelCount", SetInt),
-                set_format: required!(c"AAudioStreamBuilder_setFormat", SetInt),
-                set_usage: optional!(c"AAudioStreamBuilder_setUsage"),
-                set_input_preset: optional!(c"AAudioStreamBuilder_setInputPreset"),
-                open: required!(
-                    c"AAudioStreamBuilder_openStream",
-                    unsafe extern "C" fn(Handle, *mut Handle) -> i32
-                ),
-                close: required!(c"AAudioStream_close", ResultCall),
-                start: required!(c"AAudioStream_requestStart", ResultCall),
-                stop: required!(c"AAudioStream_requestStop", ResultCall),
-                pause: required!(c"AAudioStream_requestPause", ResultCall),
-                flush: required!(c"AAudioStream_requestFlush", ResultCall),
-                state: required!(c"AAudioStream_getState", GetInt),
-                wait: required!(
-                    c"AAudioStream_waitForStateChange",
-                    unsafe extern "C" fn(Handle, i32, *mut i32, i64) -> i32
-                ),
-                rate: required!(c"AAudioStream_getSampleRate", GetInt),
-                channels: required!(c"AAudioStream_getChannelCount", GetInt),
-                format: required!(c"AAudioStream_getFormat", GetInt),
-                device: required!(c"AAudioStream_getDeviceId", GetInt),
-                read: required!(c"AAudioStream_read", Transfer),
-                write: required!(c"AAudioStream_write", Transfer),
-                frames_written: required!(c"AAudioStream_getFramesWritten", GetLong),
-                frames_read: required!(c"AAudioStream_getFramesRead", GetLong),
-            })
-        }
-    }
-
-    fn stream(&'static self, input: bool) -> Result<Stream, String> {
-        unsafe {
-            let mut builder = ptr::null_mut();
-            if (self.create)(&mut builder) != 0 || builder.is_null() {
-                return Err("Cannot create native voice audio stream".into());
-            }
-            (self.set_direction)(builder, if input { 1 } else { 0 });
-            (self.set_rate)(
-                builder,
-                if input {
-                    pcm::CAPTURE_RATE
-                } else {
-                    pcm::PLAYBACK_RATE
-                } as i32,
-            );
-            (self.set_channels)(builder, 1);
-            (self.set_format)(builder, 1); // AAUDIO_FORMAT_PCM_I16
-            if input {
-                if let Some(set) = self.set_input_preset {
-                    set(builder, 7);
-                }
-            } else if let Some(set) = self.set_usage {
-                set(builder, 2);
-            }
-            let mut handle = ptr::null_mut();
-            let result = (self.open)(builder, &mut handle);
-            (self.delete)(builder);
-            if result != 0 || handle.is_null() {
-                return Err(format!(
-                    "Native {} device unavailable ({result}); check permission and route",
-                    if input { "microphone" } else { "speaker" }
-                ));
-            }
-            let stream = Stream {
-                handle: handle as usize,
-                api: self,
-            };
-            let expected_rate = if input {
-                pcm::CAPTURE_RATE
-            } else {
-                pcm::PLAYBACK_RATE
-            } as i32;
-            if (self.rate)(handle) != expected_rate
-                || (self.channels)(handle) != 1
-                || (self.format)(handle) != 1
-            {
-                return Err("Native device cannot provide the required mono PCM format".into());
-            }
-            let status = (self.start)(handle);
-            if status != 0 {
-                return Err(format!("AAudioStream_requestStart failed ({status})"));
-            }
-            Ok(stream)
-        }
-    }
-}
-
-struct Stream {
-    handle: usize,
-    api: &'static Api,
-}
-
-struct PlayedChunk {
-    end_frame: i64,
-    samples: usize,
-    cue_samples: usize,
-}
-
-fn retire_played(
-    shared: &SharedAudio,
-    chunks: &mut VecDeque<PlayedChunk>,
-    frame: i64,
-    generation: u64,
-) {
-    if let Ok(mut state) = shared.lock() {
-        if state.generation != generation {
-            chunks.clear();
-            return;
-        }
-        while chunks.front().is_some_and(|chunk| chunk.end_frame <= frame) {
-            let chunk = chunks.pop_front().unwrap();
-            state.pending_samples = state.pending_samples.saturating_sub(chunk.samples);
-            state.cue_pending_samples = state.cue_pending_samples.saturating_sub(chunk.cue_samples);
-        }
-    }
-}
-impl Drop for Stream {
-    fn drop(&mut self) {
-        unsafe {
-            (self.api.stop)(self.handle as Handle);
-            (self.api.close)(self.handle as Handle);
-        }
-    }
-}
+include!("android_gain.rs");
 
 pub struct Audio {
+    telemetry: AecTelemetry,
+    aec: Option<Arc<AecEngine>>,
     shared: SharedAudio,
     running: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
     device: Arc<AtomicI32>,
+    gain_cmd: Arc<AtomicU64>,
 }
 
 impl Audio {
-    pub fn start(shared: SharedAudio, capture: bool, resume_focus: bool) -> Result<Self, String> {
+    pub fn aec_status(&self, _mode: AecMode) -> AecTelemetry {
+        let mut status = self.telemetry.clone();
+        if let Some(aec) = &self.aec {
+            (status.delay_ms, status.erle_db) = aec.metrics();
+        }
+        status
+    }
+
+    pub fn start(
+        shared: SharedAudio,
+        mode: AecMode,
+        capture: bool,
+        resume_focus: bool,
+    ) -> Result<Self, String> {
         let api = Api::get()?;
         if capture && permission() != "granted" {
             return Err(format!("Microphone permission is {}", permission()));
@@ -401,27 +193,55 @@ impl Audio {
             fail(&shared, code, detail);
             return Err(focus_error);
         }
+        let mut telemetry = AecTelemetry::idle(mode);
+        if capture && matches!(mode, AecMode::Auto | AecMode::Software) {
+            telemetry.software();
+        }
         let mut audio = Self {
+            aec: telemetry.active.then(|| Arc::new(AecEngine::new())),
+            telemetry,
             shared,
             running: Arc::new(AtomicBool::new(true)),
             workers: Vec::new(),
             device: Arc::new(AtomicI32::new(0)),
+            gain_cmd: Arc::new(AtomicU64::new(pack_gain_command(1.0, 0, 0))),
         };
-        let output = api.stream(false)?;
+        let output = api.stream(false, false)?;
         audio.device.store(
             unsafe { (api.device)(output.handle as Handle) },
             Ordering::Release,
         );
         let input = if capture {
-            Some(api.stream(true)?)
+            Some(api.stream(true, mode == AecMode::System)?)
         } else {
             None
         };
         if let Some(input) = input {
+            if mode == AecMode::System {
+                let sid = api
+                    .get_session_id
+                    .map(|get| unsafe { get(input.handle as Handle) })
+                    .unwrap_or(-1);
+                let result = attach_voice_aec(sid)
+                    .unwrap_or_else(|e| format!("AEC_ERROR:attachVoiceAec:{e}"));
+                audio.telemetry.backend = "android_hal".into();
+                audio.telemetry.system_available = matches!(
+                    result.as_str(),
+                    "OK:enabled=true" | "AEC_CREATE_NULL" | "AEC_GET_ENABLED_FALSE"
+                ) || result.starts_with("AEC_ENABLE_FAILED_");
+                audio.telemetry.system_enabled = result == "OK:enabled=true";
+                audio.telemetry.active = audio.telemetry.system_enabled;
+                if !audio.telemetry.active {
+                    audio.telemetry.detail = result;
+                }
+            }
+            let aec = audio.aec.clone();
             let shared = audio.shared.clone();
             let running = audio.running.clone();
             audio.workers.push(thread::spawn(move || {
                 let mut buffer = [0i16; 320];
+                let mut bytes = Vec::with_capacity(buffer.len() * 2);
+                let mut clean = Vec::with_capacity(buffer.len());
                 while running.load(Ordering::Acquire) {
                     let count = unsafe {
                         (api.read)(
@@ -443,8 +263,19 @@ impl Audio {
                         break;
                     }
                     if count > 0 && running.load(Ordering::Acquire) {
-                        let mut bytes = Vec::with_capacity(count as usize * 2);
-                        for sample in &buffer[..count as usize] {
+                        bytes.clear();
+                        let raw = &buffer[..count as usize];
+                        let samples = if let Some(aec) = &aec {
+                            if let Err(e) = aec.process_capture_16k_i16(raw, &mut clean) {
+                                fail(&shared, "AEC_PROCESS", &e);
+                                running.store(false, Ordering::Release);
+                                break;
+                            }
+                            clean.as_slice()
+                        } else {
+                            raw
+                        };
+                        for sample in samples {
                             bytes.extend_from_slice(&sample.to_le_bytes());
                         }
                         if let Ok(mut state) = shared.lock() {
@@ -458,10 +289,13 @@ impl Audio {
         let shared = audio.shared.clone();
         let running = audio.running.clone();
         let device = audio.device.clone();
+        let gain_cmd = audio.gain_cmd.clone();
+        let aec = audio.aec.clone();
         audio.workers.push(thread::spawn(move || {
             let mut seen_generation = 0;
             let mut focus_tick = 0u32;
             let mut played_chunks = VecDeque::new();
+            let mut ramp = GainRamp::new();
             while running.load(Ordering::Acquire) {
                 // The application marks focus lost when it backgrounds. This
                 // native check also runs while JS is suspended or disconnected.
@@ -476,12 +310,13 @@ impl Audio {
                     running.store(false, Ordering::Release);
                     break;
                 }
-                let mut buffer = [0i16; 480];
+                ramp.sync(gain_cmd.load(Ordering::Acquire));
+                let mut raw_buffer = [0i16; 480];
                 let (count, cue_count, generation) = match shared.lock() {
                     Ok(mut state) => {
-                        let count = state.playback.len().min(buffer.len());
+                        let count = state.playback.len().min(raw_buffer.len());
                         let cue_count = state.cue_queued_samples.min(count);
-                        for sample in &mut buffer[..count] {
+                        for sample in &mut raw_buffer[..count] {
                             *sample = state.playback.pop_front().unwrap();
                         }
                         (count, cue_count, state.generation)
@@ -493,12 +328,16 @@ impl Audio {
                 };
                 if generation != seen_generation {
                     played_chunks.clear();
-                    if let Err(error) = api.clear_output(output.handle as Handle, &running) {
+                    if let Err((code, error)) = api.clear_output(output.handle as Handle, &running)
+                    {
                         if running.load(Ordering::Acquire) {
-                            fail(&shared, "", &error);
+                            fail(&shared, &code, &error);
                         }
                         running.store(false, Ordering::Release);
                         break;
+                    }
+                    if let Some(aec) = &aec {
+                        aec.reset_render();
                     }
                     seen_generation = generation;
                 }
@@ -515,10 +354,13 @@ impl Audio {
                     unsafe { (api.frames_read)(output.handle as Handle) },
                     generation,
                 );
+                let mut scaled_buffer = [0i16; 480];
+                let mut next_ramp = ramp;
+                next_ramp.apply(&raw_buffer, &mut scaled_buffer);
                 let written = unsafe {
                     (api.write)(
                         output.handle as Handle,
-                        buffer.as_mut_ptr().cast(),
+                        scaled_buffer.as_mut_ptr().cast(),
                         480,
                         20_000_000,
                     )
@@ -534,16 +376,37 @@ impl Audio {
                     running.store(false, Ordering::Release);
                     break;
                 }
+                let written_usize = written as usize;
+                if written_usize > 0
+                    && let Some(aec) = &aec
+                {
+                    let handle = output.handle as Handle;
+                    let queued =
+                        unsafe { (api.frames_written)(handle) - (api.frames_read)(handle) }.max(0);
+                    if let Err(e) = aec.push_render_24k_i16(
+                        &scaled_buffer[..written_usize],
+                        Some((queued / 24).min(500) as i32),
+                    ) {
+                        fail(&shared, "AEC_RENDER", &e);
+                        running.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+                if written_usize >= scaled_buffer.len() {
+                    ramp = next_ramp;
+                } else {
+                    ramp.advance(written_usize);
+                }
                 if let Ok(mut state) = shared.lock() {
                     if state.generation == generation {
-                        let consumed = count.min(written as usize);
+                        let consumed = count.min(written_usize);
                         let cue_written = cue_count.min(consumed);
                         state.cue_queued_samples =
                             state.cue_queued_samples.saturating_sub(cue_written);
                         if consumed != 0 {
                             let end_frame =
                                 unsafe { (api.frames_written)(output.handle as Handle) }
-                                    - (written as usize - consumed) as i64;
+                                    - (written_usize - consumed) as i64;
                             played_chunks.push_back(PlayedChunk {
                                 end_frame,
                                 samples: consumed,
@@ -551,8 +414,8 @@ impl Audio {
                             });
                         }
                         // A partial timed write must keep speech that has not
-                        // reached the device, in order, before the next chunk.
-                        for &sample in buffer[consumed..count].iter().rev() {
+                        // reached the device, unscaled and in order, before the next chunk.
+                        for &sample in raw_buffer[consumed..count].iter().rev() {
                             state.playback.push_front(sample);
                         }
                     }
@@ -575,6 +438,13 @@ impl Audio {
     }
     pub fn clear_playback(&mut self) { /* Worker observes generation and flushes native output. */
     }
+    pub fn set_playback_gain(&mut self, gain_linear: f64, ramp_ms: u32) -> Result<(), String> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err("audio.duck:ERR_INTERRUPTED:Voice audio was interrupted".into());
+        }
+        store_gain_command(&self.gain_cmd, gain_linear, ramp_ms);
+        Ok(())
+    }
     pub fn refresh(&mut self) {
         if self.running.load(Ordering::Acquire) && report_interruption(&self.shared) {
             self.running.store(false, Ordering::Release);
@@ -587,14 +457,7 @@ impl Audio {
 
 fn fail(shared: &SharedAudio, code: &str, error: &str) {
     if let Ok(mut state) = shared.lock() {
-        if !state.error.is_empty() {
-            return;
-        }
-        state.error = error.into();
-        state.error_code = code.into();
-        state.capture.clear();
-        state.partial.clear();
-        state.clear_playback();
+        state.fail(code, error);
     }
 }
 
@@ -607,3 +470,5 @@ impl Drop for Audio {
         end_streams();
     }
 }
+
+include!("android_tts.rs");
