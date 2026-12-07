@@ -747,3 +747,49 @@ test("Cloud ASR auto-detects multilingual/German speech by omitting language fie
   await asr.transcribe(new Uint8Array(640), 16000);
   assert.ok(capturedBodies[1]!.includes("language=de"), `pinned language=de expected, got: ${capturedBodies[1]}`);
 });
+
+test("CascadedVoiceSession routes localAsrModel (whisper-small / whisper-turbo / sensevoice) to native senseVoiceDir", async () => {
+  const harness = makeAudioHarness();
+  const cascadedConfigs: string[] = [];
+  const audio: VoiceAudioPort = {
+    ...harness.audio,
+    setCascadedConfig: (configJson: string) => {
+      cascadedConfigs.push(configJson);
+    },
+  };
+  const vault = makeVault({
+    voice: JSON.stringify({
+      providerId: "cascaded",
+      cascaded: { asrMode: "local", localAsrModel: "whisper-small", ttsSource: "system" },
+    }),
+  });
+  const credentials = new VoiceCredentialStore(vault);
+  assert.equal(credentials.cascadedConfig.localAsrModel, "whisper-small");
+  assert.equal(credentials.cascadedSnapshot().localAsrModel, "whisper-small");
+
+  const session = new CascadedVoiceSession({
+    config: credentials.cascadedConfig,
+    credentials,
+    vault,
+    cascadedModelsDir: "/home/voice-models",
+    initialLanguage: "zh-CN",
+    audio,
+    onStatePatch: () => {},
+    onSessionComplete: () => {},
+    onSessionError: () => {},
+  });
+  try {
+    await session.open();
+    assert.equal(JSON.parse(cascadedConfigs.at(-1)!).senseVoiceDir, "/home/voice-models/whisper-small");
+
+    const next = credentials.setCascadedConfig({ localAsrModel: "whisper-turbo" });
+    session.updateCascadedConfig(next);
+    assert.equal(JSON.parse(cascadedConfigs.at(-1)!).senseVoiceDir, "/home/voice-models/whisper-turbo");
+
+    const back = credentials.setCascadedConfig({ localAsrModel: "sensevoice" });
+    session.updateCascadedConfig(back);
+    assert.equal(JSON.parse(cascadedConfigs.at(-1)!).senseVoiceDir, "/home/voice-models/sensevoice");
+  } finally {
+    session.dispose("immediate");
+  }
+});
