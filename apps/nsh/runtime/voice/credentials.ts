@@ -88,7 +88,14 @@ export function isDefaultOpenAiAsrBaseUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (!trimmed) return true;
   try {
-    return new URL(trimmed).hostname.toLowerCase() === "api.openai.com";
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "api.openai.com" &&
+      !parsed.port &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch {
     return false;
   }

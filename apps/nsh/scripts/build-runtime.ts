@@ -77,6 +77,7 @@ export async function buildRuntime(options: { release?: boolean; developmentHost
     export const developmentHost = ${options.developmentHost === true};
     export {utf8Tail} from "@super-looi/runtime/agent/shell-output";
     export {VoiceRuntime, VoiceTaskCoordinator, VoiceContextLedger, VoiceMemoryObserver, VoiceSocketPrewarmer, buildVoiceAmbientContext} from "./runtime/voice.ts";
+    export {isDefaultOpenAiAsrBaseUrl} from "./runtime/voice/credentials.ts";
     export {LocalTtsRuntime, LOCAL_TTS_LANGUAGES, LOCAL_TTS_PACKS, LOCAL_TTS_VOICES, LOCAL_TTS_SAMPLE_RATE, localTtsVoicesForLanguage, localTtsVoiceById, localTtsPackById, localTtsPreviewSample, detectLocalTtsLanguage, splitTtsSentences} from "./runtime/local-tts.ts";
     export {MiotLoginFlow} from "./runtime/miot-login.ts";
     export {verifyOpenAiApiKey} from "./runtime/openai-setup.ts";
@@ -242,6 +243,8 @@ export function localTtsVoicesForLanguage(language:LocalTtsLanguageCode):readonl
 export function localTtsVoiceById(voiceId:string):LocalTtsVoicePreset|undefined;
 export function localTtsPackById(packId:string):LocalTtsPackSpec|undefined;
 export function localTtsPreviewSample(language:LocalTtsLanguageCode):string;
+export function detectLocalTtsLanguage(rawText:string,fallback?:LocalTtsLanguageCode):LocalTtsLanguageCode;
+export function isDefaultOpenAiAsrBaseUrl(rawUrl:string):boolean;
 export function splitTtsSentences(raw:string,maxChars?:number):string[];
 export class LocalTtsRuntime {
  constructor(options:{readonly host:LocalTtsNativePort;readonly audio:LocalTtsAudioPort;readonly storage?:LocalTtsStoragePort;readonly onState?:(snapshot:LocalTtsSnapshot)=>void;readonly beforeStartAudio?:()=>void;readonly pollIntervalMs?:number;readonly highWaterMs?:number;readonly maxWaitMs?:number});

@@ -716,6 +716,10 @@ test("detectLocalTtsLanguage identifies German, Chinese, English, French, Japane
   assert.equal(detectLocalTtsLanguage("こんにちは、元気ですか？"), "ja");
   assert.equal(detectLocalTtsLanguage("안녕하세요, 오늘 날씨가 좋네요."), "ko");
   assert.equal(detectLocalTtsLanguage("Ciao, grazie mille, come stai oggi?"), "it");
+  assert.equal(detectLocalTtsLanguage("Perché è così più bello?"), "it");
+  // Short abbreviations or shared prepositions should not misroute to French/Italian.
+  assert.equal(detectLocalTtsLanguage("20°C", "de"), "de");
+  assert.equal(detectLocalTtsLanguage("In Berlin", "de"), "de");
   // Pure digits/symbols fall back to configured default language.
   assert.equal(detectLocalTtsLanguage("12345!", "de"), "de");
   assert.equal(detectLocalTtsLanguage("12345!", "zh"), "zh");
@@ -778,4 +782,19 @@ test("LocalTtsRuntime autoLanguage routes German/English/Chinese across installe
   assert.equal(multiOnlyHost.calls.filter((c) => c.startsWith("load:")).at(-1), "load:supertonic-3-int8");
   assert.equal(multiOnlyHost.synthCalls.at(-1)?.lang, "de");
   multiOnly.dispose();
+
+  // Student-slot-only fallback: when only looi-vits-zh is installed, autoLanguage routes to looi-vits-zh instead of uninstalled zh-vits-theresa.
+  const studentOnlyHost = createFakeHost({ installedPacks: ["looi-vits-zh"], studentManifestSid: 7 });
+  const studentOnly = new LocalTtsRuntime({
+    host: studentOnlyHost.port,
+    audio: createFakeAudio().port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  assert.equal(studentOnly.isReadyForSynthesis(), true);
+  const studentRes = await studentOnly.synthesizePcm24k("你好，我是露伊。");
+  assert.equal(studentRes.ok, true);
+  assert.equal(studentOnlyHost.calls.filter((c) => c.startsWith("load:")).at(-1), "load:looi-vits-zh");
+  assert.equal(studentOnlyHost.synthCalls.at(-1)?.sid, 7);
+  studentOnly.dispose();
 });

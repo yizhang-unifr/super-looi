@@ -2,10 +2,11 @@ import { t, translateMessage } from "../i18n";
 import { nativeErrorReason, uiMessage } from "../runtime/messages";
 import { Clipboard, signal, Text, View } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
-import type {
-  CascadedModelId,
-  CascadedPausePreset,
-  CascadedVoiceConfig,
+import {
+  isDefaultOpenAiAsrBaseUrl,
+  type CascadedModelId,
+  type CascadedPausePreset,
+  type CascadedVoiceConfig,
 } from "../generated/looi-runtime.js";
 import type { createAppStore } from "../store";
 import { CascadedModelCard } from "./CascadedModelCard";
@@ -148,14 +149,7 @@ export function CascadedVoiceSettings(props: {
     asrError.set("");
     const key = cloudAsrKeyDraft().trim();
     const url = cloudAsrUrlDraft().trim();
-    const isDefaultOpenAi = !url || (() => {
-      try {
-        return new URL(url).hostname.toLowerCase() === "api.openai.com";
-      } catch {
-        return false;
-      }
-    })();
-    const canReuseOpenAiKey = isDefaultOpenAi && props.store.isVoiceProviderConfigured("openai");
+    const canReuseOpenAiKey = isDefaultOpenAiAsrBaseUrl(url) && props.store.isVoiceProviderConfigured("openai");
     const hasExplicitOrReusedKey = Boolean(key) || (cfg().hasCloudAsrApiKey && !cfg().cloudAsrUsesOpenAiKey) || canReuseOpenAiKey;
     if (!hasExplicitOrReusedKey) {
       asrError.set("@looi:cascadedAsrCloudMissingHint");
@@ -270,6 +264,7 @@ export function CascadedVoiceSettings(props: {
               {CLOUD_ASR_PRESETS.map((preset) => (
                 <Button
                   testID={`cascaded-cloud-asr-preset-${preset.id}`}
+                  hitSlop={4}
                   onPress={() => {
                     cloudAsrUrlDraft.set(preset.baseUrl);
                     cloudAsrModelDraft.set(preset.model);
@@ -349,7 +344,7 @@ export function CascadedVoiceSettings(props: {
               <Text role="alert" class="text-destructive text-xs">{translateMessage(asrError())}</Text>
             </If>
             <View class="flex-row items-center justify-end gap-2">
-              <If when={cfg().hasCloudAsrApiKey}>
+              <If when={cfg().hasCloudAsrApiKey && !cfg().cloudAsrUsesOpenAiKey}>
                 <ActionButton
                   label={t("voiceClearKey")}
                   testID="cascaded-cloud-asr-clear"

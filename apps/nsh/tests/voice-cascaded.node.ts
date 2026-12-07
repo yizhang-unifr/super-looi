@@ -705,12 +705,18 @@ test("Cloud ASR auto-detects multilingual/German speech by omitting language fie
   assert.equal(credentials.cascadedSnapshot().cloudAsrUsesOpenAiKey, true);
   assert.equal(credentials.isProviderReady("cascaded"), true);
 
-  // Non-OpenAI endpoint (e.g. Groq) must NOT leak or reuse the OpenAI key.
-  credentials.setCascadedConfig({ cloudAsrBaseUrl: "https://api.groq.com/openai/v1" });
-  assert.equal(credentials.resolveCloudAsrApiKey(), "");
-  assert.equal(credentials.cascadedSnapshot().hasCloudAsrApiKey, false);
-  assert.equal(credentials.cascadedSnapshot().cloudAsrUsesOpenAiKey, false);
-  assert.equal(credentials.isProviderReady("cascaded"), false);
+  // Non-OpenAI endpoint (e.g. Groq) or insecure/non-standard HTTP/port OpenAI URL must NOT reuse the OpenAI key.
+  for (const unsafeUrl of [
+    "https://api.groq.com/openai/v1",
+    "http://api.openai.com/v1",
+    "https://api.openai.com:8443/v1",
+  ]) {
+    credentials.setCascadedConfig({ cloudAsrBaseUrl: unsafeUrl });
+    assert.equal(credentials.resolveCloudAsrApiKey(), "", `should not reuse OpenAI key for ${unsafeUrl}`);
+    assert.equal(credentials.cascadedSnapshot().hasCloudAsrApiKey, false);
+    assert.equal(credentials.cascadedSnapshot().cloudAsrUsesOpenAiKey, false);
+    assert.equal(credentials.isProviderReady("cascaded"), false);
+  }
 
   // Reset to OpenAI endpoint and verify multipart payload omits `language` in auto-detect mode, then includes `de` when pinned.
   credentials.setCascadedConfig({ cloudAsrBaseUrl: "https://api.openai.com/v1", cloudAsrLanguage: "" });

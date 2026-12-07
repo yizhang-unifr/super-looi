@@ -348,14 +348,15 @@ const FR_STOP_WORDS = new Set([
   "de", "et", "ou", "mais", "donc", "avec", "pour", "dans", "sur", "sous", "par", "pas", "plus", "très",
   "bien", "oui", "non", "bonjour", "bonsoir", "salut", "merci", "beaucoup", "comment", "pourquoi", "quand",
   "où", "qui", "quoi", "est", "sont", "suis", "êtes", "sommes", "avoir", "être", "faire", "aller", "ça",
-  "tout", "tous", "aussi", "ici", "aujourd", "hui", "c", "est",
+  "tout", "tous", "aussi", "ici", "aujourd", "hui",
 ]);
 const IT_STOP_WORDS = new Set([
   "io", "tu", "lui", "lei", "noi", "voi", "loro", "il", "lo", "la", "gli", "le", "un", "uno", "una", "di",
-  "del", "della", "dei", "delle", "da", "in", "con", "su", "per", "tra", "fra", "che", "chi", "come", "dove",
+  "del", "della", "dei", "delle", "da", "con", "su", "per", "tra", "fra", "che", "chi", "come", "dove",
   "quando", "perché", "non", "anche", "molto", "bene", "grazie", "prego", "ciao", "buongiorno", "buonasera",
   "sono", "sei", "siamo", "questo", "questa", "tutto", "tutti", "oggi", "domani", "qui", "sì", "cosa", "posso",
 ]);
+const IT_ACCENT_WORDS = new Set(["è", "perché", "più", "così", "già", "può", "sì"]);
 const EN_STOP_WORDS = new Set([
   "the", "and", "you", "your", "that", "this", "with", "for", "are", "was", "were", "have", "has", "had",
   "not", "but", "what", "when", "where", "why", "how", "who", "can", "could", "would", "should", "will",
@@ -397,13 +398,14 @@ export function detectLocalTtsLanguage(
   scores.de += (prose.match(/[äöüÄÖÜ]/g)?.length ?? 0) * 2.5;
   scores.fr += (prose.match(/[çÇœŒæÆ]/g)?.length ?? 0) * 4;
   scores.fr += (prose.match(/[éèêëàâîïôùûÿÉÈÊËÀÂÎÏÔÙÛŸ]/g)?.length ?? 0) * 1.2;
-  scores.it += (prose.match(/\b(?:è|perché|più|così|già|può|sì)\b/gi)?.length ?? 0) * 3;
+  scores.fr += (prose.match(/(?:^|[^\p{L}])(?:c|j|l|d|qu|n|s|m|t)['’][a-z\u00c0-\u024f]+/giu)?.length ?? 0) * 2.5;
 
   const words = prose.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) ?? [];
   for (const word of words) {
     if (DE_STOP_WORDS.has(word)) scores.de += 2;
     if (FR_STOP_WORDS.has(word)) scores.fr += 2;
     if (IT_STOP_WORDS.has(word)) scores.it += 2;
+    if (IT_ACCENT_WORDS.has(word)) scores.it += 3;
     if (EN_STOP_WORDS.has(word)) scores.en += 2;
   }
 
@@ -1449,7 +1451,7 @@ export class LocalTtsRuntime {
       return localTtsVoiceById("zh-f1") ?? LOCAL_TTS_VOICES[0]!;
     }
     if (this.isPackReady("looi-vits-zh")) {
-      return localTtsVoiceById("zh-looi") ?? LOCAL_TTS_VOICES[0]!;
+      return localTtsVoiceById("looi-zh-student") ?? LOCAL_TTS_VOICES[0]!;
     }
     return preferred;
   }
