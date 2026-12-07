@@ -37,13 +37,13 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build packages
+        run: pnpm --filter "./packages/*" build
+
       - name: Run repository guards and architecture check
         run: |
           pnpm check:guards
           pnpm check:arch
-
-      - name: Build packages
-        run: pnpm --filter "./packages/*" build
 
       - name: Typecheck packages
         run: pnpm --filter "./packages/*" typecheck
@@ -68,6 +68,7 @@ jobs:
     timeout-minutes: 20
     env:
       HUSKY: "0"
+      LOOI_APP_BUILD: "1"
       CARGO_BUILD_RUSTC_WRAPPER: ""
       HOST_CC: cc
       HOST_CXX: c++
@@ -111,6 +112,7 @@ jobs:
     timeout-minutes: 45
     env:
       HUSKY: "0"
+      LOOI_APP_BUILD: "1"
       CARGO_BUILD_RUSTC_WRAPPER: ""
       HOST_CC: cc
       HOST_CXX: c++
@@ -169,4 +171,4 @@ jobs:
         env:
           NSH_CLI_PATH: ${{ runner.temp }}/nsh-cli/nsh
           RUST_TEST_THREADS: "2"
-        run: pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts test
+        run: pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts test --jobs 1
