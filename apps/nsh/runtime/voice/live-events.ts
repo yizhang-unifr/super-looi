@@ -19,7 +19,10 @@ export async function handleEvent(
   ) {
     return false;
   }
-  if ("turnId" in normalized && normalized.turnId) {
+  if (responseId && responseId !== this.responseId && !this.discardOutput) {
+    this.turnId = "";
+  }
+  if (!this.discardOutput && "turnId" in normalized && normalized.turnId !== undefined) {
     this.turnId = normalized.turnId;
   }
 
@@ -29,8 +32,11 @@ export async function handleEvent(
       return false;
     }
     if (normalized.kind === "audio_started" || normalized.kind === "audio_delta") {
-      if (responseId && this.turnId) {
-        this.flushStoppedPlayback(responseId, this.turnId);
+      if (responseId) {
+        this.flushStoppedPlayback(
+          responseId,
+          normalized.turnId !== undefined ? normalized.turnId : this.turnId,
+        );
         this.finishResponseCancellation(responseId);
       }
       return false;
@@ -70,7 +76,7 @@ export async function handleEvent(
     this.serverResponseDone = false;
     if (responseId) this.toolCallResponseIds.delete(responseId);
     if (normalized.text) {
-      this.transcript = normalized.text.slice(-4096);
+      this.transcript = normalized.text;
       this.transcriptTurnOpen = false;
       this.transcriptResponseId = responseId;
       this.publish({ transcript: this.transcript });
@@ -83,7 +89,7 @@ export async function handleEvent(
       ) {
         this.flushStoppedPlayback(
           responseId || this.responseId,
-          normalized.turnId || this.turnId,
+          normalized.turnId !== undefined ? normalized.turnId : this.turnId,
         );
         this.audioPipeline.clearOutput(this.options.audio);
         this.options.onAudioLevel?.(0);
@@ -98,6 +104,7 @@ export async function handleEvent(
         !this.dispatchingNotice &&
         this.turnActivity !== "user_speaking"
       ) {
+        this.silenceSince = Date.now();
         this.resumeWaiting();
       }
     } else if (this.phase === "speaking") {
@@ -138,12 +145,24 @@ export async function handleEvent(
     if (this.phase !== "connecting") return false;
     if (this.deadlineTimer) clearTimeout(this.deadlineTimer);
     this.deadlineTimer = undefined;
+    this.stopWakePreCapture();
+    this.sessionReadyAt = Date.now();
     const audio = this.options.audio;
     try {
       const status = audio.status();
       if (status.errorCode) throw nativeAudioFailure(status);
       if (this.purpose === "preview") {
         if (status.state !== "running") audio.start(false);
+      } else if (this.preCaptureActive) {
+        if (this.muted) {
+          this.audioPipeline.clearCapture();
+          audio.setMuted(true);
+        } else {
+          // Keep the already-running unmuted conversation stream and drain final pre-captured packets
+          // without calling `setMuted(false)` (which clears native capture buffers in Rust).
+          const { bufferedFrames } = this.audioPipeline.drainPreCapture(audio, false);
+          this.preCapturedFrames = bufferedFrames;
+        }
       } else {
         audio.setCaptureMode("conversation");
         audio.setMuted(this.muted);
@@ -152,6 +171,36 @@ export async function handleEvent(
       const status = audio.status();
       this.failWithCause("audio.start", status.errorCode ? nativeAudioFailure(status) : error);
       return true;
+    }
+    this.preCaptureActive = false;
+    if (this.purpose === "conversation" && this.connectStartedAt > 0) {
+      const totalReadyMs = Math.max(0, this.sessionReadyAt - this.connectStartedAt);
+      const wsConnectMs = this.wsConnectedAt ? Math.max(0, this.wsConnectedAt - this.connectStartedAt) : undefined;
+      const handshakeSendMs =
+        this.wsConnectedAt && this.handshakeSentAt
+          ? Math.max(0, this.handshakeSentAt - this.wsConnectedAt)
+          : undefined;
+      const serverReadyMs = this.handshakeSentAt
+        ? Math.max(0, this.sessionReadyAt - this.handshakeSentAt)
+        : undefined;
+      this.options.tracer
+        ?.start(
+          "voice.startup",
+          "span",
+          { traceId: "", traceName: "voice.startup", sessionId: this.sessionId },
+          {
+            "voice.provider": this.options.protocol.providerId,
+            "voice.from_wake_word": this.options.fromWakeWord,
+            "voice.startup.total_ready_ms": totalReadyMs,
+            ...(wsConnectMs !== undefined ? { "voice.startup.ws_connect_ms": wsConnectMs } : {}),
+            ...(handshakeSendMs !== undefined ? { "voice.startup.handshake_send_ms": handshakeSendMs } : {}),
+            ...(serverReadyMs !== undefined ? { "voice.startup.server_ready_ms": serverReadyMs } : {}),
+            "voice.startup.pre_captured_frames": this.preCapturedFrames,
+            "voice.startup.prewarmed_socket": this.usedPrewarmedSocket,
+          },
+          this.connectStartedAt,
+        )
+        .end();
     }
     if (this.purpose === "preview") {
       const sample = this.previewSample();
@@ -172,7 +221,9 @@ export async function handleEvent(
         activeVoiceId: this.options.voiceId,
       });
       for (const frame of previewFrames) {
-        await this.send(frame);
+        void this.transport.write(frame).catch((error) => {
+          this.failWithCause("websocket.write", error);
+        });
       }
       this.tick();
       return true;
@@ -183,7 +234,9 @@ export async function handleEvent(
     if (this.muted || this.options.protocol.providerId === "moss") {
       const micFrame = this.options.protocol.encodeMute(this.muted);
       if (micFrame) {
-        await this.send(micFrame);
+        void this.transport.write(micFrame).catch((error) => {
+          this.failWithCause("microphone.mute", error);
+        });
       }
     }
     this.publish({
@@ -257,13 +310,17 @@ export async function handleEvent(
     }
     this.responseInProgress = true;
     this.serverResponseDone = false;
+    if (!this.firstReplyAudioAt && this.connectStartedAt > 0) {
+      this.firstReplyAudioAt = Date.now();
+    }
     if (
       this.audioStartedResponseId !== responseId ||
       this.phase !== "speaking"
     ) {
       this.enterSpeaking(responseId);
     }
-    const activeTurnId = normalized.turnId ?? this.turnId;
+    const activeTurnId =
+      normalized.turnId !== undefined ? normalized.turnId : this.turnId;
     const result = normalized.pcmBytes
       ? this.audioPipeline.appendOutputPcm(
           normalized.pcmBytes,
@@ -295,7 +352,7 @@ export async function handleEvent(
     this.outputStreamDone = true;
     this.audioDoneTurn = {
       responseId: responseId || this.responseId,
-      turnId: normalized.turnId || this.turnId,
+      turnId: normalized.turnId !== undefined ? normalized.turnId : this.turnId,
     };
     if (
       this.phase !== "speaking" &&
@@ -331,7 +388,7 @@ export async function handleEvent(
     }
     this.flushStoppedPlayback(
       responseId || this.responseId,
-      normalized.turnId || this.turnId,
+      normalized.turnId !== undefined ? normalized.turnId : this.turnId,
     );
     this.audioPipeline.clearOutput(this.options.audio);
     this.options.onAudioLevel?.(0);

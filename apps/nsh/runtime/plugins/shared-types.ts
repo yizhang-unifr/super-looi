@@ -1,6 +1,7 @@
 export type PluginCategory =
   | "productivity"
   | "connectors"
+  | "model_providers"
   | "vision_motion"
   | "games_social"
   | "persona_expression"
@@ -10,6 +11,7 @@ export type PluginCategory =
 export const PLUGIN_CATEGORIES: readonly PluginCategory[] = [
   "productivity",
   "connectors",
+  "model_providers",
   "vision_motion",
   "games_social",
   "persona_expression",
@@ -30,6 +32,7 @@ export const PLUGIN_PERMISSIONS = [
   "ai.context",
   "ai.intercept",
   "ai.llm",
+  "ai.model_provider",
   "ai.decision",
   "ai.proactive",
   "stage.ui",
@@ -37,6 +40,7 @@ export const PLUGIN_PERMISSIONS = [
   "network.https",
   "network.websocket",
   "network.lan_room",
+  "host.management",
 ] as const;
 
 export type PluginPermission = (typeof PLUGIN_PERMISSIONS)[number];
@@ -60,7 +64,16 @@ export interface PluginServiceDependency {
   readonly optional?: boolean;
 }
 
-export const HOST_PLUGIN_API_VERSION = 5;
+export const HOST_PLUGIN_API_VERSION = 7;
+
+export interface RemoteManagementOrigin {
+  readonly kind: "remote_management";
+  readonly pluginId: string;
+  readonly actorId: string;
+  readonly sessionId: string;
+  readonly requestedAt: number;
+  readonly reason?: string;
+}
 
 export interface PluginManifest {
   readonly id: string;
@@ -200,6 +213,36 @@ export interface PluginSnapshot<TState = Record<string, unknown>> {
   lastExecution?: CliReceipt;
   lastError?: PluginFailure;
   stagePresentation?: PluginStagePresentation;
+  update?: PluginUpdateInfo;
+  releaseNotes?: string;
+}
+
+export type PluginUpdateStatus =
+  | "up_to_date"
+  | "update_available"
+  | "host_upgrade_required"
+  | "unknown";
+
+export interface PluginUpdateInfo {
+  readonly status: PluginUpdateStatus;
+  readonly currentVersion: string;
+  readonly latestVersion?: string;
+  readonly releaseNotes?: string;
+  readonly publishedAt?: string;
+  readonly htmlUrl?: string;
+  readonly requiredHostApiVersion?: number;
+  readonly hostUpgradeTargetVersion?: string;
+  readonly hostUpgradeReleaseNotes?: string;
+}
+
+export interface PluginBatchUpdateFailure {
+  readonly pluginId: string;
+  readonly failure: PluginFailure;
+}
+
+export interface PluginBatchUpdateResult {
+  readonly updated: readonly string[];
+  readonly failed: readonly PluginBatchUpdateFailure[];
 }
 
 /** Cross-device recovery provided by the plugin that owns the identity and URL. */

@@ -1,6 +1,24 @@
-use std::{env, path::PathBuf};
+use std::{env, fs, path::PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=LOOI_BUNDLED_PLUGIN_SOURCE");
+    let bundled_source = match env::var_os("LOOI_BUNDLED_PLUGIN_SOURCE") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::read_to_string(path).expect("Read bundled development plugins")
+        }
+        None => String::from(
+            "fn bundled_development_catalog() -> Option<&'static str> { None }
+             fn bundled_development_file(_: &str) -> Option<&'static [u8]> { None }",
+        ),
+    };
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("development-plugins.rs"),
+        bundled_source,
+    )
+    .expect("Generate development plugin bindings");
+
     println!("cargo:rerun-if-env-changed=LOOI_SHERPA_CACHE_DIR");
     let target = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target != "ios" && target != "android" {
@@ -51,6 +69,7 @@ fn main() {
         println!("cargo:rerun-if-changed=native/ios/ScheduleNative.m");
         println!("cargo:rerun-if-changed=native/ios/CalendarNative.m");
         println!("cargo:rerun-if-changed=native/ios/SystemTts.m");
+        println!("cargo:rerun-if-changed=native/ios/AppUpdateNative.m");
         cc::Build::new()
             .file("native/ios/CameraMedia.m")
             .file("native/ios/DeviceCamera.m")
@@ -73,6 +92,11 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("looi_system_tts");
+        cc::Build::new()
+            .file("native/ios/AppUpdateNative.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("looi_app_update_native");
         for framework in [
             "UIKit",
             "AVFoundation",

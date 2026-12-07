@@ -19,8 +19,21 @@ import type { AgentScheduleExecutionPolicy } from "../executor.js";
 import { resolvePiModelAndStream, type ModelStreamConfig } from "./model-resolver.js";
 import { NOOP_TRACER, type LangfuseTracer, type TraceContext } from "../../telemetry/langfuse.js";
 import { wrapStreamFnWithLangfuse } from "../../telemetry/llm-observer.js";
+import type {
+  AgentModelTier,
+  ModelRoutingSource,
+  ResolvedModelCandidate,
+  TaskModelCallRecord,
+  TierExecutionPlan,
+  TierModelBinding,
+} from "../tiered-models.js";
 
 export interface PiSessionConfig extends ModelStreamConfig {
+  resolveTierPlan?: (
+    tier: AgentModelTier,
+    override?: TierModelBinding,
+  ) => TierExecutionPlan;
+  buildModelStreamConfig?: (candidate: ResolvedModelCandidate) => ModelStreamConfig;
   taskTools?: (context: {
     taskId: string;
     sessionId?: string;
@@ -28,7 +41,10 @@ export interface PiSessionConfig extends ModelStreamConfig {
     approvalMode: "ask" | "local_auto" | "yolo";
     commandTimeoutMs: number;
     scheduleExecutionPolicy?: AgentScheduleExecutionPolicy;
-  }) => { tools: AgentTool<any>[]; skillPaths?: readonly string[] };
+    traceContext?: TraceContext;
+    getToolTraceContext?: (toolCallId: string) => TraceContext | undefined;
+  }) => { tools: AgentTool<any>[]; skillPaths?: readonly string[]; guestClis?: readonly string[] };
+  customPrompt?: string;
   onShellExit?: (command: string, exitCode: number | null, stderr: string) => void;
   beforeToolCall?: (context: {
     callId: string;
@@ -76,7 +92,17 @@ import { describeTool, type ToolDetails } from "./tool-inventory.js";
 import { questionToolDefinition } from "../tools/ask-user-question.js";
 import { sessionsToolDefinition } from "../tools/sessions.js";
 
-const DEFAULT_ACTIVE_TOOLS = ["read", "bash", "edit", "write", "codemode", "tool_search"];
+export const DEFAULT_ACTIVE_TOOLS = [
+  "read",
+  "bash",
+  "edit",
+  "write",
+  "ls",
+  "find",
+  "grep",
+  "codemode",
+  "tool_search",
+] as const;
 const BUILTIN_PI_TOOL_NAMES = [
   "read",
   "bash",
@@ -111,6 +137,7 @@ export async function createPiSession(input: {
   sessionManager: import("@earendil-works/pi-coding-agent").SessionManager;
   extension: ExtensionFactory;
   tools: AgentTool<any>[];
+  isolatedToolSet?: boolean;
   scheduleExecutionPolicy?: AgentScheduleExecutionPolicy;
   tracer?: LangfuseTracer;
   getTraceContext: () => TraceContext | undefined;
@@ -119,6 +146,7 @@ export async function createPiSession(input: {
 }) {
   const { config } = input;
   const isCheckOnly = input.scheduleExecutionPolicy === "check_only";
+  const isolated = Boolean(input.isolatedToolSet || config.customTools);
   const agentDir = path.resolve(config.agentDirectory ?? input.stateDirectory);
   const settingsManager = config.settings
     ? SettingsManager.inMemory(config.settings, { projectTrusted: true })
@@ -135,7 +163,12 @@ export async function createPiSession(input: {
     refreshOnCreate: false,
   });
   for (const provider of models?.getProviders() ?? []) modelRuntime.registerNativeProvider(provider);
-  if (config.apiKey) await modelRuntime.setRuntimeApiKey(model.provider, config.apiKey);
+  if (config.apiKey || config.streamFn) {
+    await modelRuntime.setRuntimeApiKey(
+      model.provider,
+      config.apiKey ?? "injected-stream-key",
+    );
+  }
   const stream = config.streamFn ? streamFn : modelRuntime.streamSimple.bind(modelRuntime);
   // Keep the SDK's stream function intact: it owns routing, provider hooks and summary auth.
   modelRuntime.streamSimple = wrapStreamFnWithLangfuse(stream, {
@@ -143,9 +176,14 @@ export async function createPiSession(input: {
     getTraceContext: input.getTraceContext,
     getStep: input.getStep,
     onGeneration: input.onGeneration,
+    modelTier: config.modelTier,
+    providerId: config.providerId ?? model.provider,
+    routingSource: config.routingSource,
+    callLabel: config.callLabel,
+    onCallRecorded: config.onCallRecorded,
   });
 
-  const extensionFactories = isCheckOnly
+  const extensionFactories = isCheckOnly || isolated
     ? [...(config.resources?.extensionFactories ?? []), input.extension]
     : [
         createCodemodeExtension(),
@@ -161,6 +199,17 @@ export async function createPiSession(input: {
     agentDir,
     settingsManager,
     noThemes: true,
+    ...(isolated
+      ? {
+          noSkills: true,
+          noPromptTemplates: true,
+          noContextFiles: true,
+          noExtensions: true,
+          additionalSkillPaths: undefined,
+          additionalExtensionPaths: undefined,
+          additionalPromptTemplatePaths: undefined,
+        }
+      : {}),
     extensionFactories,
   });
   await resources.reload();
@@ -170,6 +219,8 @@ export async function createPiSession(input: {
   }
   if (isCheckOnly) {
     settingsManager.applyOverrides({ defaultTools: ["read", "ls", "find", "grep"] });
+  } else if (isolated) {
+    settingsManager.applyOverrides({ defaultTools: [] });
   } else if (settingsManager.getDefaultTools() === undefined) {
     settingsManager.applyOverrides({ defaultTools: [...DEFAULT_ACTIVE_TOOLS] });
   }
@@ -180,7 +231,7 @@ export async function createPiSession(input: {
 
   let sessionToolOptions: Partial<Parameters<typeof createAgentSession>[0]> = {};
   if (isCheckOnly) {
-    if (config.customTools) {
+    if (config.customTools || isolated) {
       const customNames = new Set(input.tools.map((tool) => tool.name));
       const builtinToExclude = BUILTIN_PI_TOOL_NAMES.filter((name) => !customNames.has(name));
       sessionToolOptions = {
@@ -193,7 +244,7 @@ export async function createPiSession(input: {
         tools: [...CHECK_ONLY_ALLOWED_TOOLS],
       };
     }
-  } else if (config.customTools) {
+  } else if (isolated) {
     sessionToolOptions = { noTools: "builtin" as const };
   }
 

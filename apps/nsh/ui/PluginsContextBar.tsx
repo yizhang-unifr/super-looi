@@ -1,9 +1,10 @@
 import { Canvas, Image, safeAreaInsets, Text, token, View, windowSize } from "nsh";
-import { Button, Menu, MenuItem, MenuSeparator } from "nsh/base";
+import { AlertDialog, Button, Menu, MenuItem, MenuSeparator } from "nsh/base";
 import type { PluginSnapshot } from "../generated/looi-runtime";
 import { t } from "../i18n";
 import type { PluginDependencyStatus } from "../runtime/plugins/shared-types";
 import type { createAppStore } from "../store";
+import { formatAffectedTiersText } from "../store-models";
 import { ActionButton, ToggleSwitch } from "./Controls";
 import { normalizePluginIconName, PluginVectorIcon } from "./plugins/PluginVectorIcon";
 import { getPluginUiModule } from "./plugins/registry";
@@ -94,11 +95,13 @@ export function PluginDependencyChips(props: {
     <Each of={props.dependencies} key={(dep) => dep.service}>
       {(dep) => {
         const providerTitle = () => dep().providerName?.[props.locale] ?? dep().service;
+        const prefixText = () =>
+          dep().optional ? t("pluginDependencyOptionalPrefix") : t("pluginDependencyRequiredPrefix");
         const statusText = () => compactDependencyStatus(dep(), props.locale);
         return (
           <Button
             disabled={!dep().providerPluginId}
-            accessibilityLabel={`${providerTitle()} · ${dependencyHintText(dep(), props.locale)}`}
+            accessibilityLabel={`${prefixText()}${providerTitle()} · ${dependencyHintText(dep(), props.locale)}`}
             hitSlop={4}
             onPress={() => {
               const targetId = dep().providerPluginId;
@@ -106,7 +109,7 @@ export function PluginDependencyChips(props: {
             }}
             class={
               props.compact
-                ? "max-w-52 min-h-11 px-3 rounded-full bg-muted border border-border flex-row items-center gap-1.5 shrink hover:bg-accent transition-colors duration-150 active:opacity-75 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:opacity-100"
+                ? "max-w-72 min-h-11 px-2 rounded-full bg-muted border border-border flex-row items-center gap-1 shrink hover:bg-accent transition-colors duration-150 active:opacity-75 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:opacity-100"
                 : "min-h-11 px-3 rounded-full bg-muted border border-border flex-row items-center gap-1.5 hover:bg-accent transition-colors duration-150 active:opacity-75 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:opacity-100"
             }
           >
@@ -119,12 +122,17 @@ export function PluginDependencyChips(props: {
                     : "w-2 h-2 rounded-full bg-warning shrink-0"
               }
             />
-            <Text
-              class="text-foreground text-xs font-medium shrink min-w-0"
-              style={{ numberOfLines: 1 }}
-            >
-              {providerTitle()}
-            </Text>
+            <View class="flex-row items-center shrink min-w-0">
+              <Text class="text-muted-foreground text-xs shrink-0">
+                {prefixText()}
+              </Text>
+              <Text
+                class="text-foreground text-xs font-medium shrink min-w-0"
+                style={{ numberOfLines: 1 }}
+              >
+                {providerTitle()}
+              </Text>
+            </View>
             <Text class="text-muted-foreground text-xs shrink-0">
               · {statusText()}
             </Text>
@@ -176,35 +184,86 @@ export function PluginsContextBar(props: {
     );
   };
   const locale = () => props.store.effectiveLocale();
+  const confirmIfAffectsTiers = async (id: string, isUninstall: boolean): Promise<boolean> => {
+    const affected = props.store.affectedTiersForPlugin?.(id) ?? [];
+    if (!affected.length) return true;
+    const result = await AlertDialog.show({
+      title: t("pluginTierImpactTitle"),
+      description: t("pluginTierImpactBody", {
+        plugin: localizedPluginName(plugin(), locale()) || id,
+        tiers: formatAffectedTiersText(affected),
+      }),
+      actions: [
+        { id: "cancel", label: t("cancel"), role: "cancel" },
+        {
+          id: "confirm",
+          label: isUninstall ? t("pluginTierImpactUninstallConfirm") : t("pluginTierImpactConfirm"),
+          role: "destructive",
+        },
+      ],
+    });
+    return result.action === "confirm";
+  };
 
   return (
-    <If
-      when={Boolean(inspectedId())}
-      else={
-        <View class="flex-1 min-w-0 h-11 flex-row items-center gap-2.5">
-          <Text
-            role="header"
-            class="text-foreground text-base font-bold shrink-0"
-            style={{ numberOfLines: 1 }}
-          >
-            {t("plugins")}
-          </Text>
-          <Text
-            class="text-muted-foreground text-xs flex-1 min-w-0"
-            style={{ numberOfLines: 1 }}
-          >
-            {t("pluginsDescription")}
-          </Text>
-        </View>
-      }
-    >
-      <View class="flex-1 min-w-0 h-11 flex-row items-center justify-between gap-2.5">
-        <View class="flex-row items-center gap-2 min-w-0 flex-1">
+      <If
+        when={Boolean(inspectedId())}
+        else={
+          <View class="flex-1 min-w-0 h-11 flex-row items-center justify-between gap-2.5">
+            <View class="flex-row items-center gap-2.5 flex-1 min-w-0">
+              <Text
+                role="header"
+                class="text-foreground text-base font-bold shrink-0"
+                style={{ numberOfLines: 1 }}
+              >
+                {t("plugins")}
+              </Text>
+              <Text
+                class="text-muted-foreground text-xs flex-1 min-w-0"
+                style={{ numberOfLines: 1 }}
+              >
+                {t("pluginsDescription")}
+              </Text>
+            </View>
+            <View class="flex-row items-center gap-1.5 shrink-0">
+              <If when={props.store.availablePluginUpdateCount() > 0}>
+                <ActionButton
+                  testID="plugins-update-all-btn"
+                  compact
+                  kind="primary"
+                  disabled={props.store.pluginsUpdatingAll()}
+                  label={
+                    props.store.pluginsUpdatingAll()
+                      ? t("pluginUpdatingAll")
+                      : t("pluginUpdateAll", {
+                          count: props.store.availablePluginUpdateCount(),
+                        })
+                  }
+                  onPress={() => void props.store.updateAllPlugins()}
+                />
+              </If>
+              <ActionButton
+                testID="plugins-check-updates-btn"
+                compact
+                disabled={props.store.pluginsCheckingUpdates() || props.store.pluginsUpdatingAll()}
+                label={
+                  props.store.pluginsCheckingUpdates()
+                    ? t("pluginCheckingUpdates")
+                    : t("pluginCheckUpdates")
+                }
+                onPress={() => void props.store.checkPluginUpdates()}
+              />
+            </View>
+          </View>
+        }
+      >
+      <View class="flex-1 min-w-0 h-11 flex-row items-center justify-between gap-1.5">
+        <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
           <Button
             testID="plugin-back-to-list"
             accessibilityLabel={t("pluginBackToList")}
             onPress={() => props.store.setInspectedPluginId(null)}
-            class="min-h-11 px-2.5 -ml-1.5 rounded-xl flex-row items-center gap-1 shrink-0 hover:bg-muted active:bg-muted transition-colors duration-150 focus:border-ring focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+            class="min-h-11 px-1.5 -ml-1.5 rounded-xl flex-row items-center gap-1 shrink-0 hover:bg-muted active:bg-muted transition-colors duration-150 focus:border-ring focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
           >
             <PluginVectorIcon name="chevron_left" tone="muted" size={16} />
             <Text class="text-muted-foreground text-sm font-medium">
@@ -226,7 +285,7 @@ export function PluginsContextBar(props: {
           </If>
         </View>
 
-        <View class="flex-row items-center gap-2 shrink-0">
+        <View class="flex-row items-center gap-1.5 shrink-0">
           <If when={wide() && (plugin()?.dependencies?.length ?? 0) > 0}>
             <PluginDependencyChips
               dependencies={plugin()?.dependencies ?? []}
@@ -239,7 +298,7 @@ export function PluginsContextBar(props: {
           <If
             when={Boolean(plugin()?.manifest?.builtinCore)}
             else={
-              <View class="flex-row items-center gap-2 shrink-0">
+              <View class="flex-row items-center gap-1.5 shrink-0">
                   <If
                     when={plugin()?.installed !== false}
                     else={
@@ -283,7 +342,16 @@ export function PluginsContextBar(props: {
                     hitSlop={10}
                     onChange={(checked) => {
                       const id = inspectedId();
-                      if (id) void props.store.setPluginEnabled(id, checked);
+                      if (!id) return;
+                      if (checked) {
+                        void props.store.setPluginEnabled(id, true);
+                        return;
+                      }
+                      void (async () => {
+                        if (await confirmIfAffectsTiers(id, false)) {
+                          void props.store.setPluginEnabled(id, false);
+                        }
+                      })();
                     }}
                   />
                   <Menu
@@ -313,7 +381,7 @@ export function PluginsContextBar(props: {
                       disabled={busy()}
                       class="min-h-11 rounded-lg px-3 justify-center hover:bg-muted focus-visible:bg-muted"
                       onSelect={() =>
-                        void props.store.changePluginPackage(inspectedId()!, "install")
+                        void props.store.updatePlugin(inspectedId()!)
                       }
                     >
                       <Text class="text-foreground text-sm font-medium">
@@ -324,9 +392,15 @@ export function PluginsContextBar(props: {
                     <MenuItem
                       disabled={busy()}
                       class="min-h-11 rounded-lg px-3 justify-center hover:bg-muted focus-visible:bg-muted"
-                      onSelect={() =>
-                        void props.store.changePluginPackage(inspectedId()!, "uninstall")
-                      }
+                      onSelect={() => {
+                        const id = inspectedId();
+                        if (!id) return;
+                        void (async () => {
+                          if (await confirmIfAffectsTiers(id, true)) {
+                            void props.store.changePluginPackage(id, "uninstall");
+                          }
+                        })();
+                      }}
                     >
                       <Text class="text-destructive text-sm font-semibold">
                         {t("pluginRemovePackage")}

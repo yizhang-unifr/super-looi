@@ -22,15 +22,26 @@ Connect a LOOI dock to give your companion a body that can turn, tilt its head, 
 | Capability | What you can do with it |
 | --- | --- |
 | 👀 **An expressive desk companion** | 72 declarative expressions cover idle, listening, thinking, speaking, emotions, and dock interactions. Blinks, gaze, and small movements respond to its state. |
-| 🎙️ **Wake word and live voice** | Local “Hey LOOI” detection while the app is in the foreground, with Doubao Duplex V3 or OpenAI Realtime for conversations. Voice can start agent tasks and check their progress. |
-| 🧠 **Bring your own model** | Connect OpenAI / ChatGPT, Kimi, MiniMax, Xiaomi MiMo, Zhipu / Z.AI, or a custom compatible API. Use an API key or subscription sign-in where available. |
-| 🛠️ **Get work done on your phone** | The agent reads and writes workspace files, runs shell commands, and asks you questions when it needs input. View progress, artifacts, terminal output, and conversation history in Tasks. Official OpenAI connections support web search with clickable sources. |
-| 🐧 **Linux inside your phone** | Embedded Debian Linux runs through PRoot on Android and iSH on iOS. Install Git, Python, Node.js, pnpm, and other tools as needed. |
+| 🎙️ **Wake word and live voice** | Local “Hey LOOI” detection while the app is in the foreground, with in-app switching among **Doubao Duplex V3**, **MOSS-Live**, **OpenAI Realtime**, and **Cascaded Local Voice** (SenseVoiceSmall + LLM + TTS). Voice can start agent tasks and check their progress. |
+| 🧠 **Bring your own model** | Clean install starts with custom compatible APIs; install optional provider plugins (`apps/nsh/plugins/provider-*`) for OpenAI / ChatGPT, Kimi, MiniMax, Xiaomi MiMo, and Zhipu / Z.AI, and assign models across **main**, **subagent**, and **small** tiers with explicit fallback policies. |
+| 🛠️ **Get work done on your phone** | The agent reads and writes workspace files, runs shell commands, and asks you questions when it needs input. View checklists, sessions, artifacts, terminal output, and model usage in Tasks. Official OpenAI connections support web search with clickable sources. |
+| 🐧 **Linux inside your phone** | Embedded Debian 13.8 Linux runs through PRoot on Android and iSH on iOS (`python3`, `pip`, `venv`, `jq`, and `curl` are pre-installed). Install Git, Node.js, pnpm, and other tools as needed. |
 | 🏠 **A shared space for your home** | Connect directly to Xiaomi Home or use Home Assistant. Group devices by room and control lights, switches, and other capabilities with resizable tiles. Try the offline demo without any devices. |
 | 🤖 **Give LOOI a body** | Connect the dock over Bluetooth. Use the direction pad, head tilt slider, and light control manually, or ask the agent to operate them through text or voice. |
 | 🌗 **Make it your own** | Light and dark management themes, landscape layouts, and Simplified Chinese / English. Model and voice credentials are kept in system-backed secure storage. |
 
 ## Quick start
+
+### Download beta (v0.2.4)
+
+Try Super-LOOI without building from source using the prebuilt packages on the [`v0.2.4` release page](https://github.com/GrinZero/super-looi/releases/tag/v0.2.4):
+
+- **Android (arm64):** [`Super-LOOI-android-arm64.apk`](https://github.com/GrinZero/super-looi/releases/download/v0.2.4/Super-LOOI-android-arm64.apk) — direct sideload on Android arm64 devices.
+- **iOS:** [`Super-LOOI-ios-unsigned.ipa`](https://github.com/GrinZero/super-looi/releases/download/v0.2.4/Super-LOOI-ios-unsigned.ipa) — unsigned beta build; sign and sideload with AltStore / SideStore / Sideloadly / Xcode.
+
+**No LOOI dock is required** — Super-LOOI runs standalone on any spare phone with an offline smart-home demo built in, and optional plugins install in-app from [`plugins-catalog`](https://github.com/GrinZero/super-looi/releases/tag/plugins-catalog). Once installed, jump straight to [step 3](#3-connect-your-accounts-and-start-using-it) to connect your model and voice accounts.
+
+Or build from source:
 
 ### 1. Prepare your environment
 
@@ -45,7 +56,7 @@ To build from source, you need:
 | Android | Android SDK / NDK, a JDK, and an Android phone with USB debugging enabled |
 | Linux guest build | On macOS, install Go 1.24+, `meson`, `ninja`, `llvm`, `lld`, and `libarchive`. See the [Linux Shell build guide](docs/nsh-linux-shell.md#构建). |
 
-The build scripts pin **NSH 0.7.0** and build the locked source revision if a matching CLI is unavailable. The first build also downloads the wake word model and Linux dependencies.
+The build scripts pin **NSH 0.8.1** and build the locked source revision if a matching CLI is unavailable. The first build also downloads the wake word model and Linux dependencies.
 
 ### 2. Clone and install
 
@@ -104,7 +115,7 @@ point me to the exact setting or step I need to complete.
 4. **Connect your home:** link Xiaomi Home or Home Assistant in **Home**, or choose the offline demo to try it out. See [home connections](apps/nsh/README.md#家居连接).
 5. **Connect the dock:** if you have a LOOI dock, scan for it in **Dock** and connect over Bluetooth. Try the direction pad, head tilt, and light controls.
 
-Live voice uses Doubao by default. To use OpenAI Realtime, set `VOICE_PROVIDER=openai` in the root `.env` file and rebuild. The model for text tasks and the live voice provider are configured separately.
+Switch among **Doubao Duplex V3**, **MOSS-Live**, **OpenAI Realtime**, and **Cascaded Local Voice** directly inside **Models → Voice** without editing `.env` or rebuilding. Text task models (by `main`/`subagent`/`small` tier) and the live voice provider are configured separately.
 
 ## Use cases
 
@@ -114,34 +125,34 @@ Once the relevant services or devices are connected, try these requests in text 
 | --- | --- |
 | Research on the web | “Find out what this open-source project does and what's new. Include source links.” Uses search through an official OpenAI connection. |
 | Organize files | “Read the notes in my workspace, summarize them in Markdown, and save the result as summary.md.” |
-| Run code | “Use Python to count missing values in each column of this CSV and write a report. Install Python first if needed.” |
+| Run code | “Use Python to count missing values in each column of this CSV and write a report.” |
 | Control lights | “Find the desk lamp in the study, turn it on, and set the brightness to half.” |
 | Move the dock | “Tilt your head up a little, then set the light to half brightness.” |
 | Delegate by voice | “Help me organize the files in my workspace.” Later, ask “Has that task finished?” |
 
 ### Model connections
 
-| Provider | Connection options in the app |
+| Provider (`apps/nsh/plugins/provider-*`) | Connection options in the app |
 | --- | --- |
-| OpenAI / ChatGPT | Official API key, ChatGPT subscription OAuth |
-| Kimi | Kimi Code subscription key / OAuth, Moonshot API for China / international |
-| MiniMax | API keys for China / international sites |
-| Xiaomi MiMo | Pay-as-you-go API, Token Plan keys for China / Singapore / Europe |
-| Zhipu / Z.AI | Standard APIs for China / international, Coding Plan keys |
-| Custom compatible API | Set a compatible endpoint, API key, and model ID |
+| Custom compatible API (built-in) | Set a compatible endpoint, API key, and model ID |
+| `provider-openai` | Official API key, ChatGPT subscription OAuth |
+| `provider-kimi` | Kimi Code subscription key / OAuth, Moonshot API for China / international |
+| `provider-minimax` | API keys for China / international sites |
+| `provider-xiaomi` | Pay-as-you-go API, Token Plan keys for China / Singapore / Europe |
+| `provider-zai` | Standard APIs for China / international, Coding Plan keys |
 
-Refresh a connected provider's model list from its account API. See [`llm-providers.ts`](packages/looi-runtime/src/agent/llm-providers.ts) for connection options and authentication implementations.
+Refresh a connected provider's model list from its account API, and bind providers independently to `main`, `subagent`, and `small` tiers. See [`tiered-models.ts`](packages/looi-runtime/src/agent/tiered-models.ts) and [`llm-providers.ts`](packages/looi-runtime/src/agent/llm-providers.ts) for tier routing, billing isolation, and vault storage.
 
 ### Files and terminal
 
-Task files and the shell share `/workspace`. The embedded image includes basic Debian / GNU commands. Ask the agent to install additional tools, or have it run:
+Task files and the shell share `/workspace`. The embedded Debian 13.8 image already includes `python3`, `python3-pip`, `python3-venv`, `jq`, and `curl`. Ask the agent to install additional tools, or have it run:
 
 ```sh
-apt-get update && apt-get install -y git python3 nodejs npm ripgrep
+apt-get update && apt-get install -y git nodejs npm ripgrep
 npm install -g pnpm
 ```
 
-Packages and workspace files stay in the app's private directory and persist across restarts. The `bash` tool executes `/bin/sh -c`; install Bash first if you need Bash-specific syntax. See the [Linux Shell guide](docs/nsh-linux-shell.md) for usage and platform details. Android ARM64 has been tested on a physical phone. iOS device builds are complete; execution and package installation on an iPhone await device testing. See the [verification record](docs/nsh-linux-shell-verification.md).
+Packages and workspace files stay in the app's private directory and persist across restarts. The `bash` tool executes `/bin/sh -c`; install Bash first if you need Bash-specific syntax. See the [Linux Shell guide](docs/nsh-linux-shell.md) for usage and platform details.
 
 ## Gallery
 
@@ -189,13 +200,17 @@ flowchart TD
 
 | Module | Responsibility |
 | --- | --- |
-| [`apps/nsh`](apps/nsh/README.md) | TSX UI, app state, task / voice / home / dock runtimes, native bridges, and packaging for both platforms. |
-| [`packages/looi-runtime`](packages/looi-runtime/src/index.ts) | Agent execution, model providers, conversation and task storage, voice protocols, and observability. |
+| [`apps/nsh`](apps/nsh/README.md) | TSX UI, app state, task / voice / home / dock / update runtimes, native bridges, and packaging for both platforms. |
+| [`apps/nsh/plugins/*`](docs/plugin-releases.md) | Built-in `vision-person-tracker` core plugin plus 14 optional plugins (`provider-*`, `feishu`, `github`, `gitlab`, `mail`, `calendar`, `codex`, `agy`, `orca-bridge`, `werewolf-judge`). |
+| [`packages/looi-runtime`](packages/looi-runtime/src/index.ts) | Tiered agent execution, work items, model vault, conversation/task storage, voice protocols, and observability. |
 | [`packages/nsh-node-compat`](packages/nsh-node-compat/README.md) | Maps the Node APIs required by Pi to the QuickJS / Rust host. |
 | [`packages/home-devices`](packages/home-devices/src/index.ts) | Device entity aggregation, capability mapping, and tile layout preferences. |
 | [`packages/home-assistant`](packages/home-assistant/src/core/gateway.ts) | Transport, discovery, and control for Home Assistant, Xiaomi MIoT, and demo data. |
 | [`packages/looi-driver`](packages/looi-driver/src/body-supervisor.ts) | LOOI BLE protocol, body state, and action scheduling. |
+| [`packages/search`](packages/search/src/index.ts) | Shared BM25 and Unicode/Chinese tokenization search engine. |
+| [`packages/orca-bridge-protocol`](packages/orca-bridge-protocol/src/index.ts) | Encrypted mobile-to-desktop Orca bridge framing, validators, and pairing codes. |
 | [`packages/contracts`](packages/contracts/src/index.ts) | Shared data contracts and protocol types. |
+| [`integrations/orca-plugin/orca-plugin.json`](integrations/orca-plugin/orca-plugin.json) | Standalone Orca desktop companion plugin for pairing and remote sessions. |
 
 Tasks, conversations, and home settings are stored on the phone. Credentials use secure storage backed by iOS Keychain / Android Keystore. Connect Langfuse to trace voice sessions, model calls, and tool execution; see [development observability](apps/nsh/README.md#开发观测). Browse module relationships and call paths in the [architecture diagram source](docs/arch/index.html).
 
@@ -205,12 +220,14 @@ With the build environment above, run:
 
 ```sh
 pnpm lint
+pnpm check:guards
+pnpm check:arch
 pnpm typecheck
 pnpm test
 pnpm build
 ```
 
-`pnpm install` sets up the Git pre-commit hook. On commit, Oxlint checks staged JavaScript and TypeScript files under `apps/` and `packages/`. Fix any reported issues and stage the changes before retrying.
+`pnpm install` sets up the Git pre-commit hook. On commit, Oxlint checks staged JavaScript and TypeScript files under `apps/`, `packages/`, `scripts/`, and `integrations/orca-plugin/src/`. Fix any reported issues and stage the changes before retrying.
 
 Staging Rust source, the package manifest, or the lockfile in `apps/nsh/` or `packages/nsh-node-compat/rust/` checks the staged Rust files with rustfmt, then runs Clippy on the affected package’s host targets, including tests. Formatting differences and Clippy errors block the commit. Warnings use their default severity. With rustup, install both tools with `rustup component add rustfmt clippy`.
 
@@ -222,21 +239,23 @@ See the [NSH app guide](apps/nsh/README.md) for platform probes, packaging, and 
 
 | Topic | Start here |
 | --- | --- |
-| Documentation index and historical records | [Documentation](docs/README.md) |
+| Documentation index | [Documentation](docs/README.md) |
 | Native builds, physical devices, and verification commands | [NSH app guide](apps/nsh/README.md) |
 | Module relationships and source call paths | [Architecture diagram](docs/arch/index.html) |
 | Layout, themes, and interaction rules | [NSH design guide](apps/nsh/DESIGN.md) |
-| Linux, package management, and source builds | [Linux Shell](docs/nsh-linux-shell.md) · [Android device and iOS build results](docs/nsh-linux-shell-verification.md) |
+| Linux, package management, and source builds | [Linux Shell](docs/nsh-linux-shell.md) |
 | Xiaomi Home and Home Assistant setup | [In-app home connections](apps/nsh/README.md#家居连接) |
 | Bluetooth handshake and dock testing | [LOOI BLE verification](docs/looi-ble-live-verification.md) |
-| UI and voice languages | [Bilingual integration](docs/nsh-bilingual-integration.md) |
 | Expressions and visual design | [72-expression design](docs/super-looi-72-expressions-design.md) |
 | Remaining features and device testing | [todo.md](todo.md) |
 
-The former Expo / React Native app and Hub source are archived on the `archive/legacy-hub-and-expo` branch. Their designs, phase reports, and migration records are collected in the [documentation archive](docs/archive/README.md).
+Early historical prototypes are preserved in the Git commit history.
 
 ## License
 
 Super-LOOI is licensed under the **GNU General Public License v3.0 only** (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full terms.
 
-Third-party components retain their own licenses. See the [Linux Shell license section](docs/nsh-linux-shell.md#第三方许可证与-ios-对应源码) for embedded Linux components and corresponding source information. The original Expo template's MIT notice is preserved in [LICENSES/Expo-MIT.txt](LICENSES/Expo-MIT.txt).
+Third-party components retain their own licenses:
+- Embedded Linux components and iOS corresponding source: [Linux Shell license section](docs/nsh-linux-shell.md#第三方许可证与-ios-对应源码) and [`apps/nsh/native/linux/licenses/NOTICE.md`](apps/nsh/native/linux/licenses/NOTICE.md)
+- Xiaomi camera protocol adaptation: [`apps/nsh/native/licenses/xiaomi-camera/NOTICE`](apps/nsh/native/licenses/xiaomi-camera/NOTICE)
+- Original Expo template attribution: [LICENSES/Expo-MIT.txt](LICENSES/Expo-MIT.txt)

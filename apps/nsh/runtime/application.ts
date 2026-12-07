@@ -1,3 +1,4 @@
+import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { UserActionRef } from "@super-looi/contracts";
@@ -7,15 +8,28 @@ import {
   type AgentStopResult,
 } from "@super-looi/runtime/agent";
 import { SqliteRuntimeStore } from "@super-looi/runtime/storage";
-import { createLangfuseTracer } from "@super-looi/runtime/telemetry";
+import { coerceTraceContext, createLangfuseTracer } from "@super-looi/runtime/telemetry";
+import { WorkItemStore } from "@super-looi/runtime/work-items";
 import { AgentRuntime } from "./agent.js";
+import {
+  buildGlobalCapabilityContext,
+  collectMountedGuestClis,
+  SUPER_LOOI_APP_INSTRUCTIONS,
+  SUPER_LOOI_CUSTOM_PROMPT,
+} from "./agent/prompt-context.js";
 import { BodyRuntime } from "./body.js";
-import { deviceControlInstructions } from "./device-control-instructions.js";
 import { HomeController } from "./home-controller.js";
+import { MobileManagementFacade, createManagementCapability } from "./management.js";
 import { PluginController } from "./plugins/controller.js";
 import { uint8ArrayToBase64 } from "./plugins/embodied-drivers.js";
+import { toPluginTraceContext } from "./plugins/telemetry.js";
 import type { PluginWebSocketConnector } from "./plugins/host.js";
 import { ScheduleRuntime } from "./schedule.js";
+import {
+  buildVoiceAmbientContext,
+  readPersonalMemoryExcerpt,
+  type VoiceTaskStatusSnapshot,
+} from "./voice.js";
 import {
   createArxivSearchTool,
   createBodyTools,
@@ -23,14 +37,22 @@ import {
   createGitHubPrStatusTool,
   createHomeTools,
   createOpenDeezerTool,
+  createWorkItemTools,
   createYahooQuoteTool,
   createYahooStreamTool,
   readGitHubToken,
   type GitHubCredentials,
   type OpenUrlResult,
 } from "./tools/index.js";
+import { createWorkItemsFacade, type WorkItemsFacade } from "./work-items-facade.js";
 import { DecisionModels } from "./decision.js";
 import { extractPluginFailure } from "./plugins/errors.js";
+import { HOST_PLUGIN_API_VERSION, type PluginFailure } from "./plugins/shared-types.js";
+import {
+  AppUpdateController,
+  type AppUpdateSnapshot,
+} from "./updates/index.js";
+import { TaskTraceExporter } from "./trace-export.js";
 import type { Vault } from "./vault.js";
 import { directVoiceToolName } from "./voice-tool-history.js";
 import {
@@ -39,11 +61,15 @@ import {
   type YahooStreamController,
 } from "./yahoo-stream.js";
 
-const AGENT_SYSTEM_PROMPT =
-  deviceControlInstructions +
-  "\n家居查询使用 list_home_devices；仅在用户要求控制时，再用返回的 entity_id 和 connectionId 调用 control_home_device。不要先检查底座状态。工具未提供时，说明当前未启用对应能力。" +
-  "\nPR 与云端任务只读查询：使用 github_pr_status 查询 GitHub PR 状态、checks 与 reviews；Codex 插件提供 codex_cloud_status 时，可查询 Codex 云端任务状态。需要自动跟踪或延后无打扰复查同一 PR/任务时，调用 manage_schedule（origin 设为 \"agent_inferred\"，executionPolicy 设为 \"check_only\"，使用唯一 dedupeKey，prompt 必须自包含完整 owner/repo/pullNumber 或 taskId 等标识）。" +
-  "\n自动化任务（原定时规则）以声明式文件夹保存在 /workspace/schedules/<id>/（含 rule.json、prompt.md、可选 precheck.py/precheck.sh 与 state.json）。当创建需要轮询监控网页、接口、文件或外部状态变化的自动化任务时，创建时应先写好确定性的 precheck 脚本（推荐 Python 3）并通过干跑验证，避免无效触发唤醒大模型；配置 precheck 时务必同时填写简明、面向用户的 precheckDescription（说明“满足什么条件时触发”），因为底层脚本路径与代码仅用于 AI 自动执行，不会展示给用户。";
+function formatScheduleWhen(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hour = String(date.getHours()).padStart(2, "0");
+  const minute = String(date.getMinutes()).padStart(2, "0");
+  return `${month}-${day} ${hour}:${minute}`;
+}
 
 /** Composition root for the mobile runtime; owns shared resources and domain sub-facades. */
 export class MobileRuntime {
@@ -54,6 +80,7 @@ export class MobileRuntime {
     baseUrl: process.env.LANGFUSE_BASE_URL,
     publicKey: process.env.LANGFUSE_PUBLIC_KEY,
     secretKey: process.env.LANGFUSE_SECRET_KEY,
+    registerGlobal: true,
     onObservation: (observation) => {
       this.storage.saveObservation(observation);
       this.agent?.history.emit(Boolean(directVoiceToolName(observation)));
@@ -64,10 +91,16 @@ export class MobileRuntime {
   readonly home: HomeController;
   readonly body: BodyRuntime;
   readonly plugins: PluginController;
+  readonly management: MobileManagementFacade;
   readonly decision: DecisionModels;
   readonly github: GitHubCredentials;
   onMarketNote?: (text: string) => void;
   private readonly yahooStream: YahooStream;
+  readonly updates: AppUpdateController;
+  readonly traceExport: TaskTraceExporter;
+  readonly memoryStateDirectory = "/home/agent";
+  private readonly workItemStore: WorkItemStore;
+  readonly workItems: WorkItemsFacade;
   private closed = false;
   private closing?: Promise<void>;
   private urlOpener?: { open(url: string): Promise<OpenUrlResult> };
@@ -79,6 +112,7 @@ export class MobileRuntime {
       developmentPackages?: import("./plugins/distribution.js").DevelopmentPackages;
       connect?: PluginWebSocketConnector;
       preparePluginUi?: import("./plugins/distribution.js").PluginUiLoader;
+      platform?: string;
     } = {},
   ) {
     try {
@@ -117,7 +151,13 @@ export class MobileRuntime {
       this.decision = new DecisionModels(vault);
       this.plugins = new PluginController({
         decide: async (pluginId, request) => {
-          const span = this.tracer.start(`plugin.${pluginId}.ai_decide`, "generation");
+          const traceName = `plugin.${pluginId}.ai_decide`;
+          const parentCtx =
+            coerceTraceContext(request.traceContext, traceName) ??
+            this.agent?.activeForegroundTraceContext(traceName);
+          const span = this.tracer.start(traceName, "generation", parentCtx, {
+            "langfuse.observation.metadata.pluginId": pluginId,
+          });
           try {
             const result = await this.decision.decide(request);
             span.end({ "langfuse.observation.metadata.model": result.model });
@@ -138,8 +178,10 @@ export class MobileRuntime {
         vault,
         body: this.body,
         tracer: this.tracer,
-        traceContext: () => this.agent?.activeForegroundTraceContext("codex"),
+        traceContext: () => this.agent?.activeForegroundTraceContext("plugin"),
         connectWebSocket: options?.connect,
+        createManagementCapability: (manifest, scope) =>
+          createManagementCapability(manifest, scope, () => this.management),
         preparePluginUi: options?.preparePluginUi,
         developmentPackages: options?.developmentPackages,
         isQuietHoursNow: () => this.schedule?.isQuietHoursNow() ?? false,
@@ -160,11 +202,21 @@ export class MobileRuntime {
       });
       this.registerGitHubSecret();
 
+      this.workItemStore = new WorkItemStore(this.storage.workItems);
+      this.workItems = createWorkItemsFacade({
+        store: this.workItemStore,
+        plugins: this.plugins,
+        assertUiAction: (action) => this.assertUiAction(action),
+      });
+
       this.schedule = new ScheduleRuntime({
         store: this.storage,
         schedulesDir: "/workspace/schedules",
         getExecutor: () => this.agent?.currentExecutor(),
         getModelStreamConfig: () => this.agent?.models.resolveStreamConfig(),
+        resolveSmallModelPlan: () => this.agent?.models.resolveTierPlan("small"),
+        buildModelStreamConfig: (candidate) =>
+          this.agent.models.buildModelStreamConfig(candidate),
         tracer: this.tracer,
         defaultLanguage: () => this.agent?.defaultLanguage() ?? "zh-CN",
         assertUiAction: (action) => this.assertUiAction(action),
@@ -174,6 +226,7 @@ export class MobileRuntime {
 
       this.agent = new AgentRuntime({
         vault,
+        catalog: this.plugins.modelProviderCatalog,
         database: this.database,
         storage: this.storage,
         tracer: this.tracer,
@@ -181,7 +234,8 @@ export class MobileRuntime {
         assertUiAction: (action) => this.assertUiAction(action),
         redactSecrets: (text) => this.redactSecrets(text),
         isClosed: () => this.closed,
-        systemPrompt: AGENT_SYSTEM_PROMPT,
+        customPrompt: SUPER_LOOI_CUSTOM_PROMPT,
+        systemPrompt: SUPER_LOOI_APP_INSTRUCTIONS,
         additionalTools: [
           createGitHubPrStatusTool({ vault: this.vault }),
           createArxivSearchTool(),
@@ -191,7 +245,19 @@ export class MobileRuntime {
         ],
         approvalRequiredTools: ["control_home_device"],
         resolveTaskTools: (context) => {
-          const pluginContribution = this.plugins.contribution(context);
+          const pluginContribution = this.plugins.contribution({
+            taskId: context.taskId,
+            workspaceRoot: context.workspaceRoot,
+            approvalMode: context.approvalMode,
+            commandTimeoutMs: context.commandTimeoutMs,
+            ...(context.scheduleExecutionPolicy
+              ? { scheduleExecutionPolicy: context.scheduleExecutionPolicy }
+              : {}),
+            ...(context.traceContext ? { traceContext: toPluginTraceContext(context.traceContext) } : {}),
+            ...(context.getToolTraceContext
+              ? { getToolTraceContext: (callId) => toPluginTraceContext(context.getToolTraceContext?.(callId)) }
+              : {}),
+          });
           const homeEnabled = this.home.configuration().mode !== "disabled";
           const bodyEnabled = this.body.configuration().mode !== "disabled";
           const scheduleTools = this.schedule.createTaskTools({
@@ -200,9 +266,19 @@ export class MobileRuntime {
             checkOnly: context.scheduleExecutionPolicy === "check_only",
             isForegroundTask: context.isForegroundTask,
           });
+          const workItemTools = createWorkItemTools({
+            workItems: this.workItemStore,
+            taskId: context.taskId,
+            sessionId: context.sessionId,
+            checkOnly: context.scheduleExecutionPolicy === "check_only",
+          });
+          const guestClis = collectMountedGuestClis(this.plugins.snapshots()).map(
+            (item) => item.command,
+          );
           return {
             tools: [
               ...pluginContribution.tools,
+              ...workItemTools,
               ...(homeEnabled
                 ? createHomeTools({
                     home: this.home.raw,
@@ -223,6 +299,7 @@ export class MobileRuntime {
             ...(pluginContribution.skillPaths
               ? { skillPaths: pluginContribution.skillPaths }
               : {}),
+            ...(guestClis.length > 0 ? { guestClis } : {}),
           };
         },
         evaluateUserTurn: (text) =>
@@ -241,10 +318,20 @@ export class MobileRuntime {
             channel: "task",
             userText: turn.prompt,
           });
-          const contextText = draft.contextBlocks
-            .map((block) => block.text.trim())
+          const capabilityBlock = buildGlobalCapabilityContext({
+            snapshots: this.plugins.snapshots(),
+            approvalMode: this.agent?.defaultApprovalMode() ?? "ask",
+            homeEnabled: this.home.configuration().mode !== "disabled",
+            bodyEnabled: this.body.configuration().mode !== "disabled",
+          });
+          const workItemBlock = this.workItemStore.contextSummary();
+          const contextText = [
+            capabilityBlock,
+            workItemBlock,
+            ...draft.contextBlocks.map((block) => block.text.trim()),
+          ]
             .filter(Boolean)
-            .join("\n");
+            .join("\n\n");
           const images = draft.ephemeralImages.map((img) => ({
             type: "image" as const,
             data: uint8ArrayToBase64(img.bytes),
@@ -268,6 +355,40 @@ export class MobileRuntime {
           this.schedule.observeForegroundTurn(input),
         onForegroundTurnFinished: (taskId) =>
           this.schedule.clearMutatedTask(taskId),
+      });
+
+      const envVersion = (process.env.LOOI_APP_VERSION ?? "").trim() || "0.2.0";
+      const parsedBuild = Number(process.env.LOOI_APP_BUILD ?? "1");
+      this.updates = new AppUpdateController({
+        database: this.database,
+        buildInfo: {
+          version: envVersion,
+          build: Number.isInteger(parsedBuild) && parsedBuild >= 1 ? parsedBuild : 1,
+          hostPluginApiVersion: HOST_PLUGIN_API_VERSION,
+        },
+      });
+
+      this.traceExport = new TaskTraceExporter({
+        history: this.agent.history,
+        getPlugins: () => this.plugins.snapshots(),
+        sessionsDirectory: "/home/agent/sessions",
+        workspaceRoot: "/workspace",
+        getAppMeta: () => ({
+          version: this.updates.snapshot().current.version,
+          build: this.updates.snapshot().current.build,
+          platform: options?.platform ?? os.platform(),
+        }),
+        isClosed: () => this.closed,
+        redactSecrets: (text) => this.redactSecrets(text),
+      });
+
+      this.management = new MobileManagementFacade({
+        agent: this.agent,
+        schedule: this.schedule,
+        traceExporter: this.traceExport,
+        getPlugins: () => this.plugins.snapshots(),
+        isClosed: () => this.closed,
+        redactSecrets: (text) => this.redactSecrets(text),
       });
     } catch (error) {
       this.storage.close();
@@ -301,6 +422,32 @@ export class MobileRuntime {
     return this.urlOpener.open(url);
   }
 
+  /**
+   * Refreshes App self-updates (GitHub Releases API) and production plugin catalog
+   * (static catalog.json) concurrently and independently so API rate limits on one do
+   * not block the other.
+   */
+  async checkAllUpdates(options?: {
+    readonly manual?: boolean;
+  }): Promise<{ readonly app: AppUpdateSnapshot; readonly pluginError?: PluginFailure }> {
+    const manual = options?.manual === true;
+    if (this.closed) {
+      return { app: this.updates.snapshot() };
+    }
+
+    const appPromise = this.updates.checkForUpdate({ manual });
+    const pluginPromise = !this.plugins.watchesDevelopmentPackages
+      ? this.plugins.refreshCatalog({ manual }).then(
+          () => undefined,
+          (error) =>
+            extractPluginFailure(error, "plugin.catalog", "ERR_PLUGIN_CATALOG"),
+        )
+      : Promise.resolve(undefined);
+
+    const [app, pluginError] = await Promise.all([appPromise, pluginPromise]);
+    return { app, ...(pluginError ? { pluginError } : {}) };
+  }
+
   private assertOpen(): void {
     if (this.closed) throw new Error("@looi:runtimeRuntimeClosed");
   }
@@ -329,6 +476,9 @@ export class MobileRuntime {
       for (const secret of this.plugins?.secretValues() ?? []) {
         scrubbed = scrubbed.replaceAll(secret, "[redacted]");
       }
+      for (const secret of this.decision?.secretValues() ?? []) {
+        scrubbed = scrubbed.replaceAll(secret, "[redacted]");
+      }
       for (const slot of ["home", "voice"]) {
         const rawSlot = this.vault.get(slot);
         if (!rawSlot) continue;
@@ -353,7 +503,124 @@ export class MobileRuntime {
     return scrubbed;
   }
 
-  async cancelForeground(): Promise<AgentStopResult> {
+  /**
+   * Builds a compact synchronous situational snapshot (time, personal memory,
+   * tasks, schedules, cached home overview) for foreground voice sessions.
+   */
+  voiceAmbientContext(tasks?: readonly VoiceTaskStatusSnapshot[]): string {
+    if (this.closed) return "";
+    let memoryBody = "";
+    try {
+      memoryBody = readPersonalMemoryExcerpt(this.memoryStateDirectory);
+    } catch {
+      memoryBody = "";
+    }
+    let isQuietHours = false;
+    let schedules: Array<{ title: string; when?: string }> = [];
+    try {
+      isQuietHours = this.schedule.isQuietHoursNow();
+      schedules = this.schedule
+        .listRules({ state: "active" })
+        .filter((rule) => rule.enabled && rule.nextRunAt)
+        .sort((a, b) => Date.parse(a.nextRunAt ?? "") - Date.parse(b.nextRunAt ?? ""))
+        .slice(0, 5)
+        .map((rule) => ({
+          title: rule.title,
+          when: rule.nextRunAt ? formatScheduleWhen(rule.nextRunAt) : undefined,
+        }));
+    } catch {
+      schedules = [];
+    }
+    let homeDevices: Array<{ name: string; room?: string; simulation?: boolean }> = [];
+    try {
+      const cached = this.home.cachedDashboard(this.agent.defaultLanguage());
+      if (cached?.allAppliances.length) {
+        homeDevices = cached.allAppliances.map((item) => ({
+          name: item.displayName?.trim() || item.name,
+          room: item.room,
+          simulation: item.source === "simulation",
+        }));
+      }
+    } catch {
+      homeDevices = [];
+    }
+    let bodyConnected = false;
+    try {
+      bodyConnected = this.body.status().connected === true;
+    } catch {
+      bodyConnected = false;
+    }
+    return buildVoiceAmbientContext({
+      isQuietHours,
+      bodyConnected,
+      memoryBody,
+      tasks,
+      schedules,
+      homeDevices,
+    });
+  }
+
+  /**
+   * Resolves a natural-language voice expression mood through the configured JEV /
+   * DecisionModels `choice` classifier when credentials are available; returns
+   * `undefined` when no decision model is configured so the caller falls through
+   * to the mandatory small/main LLM layer.
+   */
+  async decideVoiceExpressionWithJev(input: {
+    readonly mood: string;
+    readonly criteria: Record<string, string>;
+  }): Promise<string | undefined> {
+    if (this.closed) return undefined;
+    const snap = this.decision.snapshot();
+    const activeProfile = snap.profiles.find((p) => p.id === snap.active);
+    if (!activeProfile?.hasKey) return undefined;
+    const result = await this.decision.decide({
+      state: { mood: input.mood },
+      questions: {
+        expression: {
+          type: "choice",
+          instructions:
+            "Select the single Super-LOOI face expression ID that best matches the described mood or requested expression.",
+          criteria: input.criteria,
+        },
+      },
+    });
+    const answer = result.answers.expression;
+    return answer && answer.type === "choice" ? answer.choice : undefined;
+  }
+
+  /**
+   * Executes a single-turn small-tier LLM completion for internal background
+   * observers (such as passive sidecar voice memory extraction and expression
+   * resolution). Automatically falls back to the mandatory `main` tier when
+   * `small` is not separately configured.
+   */
+  async completeSidecarSmallLlm(request: {
+    readonly systemPrompt: string;
+    readonly prompt: string;
+    readonly maxTokens?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<string> {
+    if (this.closed) {
+      throw Object.assign(new Error("@looi:runtimeRuntimeClosed"), {
+        stage: "voice.memory.sidecar",
+        code: "ERR_RUNTIME_CLOSED",
+      });
+    }
+    const res = await this.agent.completePluginLlm("voice-memory-sidecar", {
+      systemPrompt: request.systemPrompt,
+      prompt: request.prompt,
+      maxTokens: request.maxTokens,
+      signal: request.signal,
+      traceName: "voice.memory.sidecar",
+    });
+    return res.text;
+  }
+
+  async cancelForeground(taskId?: string): Promise<AgentStopResult> {
+    if (taskId) {
+      return this.agent.cancelForeground(taskId);
+    }
     this.home.cancelMiotLogin();
     this.home.suspend();
     void this.body.control({ action: "stop" });
@@ -364,6 +631,7 @@ export class MobileRuntime {
     if (this.closing) return this.closing;
     this.closed = true;
     this.yahooStream.close();
+    this.updates.close();
     this.agent.models.cancelOAuth();
     this.plugins.deactivateBrokers();
     this.home.close();

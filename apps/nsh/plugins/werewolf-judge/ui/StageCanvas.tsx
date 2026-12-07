@@ -14,7 +14,6 @@ import {
 } from "nsh";
 import { Button } from "nsh/base";
 import { IconButton } from "../../../ui/Controls";
-import { DeviceCameraPreview } from "../../../ui/DeviceCameraPreview";
 import type { PluginViewContext } from "../../../ui/plugins/ui-contracts";
 import {
   WEREWOLF_PHASE_LABELS,
@@ -33,6 +32,15 @@ import {
 import { WEREWOLF_HISTORY_TITLE } from "./HistoryView";
 import { WerewolfHistoryOverlay, type WerewolfHistoryRoute } from "./HistoryOverlay";
 import { QrCodeCanvas } from "./QrCodeCanvas";
+import {
+  FirstNightCountdownRing,
+  JudgeLiveCueBar,
+  NightTransitionCurtain,
+  PublicChronicleDialog,
+  resolvePhaseAtmosphere,
+  SpeakingOrderStrip,
+} from "./StageAtmosphere";
+import { DealingPortraitStage } from "./DealingPortraitStage";
 import { readWerewolfDiagnostic, readWerewolfState } from "./StageCapsule";
 import {
   WerewolfRoleIcon,
@@ -537,10 +545,6 @@ function LobbyStagePanel(props: {
                 type: "update_rules",
                 patch: { surfaceMode: "on_device" },
               });
-              void props.ctx.sendCommand({
-                type: "toggle_lan_room",
-                enabled: false,
-              });
             }}
             class="flex-1 h-9 px-2 rounded-xl items-center justify-center active:opacity-80"
           >
@@ -901,10 +905,11 @@ function LobbyStagePanel(props: {
 
         <Button
           testID="werewolf-start-dealing-btn"
+          disabled={props.ctx.busy()}
           onPress={() => {
             void props.ctx.sendCommand({ type: "start_dealing" });
           }}
-          class="min-h-11 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 transition-transform duration-180 active:scale-[0.97] motion-reduce:active:scale-100"
+          class="min-h-11 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 transition-transform duration-180 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
         >
           <Text class="text-stage-bg text-sm font-bold">
             {loc() === "en-US" ? "Shuffle & Deal Cards" : "开始洗牌发牌"}
@@ -994,80 +999,16 @@ function DealingStageCard(props: {
   return (
     <View
       testID="werewolf-dealing-panel"
-      class="flex-1 min-h-0 rounded-3xl border border-stage-pill-border bg-stage-panel p-3.5 justify-between gap-2"
+      class="flex-1 min-h-0"
       style={{ pointerEvents: "auto", opacity: cardEnter.opacity }}
     >
-      {/* Top progress nodes: 1..N circular badges */}
-      <View class="gap-1.5 shrink-0">
-        <View class="flex-row items-center gap-1.5 flex-wrap">
-          <Each of={st().seats} key={(item) => item.seat}>
-            {(seatAcc) => {
-              const s = () => seatAcc();
-              const isCurrent = () => st().dealingCurrentSeat === s().seat;
-              return (
-                <View
-                  class={
-                    s().dealtConfirmed
-                      ? "w-6 h-6 rounded-full border border-face-sage-edge bg-stage-sage-bg items-center justify-center"
-                      : isCurrent()
-                        ? "w-6 h-6 rounded-full border-2 border-face-amber-edge bg-stage-amber-bg items-center justify-center"
-                        : "w-6 h-6 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center"
-                  }
-                >
-                  <If
-                    when={s().dealtConfirmed}
-                    else={
-                      <Text
-                        class={
-                          isCurrent()
-                            ? "text-face-amber-core text-xs font-bold"
-                            : "text-stage-pill-muted text-xs"
-                        }
-                        style={{ fontVariant: ["tabular-nums"] }}
-                      >
-                        {String(s().seat)}
-                      </Text>
-                    }
-                  >
-                    <WerewolfStageIcon name="check" tone="sage" size={12} />
-                  </If>
-                </View>
-              );
-            }}
-          </Each>
-        </View>
-
-        <If when={currentSeatNum() !== null}>
-          <View class="flex-row items-center gap-2.5">
-            <Text
-              class="text-stage-fg text-base font-bold"
-              style={{ fontVariant: ["tabular-nums"] }}
-            >
-              {loc() === "en-US"
-                ? `Player #${currentSeatNum()}`
-                : `${currentSeatNum()}号玩家`}
-            </Text>
-            <View class="w-px h-3.5 bg-stage-pill-border" />
-            <Text class="text-stage-pill-muted text-xs font-medium">
-              {showLanCompanionDealCard()
-                ? loc() === "en-US"
-                  ? "Waiting on phone"
-                  : "等待手机领牌"
-                : loc() === "en-US"
-                  ? "Waiting to peek"
-                  : "等待领牌"}
-            </Text>
-          </View>
-        </If>
-      </View>
-
-      {/* Main content: active seat dealing OR all-confirmed ready state */}
+      {/* Active seat dealing (left portrait stage + right role card) OR all-confirmed ready state */}
       <If
         when={currentSeatNum() !== null && Boolean(currentSeat())}
         else={
           <View
             testID="werewolf-dealing-complete"
-            class="flex-1 items-center justify-center gap-3 px-4"
+            class="flex-1 min-h-0 rounded-3xl border border-stage-amber-border bg-stage-panel p-3.5 items-center justify-center gap-2.5 px-4"
           >
             <Text class="text-stage-fg text-lg font-bold text-center">
               {loc() === "en-US"
@@ -1075,13 +1016,7 @@ function DealingStageCard(props: {
                 : `全员领牌完毕（${totalCount()}/${totalCount()}）`}
             </Text>
             <View class="items-center gap-1">
-              <Text
-                testID="werewolf-first-night-countdown"
-                class="text-face-sage-core text-4xl font-bold text-center"
-                style={{ fontVariant: ["tabular-nums"] }}
-              >
-                {firstNightSeconds() ?? "—"}
-              </Text>
+              <FirstNightCountdownRing remainingSec={firstNightSeconds()} totalSec={10} />
               <Text class="text-stage-pill-fg text-sm font-medium text-center">
                 {firstNightSeconds() === null
                   ? loc() === "en-US" ? "Countdown paused" : "倒计时已暂停"
@@ -1096,11 +1031,12 @@ function DealingStageCard(props: {
             <If when={st().canStepBackDeal}>
               <Button
                 testID="werewolf-step-back-deal-btn"
+                disabled={props.ctx.busy()}
                 onPress={() => {
                   lanLocalDealSeat.set(null);
                   void props.ctx.sendCommand({ type: "step_back_deal" });
                 }}
-                class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center gap-1.5 active:opacity-75"
+                class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center gap-1.5 transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
               >
                 <WerewolfStageIcon name="arrow_left" tone="stageFg" size={14} />
                 <Text class="text-stage-pill-fg text-xs font-semibold">
@@ -1111,87 +1047,82 @@ function DealingStageCard(props: {
           </View>
         }
       >
-        <View class="flex-1 min-h-0 justify-between gap-2">
-          {/* Two-column body separated by single thin hairline (zero nested card-in-card) */}
-          <View class="flex-1 min-h-0 flex-row items-stretch gap-3">
-            {/* Left column: 56x56 Camera ring or seat portrait */}
-            <View class="w-24 shrink-0 items-center justify-center gap-1.5">
-              <View
-                class={
-                  st().dealingFaceAligned
-                    ? "w-14 h-14 rounded-full border-2 border-face-sage-edge bg-stage-tile overflow-hidden items-center justify-center"
-                    : "w-14 h-14 rounded-full border border-stage-pill-border bg-stage-tile overflow-hidden items-center justify-center"
-                }
-              >
-                <If
-                  when={Boolean(st().previewSessionId)}
-                  else={
-                    <If
-                      when={Boolean(currentSeat()?.portraitDataUri)}
-                      else={
-                        <WerewolfStageIcon
-                          name="avatar_silhouette"
-                          tone="stageMuted"
-                          size={26}
-                        />
-                      }
-                    >
-                      <Image
-                        testID="werewolf-seat-portrait"
-                        src={currentSeat()?.portraitDataUri ?? ""}
-                        class="w-full h-full rounded-full"
-                      />
-                    </If>
-                  }
-                >
-                  <DeviceCameraPreview
-                    sessionId={st().previewSessionId ?? ""}
-                    class="w-full h-full"
-                  />
-                </If>
+        <View class="flex-1 min-h-0 flex-row items-stretch gap-3">
+          <DealingPortraitStage
+            ctx={props.ctx}
+            seat={() => currentSeat()}
+            previewSessionId={() => st().previewSessionId}
+            visionAvailable={() => st().visionAvailable}
+            faceAligned={() => st().dealingFaceAligned}
+          />
+
+          <View class="flex-1 min-w-0 min-h-0 rounded-3xl border border-stage-amber-border bg-stage-panel p-3.5 justify-between gap-2">
+            {/* Top progress nodes: 1..N circular badges */}
+            <View class="gap-1.5 shrink-0">
+              <View class="flex-row items-center gap-1.5 flex-wrap">
+                <Each of={st().seats} key={(item) => item.seat}>
+                  {(seatAcc) => {
+                    const s = () => seatAcc();
+                    const isCurrent = () => st().dealingCurrentSeat === s().seat;
+                    return (
+                      <View
+                        class={
+                          s().dealtConfirmed
+                            ? "w-6 h-6 rounded-full border border-face-sage-edge bg-stage-sage-bg items-center justify-center"
+                            : isCurrent()
+                              ? "w-6 h-6 rounded-full border-2 border-face-amber-edge bg-stage-amber-bg items-center justify-center"
+                              : "w-6 h-6 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center"
+                        }
+                      >
+                        <If
+                          when={s().dealtConfirmed}
+                          else={
+                            <Text
+                              class={
+                                isCurrent()
+                                  ? "text-face-amber-core text-xs font-bold"
+                                  : "text-stage-pill-muted text-xs"
+                              }
+                              style={{ fontVariant: ["tabular-nums"] }}
+                            >
+                              {String(s().seat)}
+                            </Text>
+                          }
+                        >
+                          <WerewolfStageIcon name="check" tone="sage" size={12} />
+                        </If>
+                      </View>
+                    );
+                  }}
+                </Each>
               </View>
 
-              <If when={Boolean(st().previewSessionId) || st().visionAvailable}>
-                <Text
-                  class={
-                    st().dealingFaceAligned
-                      ? "text-face-sage-core text-xs font-medium text-center"
-                      : "text-stage-pill-muted text-xs text-center"
-                  }
-                  style={{ numberOfLines: 1 }}
-                >
-                  {st().dealingFaceAligned
-                    ? loc() === "en-US"
-                      ? "Aligned"
-                      : "已对准"
-                    : loc() === "en-US"
-                      ? "Align Face"
-                      : "请对准"}
-                </Text>
-                <Button
-                  testID="werewolf-capture-portrait-btn"
-                  hitSlop={4}
-                  onPress={() => {
-                    const seat = currentSeatNum();
-                    if (seat === null) return;
-                    void props.ctx.sendCommand({
-                      type: "capture_seat_portrait",
-                      seat,
-                    });
-                  }}
-                  class="h-9 px-3 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
-                >
-                  <Text class="text-stage-pill-fg text-xs font-medium">
-                    {loc() === "en-US" ? "Capture" : "抓拍头像"}
+              <If when={currentSeatNum() !== null}>
+                <View class="flex-row items-center gap-2.5">
+                  <Text
+                    class="text-stage-fg text-base font-bold"
+                    style={{ fontVariant: ["tabular-nums"] }}
+                  >
+                    {loc() === "en-US"
+                      ? `Player #${currentSeatNum()}`
+                      : `${currentSeatNum()}号玩家`}
                   </Text>
-                </Button>
+                  <View class="w-px h-3.5 bg-stage-pill-border" />
+                  <Text class="text-stage-pill-muted text-xs font-medium">
+                    {showLanCompanionDealCard()
+                      ? loc() === "en-US"
+                        ? "Waiting on phone"
+                        : "等待手机领牌"
+                      : loc() === "en-US"
+                        ? "Waiting to peek"
+                        : "等待领牌"}
+                  </Text>
+                </View>
               </If>
             </View>
 
-            <View class="w-px bg-stage-pill-border my-1 shrink-0" />
-
-            {/* Right column: Privacy shield OR revealed card OR LAN companion info */}
-            <View class="flex-1 min-w-0 justify-center">
+            {/* Center body: Privacy shield OR revealed card OR LAN companion info */}
+            <View class="flex-1 min-h-0 justify-center">
               <If
                 when={showLanCompanionDealCard()}
                 else={
@@ -1275,204 +1206,206 @@ function DealingStageCard(props: {
                 </View>
               </If>
             </View>
-          </View>
 
-          {/* Bottom full-width action row (at most 3 clean controls, zero squeezing) */}
-          <If
-            when={showLanCompanionDealCard()}
-            else={
-              <View class="flex-row items-center justify-between gap-2 shrink-0">
-                <View class="flex-row items-center gap-1.5 shrink-0">
-                  <If when={st().canStepBackDeal}>
-                    <Button
-                      testID="werewolf-step-back-deal-btn"
-                      onPress={() => {
-                        dealHold.reset();
-                        lanLocalDealSeat.set(null);
-                        void props.ctx.sendCommand({ type: "step_back_deal" });
-                      }}
-                      class="min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center gap-1 active:opacity-75"
-                    >
-                      <WerewolfStageIcon name="arrow_left" tone="stageFg" size={14} />
-                      <Text
-                        class="text-stage-pill-fg text-xs font-medium"
-                        style={{ numberOfLines: 1 }}
+            {/* Bottom full-width action row (at most 3 clean controls, zero squeezing) */}
+            <If
+              when={showLanCompanionDealCard()}
+              else={
+                <View class="flex-row items-center justify-between gap-2 shrink-0">
+                  <View class="flex-row items-center gap-1.5 shrink-0">
+                    <If when={st().canStepBackDeal}>
+                      <Button
+                        testID="werewolf-step-back-deal-btn"
+                        onPress={() => {
+                          dealHold.reset();
+                          lanLocalDealSeat.set(null);
+                          void props.ctx.sendCommand({ type: "step_back_deal" });
+                        }}
+                        class="min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center gap-1 active:opacity-75"
                       >
-                        {loc() === "en-US" ? "Prev" : "上一位"}
-                      </Text>
-                    </Button>
-                  </If>
+                        <WerewolfStageIcon name="arrow_left" tone="stageFg" size={14} />
+                        <Text
+                          class="text-stage-pill-fg text-xs font-medium"
+                          style={{ numberOfLines: 1 }}
+                        >
+                          {loc() === "en-US" ? "Prev" : "上一位"}
+                        </Text>
+                      </Button>
+                    </If>
 
-                  <If
-                    when={
-                      st().rules.surfaceMode === "lan_companion" &&
-                      lanLocalDealSeat() === currentSeatNum()
-                    }
-                  >
-                    <Button
-                      testID="werewolf-lan-local-cancel-btn"
-                      onPress={() => {
-                        const seat = currentSeatNum();
-                        dealHold.reset();
-                        if (seat !== null && isRevealing()) {
-                          void props.ctx.sendCommand({
-                            type: "set_deal_reveal",
-                            seat,
-                            revealing: false,
-                          });
-                        }
-                        lanLocalDealSeat.set(null);
-                      }}
-                      class="min-h-11 px-2.5 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
-                    >
-                      <Text class="text-stage-pill-fg text-xs font-medium">
-                        {loc() === "en-US" ? "Phone" : "副屏"}
-                      </Text>
-                    </Button>
-                  </If>
-                </View>
-
-                <View class="flex-1 min-w-0 flex-row items-center justify-end gap-2">
-                  <Button
-                    testID="werewolf-deal-reveal-btn"
-                    accessibilityLabel={
-                      loc() === "en-US"
-                        ? "Hold or press to reveal role card"
-                        : "按住查看底牌"
-                    }
-                    onPressDown={() => {
-                      if (currentSeatNum() === null) return;
-                      dealHold.onPressDown();
-                    }}
-                    onPressUp={() => {
-                      if (currentSeatNum() === null) return;
-                      dealHold.onPressUp();
-                    }}
-                    onPress={() => {
-                      if (currentSeatNum() === null) return;
-                      dealHold.onPress();
-                    }}
-                    class={
-                      isRevealing()
-                        ? "flex-1 min-w-0 min-h-11 px-3 rounded-full border border-stage-amber-border bg-stage-amber-bg flex-row items-center justify-center gap-1.5 active:opacity-80"
-                        : !hasPeekedCurrent()
-                          ? "flex-1 min-w-0 min-h-11 px-3 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 transition-transform duration-180 active:scale-[0.97] motion-reduce:active:scale-100"
-                          : "flex-1 min-w-0 min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center justify-center gap-1.5 active:opacity-80"
-                    }
-                  >
-                    <WerewolfStageIcon
-                      name="hold_hand"
-                      tone={
-                        isRevealing()
-                          ? "amber"
-                          : !hasPeekedCurrent()
-                            ? "stageBg"
-                            : "stageFg"
+                    <If
+                      when={
+                        st().rules.surfaceMode === "lan_companion" &&
+                        lanLocalDealSeat() === currentSeatNum()
                       }
-                      size={16}
-                    />
-                    <Text
+                    >
+                      <Button
+                        testID="werewolf-lan-local-cancel-btn"
+                        onPress={() => {
+                          const seat = currentSeatNum();
+                          dealHold.reset();
+                          if (seat !== null && isRevealing()) {
+                            void props.ctx.sendCommand({
+                              type: "set_deal_reveal",
+                              seat,
+                              revealing: false,
+                            });
+                          }
+                          lanLocalDealSeat.set(null);
+                        }}
+                        class="min-h-11 px-2.5 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+                      >
+                        <Text class="text-stage-pill-fg text-xs font-medium">
+                          {loc() === "en-US" ? "Phone" : "副屏"}
+                        </Text>
+                      </Button>
+                    </If>
+                  </View>
+
+                  <View class="flex-1 min-w-0 flex-row items-center justify-end gap-2">
+                    <Button
+                      testID="werewolf-deal-reveal-btn"
+                      accessibilityLabel={
+                        loc() === "en-US"
+                          ? "Hold or press to reveal role card"
+                          : "按住查看底牌"
+                      }
+                      onPressDown={() => {
+                        if (currentSeatNum() === null) return;
+                        dealHold.onPressDown();
+                      }}
+                      onPressUp={() => {
+                        if (currentSeatNum() === null) return;
+                        dealHold.onPressUp();
+                      }}
+                      onPress={() => {
+                        if (currentSeatNum() === null) return;
+                        dealHold.onPress();
+                      }}
                       class={
                         isRevealing()
-                          ? "text-face-amber-core text-xs font-bold"
+                          ? "flex-1 min-w-0 min-h-11 px-3 rounded-full border border-stage-amber-border bg-stage-amber-bg flex-row items-center justify-center gap-1.5 active:opacity-80"
                           : !hasPeekedCurrent()
-                            ? "text-stage-bg text-xs font-bold"
-                            : "text-stage-fg text-xs font-semibold"
+                            ? "flex-1 min-w-0 min-h-11 px-3 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 transition-transform duration-180 active:scale-[0.97] motion-reduce:active:scale-100"
+                            : "flex-1 min-w-0 min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center justify-center gap-1.5 active:opacity-80"
                       }
-                      style={{ numberOfLines: 1 }}
                     >
-                      {isRevealing()
-                        ? loc() === "en-US"
-                          ? "Tap to Hide"
-                          : "松手或点击隐藏"
-                        : loc() === "en-US"
-                          ? "Hold to Peek"
-                          : "按住查看底牌"}
+                      <WerewolfStageIcon
+                        name="hold_hand"
+                        tone={
+                          isRevealing()
+                            ? "amber"
+                            : !hasPeekedCurrent()
+                              ? "stageBg"
+                              : "stageFg"
+                        }
+                        size={16}
+                      />
+                      <Text
+                        class={
+                          isRevealing()
+                            ? "text-face-amber-core text-xs font-bold"
+                            : !hasPeekedCurrent()
+                              ? "text-stage-bg text-xs font-bold"
+                              : "text-stage-fg text-xs font-semibold"
+                        }
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {isRevealing()
+                          ? loc() === "en-US"
+                            ? "Tap to Hide"
+                            : "松手或点击隐藏"
+                          : loc() === "en-US"
+                            ? "Hold to Peek"
+                            : "按住查看底牌"}
+                      </Text>
+                    </Button>
+
+                    <Button
+                      testID="werewolf-deal-confirm-btn"
+                      disabled={props.ctx.busy()}
+                      onPress={() => {
+                        const seat = currentSeatNum();
+                        if (seat === null) return;
+                        dealHold.reset();
+                        lanLocalDealSeat.set(null);
+                        void props.ctx.sendCommand({
+                          type: "confirm_seat_dealt",
+                          seat,
+                        });
+                      }}
+                      class={
+                        hasPeekedCurrent()
+                          ? "min-h-11 px-3.5 rounded-full bg-eye-core items-center justify-center shrink-0 transition-transform duration-180 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
+                          : "min-h-11 px-3.5 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center shrink-0 active:opacity-75 disabled:opacity-50"
+                      }
+                    >
+                      <Text
+                        class={
+                          hasPeekedCurrent()
+                            ? "text-stage-bg text-xs font-bold"
+                            : "text-stage-pill-fg text-xs font-medium"
+                        }
+                        style={{ numberOfLines: 1 }}
+                      >
+                        {loc() === "en-US" ? "Next" : "记住了，下一位"}
+                      </Text>
+                    </Button>
+                  </View>
+                </View>
+              }
+            >
+              {/* LAN companion dealing actions (never silently skip undealt seats) */}
+              <View class="flex-row items-center justify-between gap-2 shrink-0">
+                <If when={st().canStepBackDeal} else={<View />}>
+                  <Button
+                    testID="werewolf-step-back-deal-btn"
+                    onPress={() => {
+                      lanLocalDealSeat.set(null);
+                      void props.ctx.sendCommand({ type: "step_back_deal" });
+                    }}
+                    class="min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center gap-1 active:opacity-75"
+                  >
+                    <WerewolfStageIcon name="arrow_left" tone="stageFg" size={14} />
+                    <Text class="text-stage-pill-fg text-xs font-medium">
+                      {loc() === "en-US" ? "Prev" : "上一位"}
                     </Text>
                   </Button>
+                </If>
 
+                <View class="flex-row items-center gap-2">
+                  <Button
+                    testID="werewolf-lan-local-deal-btn"
+                    onPress={() => lanLocalDealSeat.set(currentSeatNum())}
+                    class="min-h-11 px-3.5 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+                  >
+                    <Text class="text-stage-pill-fg text-xs font-semibold">
+                      {loc() === "en-US" ? "Local Peek" : "本机查牌"}
+                    </Text>
+                  </Button>
                   <Button
                     testID="werewolf-deal-confirm-btn"
+                    disabled={props.ctx.busy()}
                     onPress={() => {
                       const seat = currentSeatNum();
                       if (seat === null) return;
-                      dealHold.reset();
-                      lanLocalDealSeat.set(null);
                       void props.ctx.sendCommand({
                         type: "confirm_seat_dealt",
                         seat,
                       });
                     }}
-                    class={
-                      hasPeekedCurrent()
-                        ? "min-h-11 px-3.5 rounded-full bg-eye-core items-center justify-center shrink-0 transition-transform duration-180 active:scale-[0.97] motion-reduce:active:scale-100"
-                        : "min-h-11 px-3.5 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center shrink-0 active:opacity-75"
-                    }
+                    class="min-h-11 px-4 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                   >
-                    <Text
-                      class={
-                        hasPeekedCurrent()
-                          ? "text-stage-bg text-xs font-bold"
-                          : "text-stage-pill-fg text-xs font-medium"
-                      }
-                      style={{ numberOfLines: 1 }}
-                    >
-                      {loc() === "en-US" ? "Next" : "记住了，下一位"}
+                    <Text class="text-stage-bg text-xs font-bold">
+                      {loc() === "en-US"
+                        ? `Confirm #${currentSeatNum()}`
+                        : `代 #${currentSeatNum()} 确认`}
                     </Text>
                   </Button>
                 </View>
               </View>
-            }
-          >
-            {/* LAN companion dealing actions (never silently skip undealt seats) */}
-            <View class="flex-row items-center justify-between gap-2 shrink-0">
-              <If when={st().canStepBackDeal} else={<View />}>
-                <Button
-                  testID="werewolf-step-back-deal-btn"
-                  onPress={() => {
-                    lanLocalDealSeat.set(null);
-                    void props.ctx.sendCommand({ type: "step_back_deal" });
-                  }}
-                  class="min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center gap-1 active:opacity-75"
-                >
-                  <WerewolfStageIcon name="arrow_left" tone="stageFg" size={14} />
-                  <Text class="text-stage-pill-fg text-xs font-medium">
-                    {loc() === "en-US" ? "Prev" : "上一位"}
-                  </Text>
-                </Button>
-              </If>
-
-              <View class="flex-row items-center gap-2">
-                <Button
-                  testID="werewolf-lan-local-deal-btn"
-                  onPress={() => lanLocalDealSeat.set(currentSeatNum())}
-                  class="min-h-11 px-3.5 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
-                >
-                  <Text class="text-stage-pill-fg text-xs font-semibold">
-                    {loc() === "en-US" ? "Local Peek" : "本机查牌"}
-                  </Text>
-                </Button>
-                <Button
-                  testID="werewolf-deal-confirm-btn"
-                  onPress={() => {
-                    const seat = currentSeatNum();
-                    if (seat === null) return;
-                    void props.ctx.sendCommand({
-                      type: "confirm_seat_dealt",
-                      seat,
-                    });
-                  }}
-                  class="min-h-11 px-4 rounded-full bg-eye-core items-center justify-center active:opacity-75"
-                >
-                  <Text class="text-stage-bg text-xs font-bold">
-                    {loc() === "en-US"
-                      ? `Confirm #${currentSeatNum()}`
-                      : `代 #${currentSeatNum()} 确认`}
-                  </Text>
-                </Button>
-              </View>
-            </View>
-          </If>
+            </If>
+          </View>
         </View>
       </If>
     </View>
@@ -1608,10 +1541,12 @@ export function WerewolfNightActionBody(props: {
     st().seats.length <= 9 ? "grid grid-cols-3 gap-2" : "grid grid-cols-4 gap-1.5";
 
   return (
-    <If when={Boolean(prompt())} else={
-      <View class="flex-1 items-center justify-center">
-        <Text class="text-stage-fg text-base font-bold">{st().voiceStatus.lastSpokenText}</Text>
-      </View>
+    <If when={Boolean(prompt()) && !st().closingNightRole} else={
+      <NightTransitionCurtain
+        phase={st().phase}
+        speechText={st().voiceStatus.lastSpokenText || st().lastJudgeSpeech}
+        locale={loc()}
+      />
     }>
     <If
       when={unlocked()}
@@ -1735,13 +1670,8 @@ export function WerewolfNightActionBody(props: {
             </If>
             <Button
               testID="werewolf-night-gate-lock-btn"
-              onPressDown={() => {
-                void props.ctx.sendCommand({
-                  type: "set_night_gate",
-                  unlocked: false,
-                });
-              }}
               onPress={() => {
+                nightGateHold.reset();
                 void props.ctx.sendCommand({
                   type: "set_night_gate",
                   unlocked: false,
@@ -1888,6 +1818,29 @@ export function WerewolfNightActionBody(props: {
                     ? "Confirm to end your night turn"
                     : "确认后结束你的夜间行动"}
                 </Text>
+                <If when={activeRole() === "seer" && (prompt()?.seerHistory?.length ?? 0) > 0}>
+                  <View
+                    testID="werewolf-seer-history-strip"
+                    class="w-full rounded-xl border border-stage-amber-border bg-stage-tile px-2 py-1.5 gap-0.5 mt-1"
+                  >
+                    <Text class="text-face-amber-core text-[10px] font-bold text-center">
+                      {loc() === "en-US" ? "Past Checks" : "历史查验"}
+                    </Text>
+                    <Text
+                      class="text-stage-pill-fg text-[11px] text-center"
+                      style={{ numberOfLines: 2, fontVariant: ["tabular-nums"] }}
+                    >
+                      {(prompt()?.seerHistory ?? [])
+                        .slice(-4)
+                        .map((item) =>
+                          loc() === "en-US"
+                            ? `N${item.day}#${item.targetSeat}${item.isWolf ? "W" : "G"}`
+                            : `N${item.day} ${item.targetSeat}号${item.isWolf ? "狼" : "好"}`,
+                        )
+                        .join(" · ")}
+                    </Text>
+                  </View>
+                </If>
               </View>
             </View>
           }
@@ -1935,10 +1888,11 @@ export function WerewolfNightActionBody(props: {
 
                 <Button
                   testID="werewolf-finish-seer-btn"
+                  disabled={props.ctx.busy()}
                   onPress={() => {
                     void props.ctx.sendCommand({ type: "finish_seer_turn" });
                   }}
-                  class="min-h-11 px-5 rounded-full bg-eye-core items-center justify-center active:opacity-75"
+                  class="min-h-11 px-5 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                 >
                   <Text class="text-stage-bg text-xs font-bold">
                     {loc() === "en-US"
@@ -1956,6 +1910,7 @@ export function WerewolfNightActionBody(props: {
           <View class="flex-row items-center gap-2.5 shrink-0">
             <Button
               testID="werewolf-guard-empty-btn"
+              disabled={props.ctx.busy()}
               onPress={() => {
                 void props.ctx.sendCommand({
                   type: "submit_guard_action",
@@ -1964,8 +1919,8 @@ export function WerewolfNightActionBody(props: {
               }}
               class={
                 selectedSeat() === null
-                  ? "flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center active:opacity-75"
-                  : "flex-1 min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+                  ? "flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
+                  : "flex-1 min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75 disabled:opacity-50"
               }
             >
               <Text
@@ -1980,7 +1935,7 @@ export function WerewolfNightActionBody(props: {
             </Button>
             <Button
               testID="werewolf-guard-submit-btn"
-              disabled={selectedSeat() === null}
+              disabled={props.ctx.busy() || selectedSeat() === null}
               onPress={() => {
                 void props.ctx.sendCommand({
                   type: "submit_guard_action",
@@ -1989,7 +1944,7 @@ export function WerewolfNightActionBody(props: {
               }}
               class={
                 selectedSeat() !== null
-                  ? "flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center active:opacity-75"
+                  ? "flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                   : "flex-1 min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center disabled:opacity-40"
               }
             >
@@ -2016,6 +1971,7 @@ export function WerewolfNightActionBody(props: {
           <View class="flex-row items-center gap-2.5 shrink-0">
             <Button
               testID="werewolf-wolf-empty-btn"
+              disabled={props.ctx.busy()}
               onPress={() => {
                 void props.ctx.sendCommand({
                   type: "submit_wolf_action",
@@ -2024,8 +1980,8 @@ export function WerewolfNightActionBody(props: {
               }}
               class={
                 selectedSeat() === null
-                  ? "flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center active:opacity-75"
-                  : "flex-1 min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+                  ? "flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
+                  : "flex-1 min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75 disabled:opacity-50"
               }
             >
               <Text
@@ -2040,7 +1996,7 @@ export function WerewolfNightActionBody(props: {
             </Button>
             <Button
               testID="werewolf-wolf-submit-btn"
-              disabled={selectedSeat() === null}
+              disabled={props.ctx.busy() || selectedSeat() === null}
               onPress={() => {
                 void props.ctx.sendCommand({
                   type: "submit_wolf_action",
@@ -2049,7 +2005,7 @@ export function WerewolfNightActionBody(props: {
               }}
               class={
                 selectedSeat() !== null
-                  ? "flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center active:opacity-75"
+                  ? "flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                   : "flex-1 min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center disabled:opacity-40"
               }
             >
@@ -2105,6 +2061,7 @@ export function WerewolfNightActionBody(props: {
                           </Button>
                           <Button
                             testID="werewolf-witch-pass-btn"
+                            disabled={props.ctx.busy()}
                             onPress={() => {
                               void props.ctx.sendCommand({
                                 type: "submit_witch_action",
@@ -2112,7 +2069,7 @@ export function WerewolfNightActionBody(props: {
                                 poisonTargetSeat: null,
                               });
                             }}
-                            class="flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center active:opacity-75"
+                            class="flex-1 min-h-11 px-4 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                           >
                             <Text class="text-stage-bg text-sm font-bold">
                               {loc() === "en-US" ? "Close Eyes" : "不用药，闭眼"}
@@ -2124,6 +2081,7 @@ export function WerewolfNightActionBody(props: {
                       {/* Save is available & no poison selected */}
                       <Button
                         testID="werewolf-witch-pass-btn"
+                        disabled={props.ctx.busy()}
                         onPress={() => {
                           void props.ctx.sendCommand({
                             type: "submit_witch_action",
@@ -2131,7 +2089,7 @@ export function WerewolfNightActionBody(props: {
                             poisonTargetSeat: null,
                           });
                         }}
-                        class="flex-1 min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+                        class="flex-1 min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75 disabled:opacity-50"
                       >
                         <Text class="text-stage-pill-fg text-xs font-semibold">
                           {loc() === "en-US" ? "Pass" : "不用药，闭眼"}
@@ -2148,6 +2106,7 @@ export function WerewolfNightActionBody(props: {
                       </Button>
                       <Button
                         testID="werewolf-witch-save-btn"
+                        disabled={props.ctx.busy()}
                         onPress={() => {
                           void props.ctx.sendCommand({
                             type: "submit_witch_action",
@@ -2155,7 +2114,7 @@ export function WerewolfNightActionBody(props: {
                             poisonTargetSeat: null,
                           });
                         }}
-                        class="flex-[1.15] min-h-11 px-3.5 rounded-full bg-eye-core items-center justify-center active:opacity-75"
+                        class="flex-[1.15] min-h-11 px-3.5 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                       >
                         <Text class="text-stage-bg text-xs font-bold">
                           {loc() === "en-US"
@@ -2169,6 +2128,7 @@ export function WerewolfNightActionBody(props: {
                   {/* Poison target selected: pass left + optional save middle + PRIMARY ivory/rose poison button right */}
                   <Button
                     testID="werewolf-witch-pass-btn"
+                    disabled={props.ctx.busy()}
                     onPress={() => {
                       void props.ctx.sendCommand({
                         type: "submit_witch_action",
@@ -2176,7 +2136,7 @@ export function WerewolfNightActionBody(props: {
                         poisonTargetSeat: null,
                       });
                     }}
-                    class="flex-1 min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+                    class="flex-1 min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75 disabled:opacity-50"
                   >
                     <Text class="text-stage-pill-fg text-xs font-semibold">
                       {loc() === "en-US" ? "Close Eyes" : "不用药，闭眼"}
@@ -2185,6 +2145,7 @@ export function WerewolfNightActionBody(props: {
                   <If when={canSaveNow()}>
                     <Button
                       testID="werewolf-witch-save-btn"
+                      disabled={props.ctx.busy()}
                       onPress={() => {
                         void props.ctx.sendCommand({
                           type: "submit_witch_action",
@@ -2192,7 +2153,7 @@ export function WerewolfNightActionBody(props: {
                           poisonTargetSeat: null,
                         });
                       }}
-                      class="flex-1 min-h-11 px-3 rounded-full border border-stage-sage-border bg-stage-sage-bg items-center justify-center active:opacity-75"
+                      class="flex-1 min-h-11 px-3 rounded-full border border-stage-sage-border bg-stage-sage-bg items-center justify-center active:opacity-75 disabled:opacity-50"
                     >
                       <Text class="text-face-sage-core text-xs font-semibold">
                         {loc() === "en-US"
@@ -2203,6 +2164,7 @@ export function WerewolfNightActionBody(props: {
                   </If>
                   <Button
                     testID="werewolf-witch-poison-btn"
+                    disabled={props.ctx.busy()}
                     onPress={() => {
                       const target = selectedSeat();
                       if (target === null) return;
@@ -2212,7 +2174,7 @@ export function WerewolfNightActionBody(props: {
                         poisonTargetSeat: target,
                       });
                     }}
-                    class="flex-[1.15] min-h-11 px-3.5 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 active:opacity-75"
+                    class="flex-[1.15] min-h-11 px-3.5 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                   >
                     <WerewolfStageIcon
                       name="potion_bottle"
@@ -2237,7 +2199,7 @@ export function WerewolfNightActionBody(props: {
           <View class="flex-row items-center justify-end shrink-0">
             <Button
               testID="werewolf-seer-check-btn"
-              disabled={selectedSeat() === null}
+              disabled={props.ctx.busy() || selectedSeat() === null}
               onPress={() => {
                 const target = selectedSeat();
                 if (target === null) return;
@@ -2248,7 +2210,7 @@ export function WerewolfNightActionBody(props: {
               }}
               class={
                 selectedSeat() !== null
-                  ? "min-h-11 px-6 rounded-full bg-eye-core items-center justify-center active:opacity-75"
+                  ? "min-h-11 px-6 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                   : "min-h-11 px-6 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center disabled:opacity-40"
               }
             >
@@ -2278,6 +2240,7 @@ export function WerewolfNightActionBody(props: {
 
 function TabletopRingStage(props: {
   ctx: PluginViewContext<WerewolfPublicState, WerewolfCommand>;
+  onOpenChronicle: () => void;
 }) {
   const st = () => readWerewolfState(props.ctx);
   const loc = () => props.ctx.locale();
@@ -2291,6 +2254,34 @@ function TabletopRingStage(props: {
     st().phase === "sheriff_election" &&
     st().sheriffSubphase === "speech" &&
     st().speakingSeat !== null;
+
+  const dawnBriefLabel = () => {
+    const s = st();
+    if (s.phase === "sheriff_election") {
+      return loc() === "en-US" ? "Sheriff Campaign" : "警长竞选";
+    }
+    if (s.dawnDeathsToday.length === 0) {
+      return loc() === "en-US" ? "Peaceful Night" : "昨夜平安夜";
+    }
+    return loc() === "en-US"
+      ? `Night Out: ${s.dawnDeathsToday.map((n) => `#${n}`).join(",")}`
+      : `昨夜倒牌 ${s.dawnDeathsToday.map((n) => `${n}号`).join("、")}`;
+  };
+
+  const deathCauseShort = (cause: WerewolfSeatPublicView["deathPhase"]) => {
+    if (loc() === "en-US") {
+      if (cause === "night") return "Night";
+      if (cause === "vote") return "Exiled";
+      if (cause === "hunter_shot") return "Shot";
+      if (cause === "wolf_explode") return "Boom";
+      return "Out";
+    }
+    if (cause === "night") return "夜倒";
+    if (cause === "vote") return "公投";
+    if (cause === "hunter_shot") return "猎枪";
+    if (cause === "wolf_explode") return "自爆";
+    return "出局";
+  };
 
   const headingText = () => {
     const s = st();
@@ -2322,19 +2313,33 @@ function TabletopRingStage(props: {
   return (
     <View
       testID="werewolf-tabletop-stage"
-      class="flex-1 min-h-0 rounded-3xl border border-stage-pill-border bg-stage-panel p-3 justify-between gap-2"
+      class="flex-1 min-h-0 rounded-3xl border border-stage-amber-border bg-stage-panel p-3 justify-between gap-1.5"
       style={{ pointerEvents: "auto", opacity: panelEnter.opacity }}
     >
-      {/* Top Row: Heading + Countdown ring & MM:SS */}
-      <View class="flex-row items-center justify-between gap-2.5 shrink-0">
-        <View class="flex-1 min-w-0 flex-row items-center gap-2.5">
+      {/* Top Row: Heading + Dawn Brief Chronicle Chip + Countdown ring & MM:SS */}
+      <View class="flex-row items-center justify-between gap-2 shrink-0">
+        <View class="flex-1 min-w-0 flex-row items-center gap-2">
           <View class="w-1.5 h-5 rounded-full bg-face-amber-core shrink-0" />
           <Text
-            class="text-stage-fg text-base font-bold flex-1"
+            class="text-stage-fg text-base font-bold shrink min-w-0"
             style={{ numberOfLines: 1 }}
           >
             {headingText()}
           </Text>
+          <Button
+            testID="werewolf-open-chronicle-btn"
+            hitSlop={4}
+            onPress={props.onOpenChronicle}
+            class="min-h-9 px-2.5 rounded-full border border-stage-pill-border bg-stage-tile flex-row items-center gap-1 shrink-0 active:opacity-75 focus-visible:ring-2 focus-visible:ring-face-amber-edge"
+          >
+            <Text
+              class="text-stage-pill-fg text-[11px] font-medium"
+              style={{ numberOfLines: 1 }}
+            >
+              {dawnBriefLabel()}
+            </Text>
+            <WerewolfStageIcon name="chevron_right" tone="stageMuted" size={11} />
+          </Button>
         </View>
 
         <If when={st().speakingSeat !== null}>
@@ -2392,6 +2397,13 @@ function TabletopRingStage(props: {
       </View>
 
       <View class="h-px bg-stage-pill-border shrink-0" />
+
+      <SpeakingOrderStrip
+        order={st().speakingOrder}
+        speakingSeat={st().speakingSeat}
+        sheriffSeat={st().sheriffSeat}
+        locale={loc()}
+      />
 
       <If when={Boolean(st().playerTranscript)}>
         <Text testID="werewolf-speaker-transcript" class="text-stage-fg text-sm" style={{ numberOfLines: 2 }}>
@@ -2479,11 +2491,7 @@ function TabletopRingStage(props: {
                       style={{ numberOfLines: 1 }}
                     >
                       {!s().alive
-                        ? loc() === "en-US"
-                          ? "Out"
-                          : compact()
-                            ? "出局"
-                            : "已出局"
+                        ? deathCauseShort(s().deathPhase)
                         : isSpeaking()
                           ? loc() === "en-US"
                             ? compact()
@@ -2535,10 +2543,11 @@ function TabletopRingStage(props: {
           <If when={st().speakingSeat !== null}>
             <Button
               testID="werewolf-pause-timer-btn"
+              disabled={props.ctx.busy()}
               onPress={() => {
                 void props.ctx.sendCommand({ type: "toggle_timer_pause" });
               }}
-              class="min-h-11 px-3.5 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+              class="min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
             >
               <Text class="text-stage-pill-fg text-xs font-medium">
                 {st().timerPaused
@@ -2550,15 +2559,35 @@ function TabletopRingStage(props: {
                     : "暂停计时"}
               </Text>
             </Button>
+
+            <Button
+              testID="werewolf-extend-timer-btn"
+              disabled={props.ctx.busy()}
+              onPress={() => {
+                void props.ctx.sendCommand({
+                  type: "extend_speaker_timer",
+                  deltaSeconds: 30,
+                });
+              }}
+              class="min-h-11 px-3 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-face-amber-edge"
+            >
+              <Text
+                class="text-face-amber-core text-xs font-semibold"
+                style={{ fontVariant: ["tabular-nums"] }}
+              >
+                +30s
+              </Text>
+            </Button>
           </If>
 
           <If when={st().phase !== "dawn_announce"}>
             <Button
               testID="werewolf-next-speaker-btn"
+              disabled={props.ctx.busy()}
               onPress={() => {
                 void props.ctx.sendCommand({ type: "advance_speaker" });
               }}
-              class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+              class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
             >
               <Text class="text-stage-fg text-xs font-semibold">
                 {loc() === "en-US" ? "Next" : "下一位"}
@@ -2569,6 +2598,7 @@ function TabletopRingStage(props: {
           <If when={canDropOutSheriff()}>
             <Button
               testID="werewolf-sheriff-dropout-btn"
+              disabled={props.ctx.busy()}
               onPress={() => {
                 const spk = st().speakingSeat;
                 if (spk === null) return;
@@ -2577,7 +2607,7 @@ function TabletopRingStage(props: {
                   seat: spk,
                 });
               }}
-              class="min-h-11 px-3.5 rounded-full border border-stage-amber-border bg-stage-amber-bg items-center justify-center active:opacity-75"
+              class="min-h-11 px-3.5 rounded-full border border-stage-amber-border bg-stage-amber-bg items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
             >
               <Text class="text-face-amber-core text-xs font-semibold">
                 {loc() === "en-US"
@@ -2592,10 +2622,11 @@ function TabletopRingStage(props: {
           <If when={st().phase === "dawn_announce"}>
             <Button
               testID="werewolf-ack-dawn-btn"
+              disabled={props.ctx.busy()}
               onPress={() => {
                 void props.ctx.sendCommand({ type: "acknowledge_dawn" });
               }}
-              class="min-h-11 px-5 rounded-full bg-eye-core flex-row items-center gap-1.5 active:opacity-75"
+              class="min-h-11 px-5 rounded-full bg-eye-core flex-row items-center gap-1.5 transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
             >
               <Text class="text-stage-bg text-xs font-bold">
                 {loc() === "en-US" ? "Begin Speech" : "开始发言"}
@@ -2607,10 +2638,11 @@ function TabletopRingStage(props: {
           <If when={st().phase === "day_discussion"}>
             <Button
               testID="werewolf-start-voting-btn"
+              disabled={props.ctx.busy()}
               onPress={() => {
                 void props.ctx.sendCommand({ type: "start_voting" });
               }}
-              class="min-h-11 px-5 rounded-full bg-eye-core flex-row items-center gap-1.5 active:opacity-75"
+              class="min-h-11 px-5 rounded-full bg-eye-core flex-row items-center gap-1.5 transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
             >
               <Text class="text-stage-bg text-xs font-bold">
                 {loc() === "en-US" ? "Start Vote" : "进入放逐公投"}
@@ -2630,6 +2662,8 @@ function VotingStagePanel(props: {
   const hostOverrideMode = signal(false);
   const activeVoter = signal<number | null>(null);
   const progressBarWidth = signal(0);
+  const progressTranslateX = createAnimatedValue(0);
+  let progressInitialized = false;
   let lastVoteKey = "";
 
   const st = () => readWerewolfState(props.ctx);
@@ -2700,6 +2734,18 @@ function VotingStagePanel(props: {
   const allVoted = () => totalVoters() > 0 && remainingVoters() === 0;
   const voteRatio = () =>
     totalVoters() > 0 ? Math.min(1, votedCount() / totalVoters()) : 0;
+
+  effect(() => {
+    const w = progressBarWidth();
+    if (w <= 0) return;
+    const targetX = -Math.round(w * (1 - voteRatio()));
+    if (!progressInitialized || reduceMotion()) {
+      progressTranslateX.set(targetX);
+      progressInitialized = true;
+      return;
+    }
+    void progressTranslateX.timing(targetX, { duration: 240, easing: "easeOut" });
+  });
 
   const voterGridClass = () =>
     totalVoters() <= 6
@@ -2962,11 +3008,11 @@ function VotingStagePanel(props: {
 
               <Button
                 testID="werewolf-finalize-votes-btn"
-                disabled={!allVoted()}
+                disabled={props.ctx.busy() || !allVoted()}
                 onPress={() => {
                   void props.ctx.sendCommand({ type: "finalize_votes" });
                 }}
-                class="min-h-11 rounded-full bg-eye-core items-center justify-center active:opacity-75 disabled:opacity-45"
+                class="min-h-11 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-45"
               >
                 <Text class="text-stage-bg text-xs font-bold">
                   {allVoted()
@@ -3103,12 +3149,14 @@ function VotingStagePanel(props: {
                 onLayout={(ev) => progressBarWidth.set(ev.bounds.size.width)}
                 class="w-full h-2.5 rounded-full bg-stage-tile overflow-hidden"
               >
-                <View
-                  class="h-full rounded-full bg-face-sage-core"
-                  style={{
-                    width: Math.round(progressBarWidth() * voteRatio()),
-                  }}
-                />
+                <If when={progressBarWidth() > 0}>
+                  <View
+                    class="w-full h-full rounded-full bg-face-sage-core"
+                    style={{
+                      transform: [{ translateX: progressTranslateX }],
+                    }}
+                  />
+                </If>
               </View>
 
               <Text class="text-stage-pill-muted text-xs text-center">
@@ -3124,13 +3172,13 @@ function VotingStagePanel(props: {
 
             <Button
               testID="werewolf-finalize-votes-btn"
-              disabled={!allVoted()}
+              disabled={props.ctx.busy() || !allVoted()}
               onPress={() => {
                 void props.ctx.sendCommand({ type: "finalize_votes" });
               }}
               class={
                 allVoted()
-                  ? "w-full min-h-11 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 active:opacity-75"
+                  ? "w-full min-h-11 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
                   : "w-full min-h-11 rounded-full bg-stage-tile border border-stage-pill-border items-center justify-center disabled:opacity-60"
               }
             >
@@ -3263,10 +3311,11 @@ function SheriffSignupStagePanel(props: {
       <View class="flex-row items-center justify-end shrink-0">
         <Button
           testID="werewolf-lock-sheriff-btn"
+          disabled={props.ctx.busy()}
           onPress={() => {
             void props.ctx.sendCommand({ type: "lock_sheriff_candidates" });
           }}
-          class="min-h-11 px-6 rounded-full bg-eye-core flex-row items-center gap-1.5 active:opacity-75"
+          class="min-h-11 px-6 rounded-full bg-eye-core flex-row items-center gap-1.5 transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
         >
           <Text class="text-stage-bg text-xs font-bold">
             {candidateCount() === 0
@@ -3336,10 +3385,15 @@ function LeaveResolutionStagePanel(props: {
     reduceMotion() ? {} : { enter: "fadeIn", duration: 180 },
   );
 
+  const leaveBorderClass = () =>
+    reason() === "hunter_shoot" || reason() === "white_wolf_explode"
+      ? "border-stage-rose-border"
+      : "border-stage-amber-border";
+
   return (
     <View
       testID="werewolf-leave-panel"
-      class="flex-1 min-h-0 rounded-3xl border border-stage-pill-border bg-stage-panel p-4 justify-between gap-2.5"
+      class={`flex-1 min-h-0 rounded-3xl border ${leaveBorderClass()} bg-stage-panel p-4 justify-between gap-2.5`}
       style={{ pointerEvents: "auto", opacity: panelEnter.opacity }}
     >
       <Text class="text-stage-fg text-base font-bold shrink-0">{headerText()}</Text>
@@ -3399,13 +3453,14 @@ function LeaveResolutionStagePanel(props: {
         <View class="flex-row items-center justify-end gap-2 shrink-0">
           <Button
             testID="werewolf-hunter-skip-btn"
+            disabled={props.ctx.busy()}
             onPress={() => {
               void props.ctx.sendCommand({
                 type: "resolve_hunter_shot",
                 targetSeat: null,
               });
             }}
-            class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+            class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75 disabled:opacity-50"
           >
             <Text class="text-stage-pill-fg text-xs font-semibold">
               {loc() === "en-US" ? "Hold Fire" : "压枪不开枪"}
@@ -3413,14 +3468,14 @@ function LeaveResolutionStagePanel(props: {
           </Button>
           <Button
             testID="werewolf-hunter-shoot-btn"
-            disabled={targetSeat() === null}
+            disabled={props.ctx.busy() || targetSeat() === null}
             onPress={() => {
               void props.ctx.sendCommand({
                 type: "resolve_hunter_shot",
                 targetSeat: targetSeat(),
               });
             }}
-            class="min-h-11 px-5 rounded-full bg-eye-core items-center justify-center active:opacity-75 disabled:opacity-35"
+            class="min-h-11 px-5 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-35"
           >
             <Text class="text-stage-bg text-xs font-bold">
               {targetSeat() !== null
@@ -3439,13 +3494,14 @@ function LeaveResolutionStagePanel(props: {
         <View class="flex-row items-center justify-end gap-2 shrink-0">
           <Button
             testID="werewolf-sheriff-tear-btn"
+            disabled={props.ctx.busy()}
             onPress={() => {
               void props.ctx.sendCommand({
                 type: "resolve_sheriff_transfer",
                 targetSeat: null,
               });
             }}
-            class="min-h-11 px-4 rounded-full border border-stage-rose-border bg-stage-rose-bg items-center justify-center active:opacity-75"
+            class="min-h-11 px-4 rounded-full border border-stage-rose-border bg-stage-rose-bg items-center justify-center active:opacity-75 disabled:opacity-50"
           >
             <Text class="text-face-rose-core text-xs font-semibold">
               {loc() === "en-US" ? "Tear Badge" : "撕毁警徽"}
@@ -3453,14 +3509,14 @@ function LeaveResolutionStagePanel(props: {
           </Button>
           <Button
             testID="werewolf-sheriff-pass-btn"
-            disabled={targetSeat() === null}
+            disabled={props.ctx.busy() || targetSeat() === null}
             onPress={() => {
               void props.ctx.sendCommand({
                 type: "resolve_sheriff_transfer",
                 targetSeat: targetSeat(),
               });
             }}
-            class="min-h-11 px-5 rounded-full bg-eye-core items-center justify-center active:opacity-75 disabled:opacity-35"
+            class="min-h-11 px-5 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-35"
           >
             <Text class="text-stage-bg text-xs font-bold">
               {targetSeat() !== null
@@ -3479,6 +3535,7 @@ function LeaveResolutionStagePanel(props: {
         <View class="flex-row items-center justify-end gap-2 shrink-0">
           <Button
             testID="werewolf-whitewolf-skip-btn"
+            disabled={props.ctx.busy()}
             onPress={() => {
               const wolf = actor();
               if (wolf === null) return;
@@ -3488,7 +3545,7 @@ function LeaveResolutionStagePanel(props: {
                 whiteWolfTargetSeat: null,
               });
             }}
-            class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+            class="min-h-11 px-4 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75 disabled:opacity-50"
           >
             <Text class="text-stage-pill-fg text-xs font-semibold">
               {loc() === "en-US" ? "Skip Drag" : "放弃带人"}
@@ -3496,7 +3553,7 @@ function LeaveResolutionStagePanel(props: {
           </Button>
           <Button
             testID="werewolf-whitewolf-drag-btn"
-            disabled={targetSeat() === null}
+            disabled={props.ctx.busy() || targetSeat() === null}
             onPress={() => {
               const wolf = actor();
               if (wolf === null) return;
@@ -3506,7 +3563,7 @@ function LeaveResolutionStagePanel(props: {
                 whiteWolfTargetSeat: targetSeat(),
               });
             }}
-            class="min-h-11 px-5 rounded-full bg-eye-core items-center justify-center active:opacity-75 disabled:opacity-35"
+            class="min-h-11 px-5 rounded-full bg-eye-core items-center justify-center transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-35"
           >
             <Text class="text-stage-bg text-xs font-bold">
               {targetSeat() !== null
@@ -3525,10 +3582,11 @@ function LeaveResolutionStagePanel(props: {
         <View class="flex-row items-center justify-end shrink-0">
           <Button
             testID="werewolf-finish-last-words-btn"
+            disabled={props.ctx.busy()}
             onPress={() => {
               void props.ctx.sendCommand({ type: "finish_last_words" });
             }}
-            class="min-h-11 px-5 rounded-full bg-eye-core flex-row items-center gap-1.5 active:opacity-75"
+            class="min-h-11 px-5 rounded-full bg-eye-core flex-row items-center gap-1.5 transition-transform duration-150 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50"
           >
             <Text class="text-stage-bg text-xs font-bold">
               {loc() === "en-US" ? "Finish Last Words" : "遗言完毕，继续流程"}
@@ -3552,16 +3610,37 @@ function GameOverStage(props: {
   const seatGridClass = () =>
     st().seats.length <= 9 ? "grid grid-cols-3 gap-1.5" : "grid grid-cols-4 gap-1";
 
+  const gameoverSpec = () => resolvePhaseAtmosphere("game_over", st().winner);
+  const mvpBadgeLabel = () => {
+    const status = st().aiMvpReview.status;
+    if (status === "generating") {
+      return loc() === "en-US" ? "AI Review Generating…" : "AI 复盘生成中…";
+    }
+    if (status === "ready") {
+      return loc() === "en-US" ? "AI Review Ready" : "AI 复盘已就绪";
+    }
+    return "";
+  };
+
   return (
     <View
       testID="werewolf-gameover-panel"
-      class="flex-1 min-h-0 rounded-3xl border border-stage-pill-border bg-stage-panel p-3 gap-2"
+      class={`flex-1 min-h-0 rounded-3xl border ${gameoverSpec().panelBorderClass} bg-stage-panel p-3 gap-2`}
       style={{ pointerEvents: "auto", opacity: revealMotion.opacity }}
     >
-      <View class="flex-row items-center justify-between shrink-0">
-        <Text role="header" class="text-stage-fg font-bold text-base">
-          {loc() === "en-US" ? "Roles Revealed" : "身份揭晓"}
-        </Text>
+      <View class="flex-row items-center justify-between gap-2 shrink-0">
+        <View class="flex-row items-center gap-2 min-w-0 flex-1">
+          <Text role="header" class="text-stage-fg font-bold text-base shrink-0">
+            {loc() === "en-US" ? "Roles Revealed" : "身份揭晓"}
+          </Text>
+          <If when={Boolean(mvpBadgeLabel())}>
+            <View class={`px-2 py-0.5 rounded-full border ${gameoverSpec().badgeBgClass} shrink-0`}>
+              <Text class={`${gameoverSpec().badgeTextClass} text-[11px] font-semibold`}>
+                {mvpBadgeLabel()}
+              </Text>
+            </View>
+          </If>
+        </View>
         <Button
           testID="werewolf-terminal-open-history"
           onPress={props.onOpenHistory}
@@ -3654,8 +3733,9 @@ function GameOverStage(props: {
       <View class="flex-row items-center gap-2 shrink-0">
         <Button
           testID="werewolf-back-lobby-btn"
+          disabled={props.ctx.busy()}
           onPress={() => { void props.ctx.sendCommand({ type: "open_lobby" }); }}
-          class="flex-1 min-h-11 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75 focus-visible:ring-2 focus-visible:ring-face-amber-edge"
+          class="flex-1 min-h-11 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-face-amber-edge"
         >
           <Text class="text-stage-pill-fg text-xs font-semibold">
             {loc() === "en-US" ? "Adjust Board" : "调整板子"}
@@ -3672,8 +3752,9 @@ function GameOverStage(props: {
         </Button>
         <Button
           testID="werewolf-play-again-btn"
+          disabled={props.ctx.busy()}
           onPress={() => { void props.ctx.sendCommand({ type: "play_again" }); }}
-          class="flex-[1.2] min-h-11 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 transition-transform duration-180 active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:ring-2 focus-visible:ring-face-amber-edge"
+          class="flex-[1.2] min-h-11 rounded-full bg-eye-core flex-row items-center justify-center gap-1.5 transition-transform duration-180 active:scale-[0.97] motion-reduce:active:scale-100 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-face-amber-edge"
         >
           <Text class="text-stage-bg text-sm font-bold">{loc() === "en-US" ? "Play Again" : "再来一局"}</Text>
           <WerewolfStageIcon name="arrow_right" tone="stageBg" size={16} />
@@ -3700,7 +3781,29 @@ export function WerewolfStageCanvas(props: {
   ctx: PluginViewContext<WerewolfPublicState, WerewolfCommand>;
 }) {
   const st = () => readWerewolfState(props.ctx);
+  const loc = () => props.ctx.locale();
   const historyRoute = signal<WerewolfHistoryRoute | null>(null);
+  const chronicleOpen = signal(false);
+
+  const isChronicleAllowedPhase = () => {
+    const p = st().phase;
+    return (
+      p === "sheriff_election" ||
+      p === "dawn_announce" ||
+      p === "leave_resolution" ||
+      p === "day_discussion" ||
+      p === "day_voting" ||
+      p === "day_pk_speech" ||
+      p === "day_pk_voting" ||
+      p === "game_over"
+    );
+  };
+
+  effect(() => {
+    if (chronicleOpen() && !isChronicleAllowedPhase()) {
+      chronicleOpen.set(false);
+    }
+  });
 
   const isOnDeviceNightTurn = () => {
     const p = st().phase;
@@ -3740,22 +3843,26 @@ export function WerewolfStageCanvas(props: {
   const nightEnter = createMotion(
     reduceMotion() ? {} : { enter: "fadeIn", duration: 180 },
   );
-  const judgeSubtitle = () => {
+  const nightAtmosphere = () => resolvePhaseAtmosphere(st().phase);
+  const judgeCueText = () => {
     const { phase, voiceStatus, lastJudgeSpeech } = st();
     const isFullPostureRest =
       phase === "night_intro" || phase === "dawn_settle";
-    return isFullPostureRest &&
-      (voiceStatus.mutedByHost || voiceStatus.degradedToSubtitles)
-      ? lastJudgeSpeech
-      : "";
+    if (!isFullPostureRest) return "";
+    return voiceStatus.lastSpokenText || lastJudgeSpeech || "";
   };
 
   return (
     <View class="flex-1 min-h-0 gap-1.5" style={{ pointerEvents: "box-none" }}>
-      <If when={Boolean(judgeSubtitle())}>
-        <View class="shrink-0 rounded-xl border border-stage-pill-border bg-stage-panel px-3 py-1.5">
-          <Text class="text-stage-fg text-xs" style={{ numberOfLines: 2 }}>{judgeSubtitle()}</Text>
-        </View>
+      <If when={Boolean(judgeCueText())}>
+        <JudgeLiveCueBar
+          text={judgeCueText()}
+          speaking={st().voiceStatus.speaking}
+          connecting={st().voiceStatus.connectionState === "connecting"}
+          muted={st().voiceStatus.mutedByHost}
+          degraded={st().voiceStatus.degradedToSubtitles}
+          locale={loc()}
+        />
       </If>
       <If when={st().phase === "lobby"}>
         <LobbyStagePanel ctx={props.ctx} onOpenHistory={() => historyRoute.set({ view: "history", origin: "lobby" })} />
@@ -3767,7 +3874,7 @@ export function WerewolfStageCanvas(props: {
 
       <If when={isOnDeviceNightTurn()}>
         <View
-          class="flex-1 min-h-0 rounded-3xl border border-stage-pill-border bg-stage-panel p-4"
+          class={`flex-1 min-h-0 rounded-3xl border ${nightAtmosphere().panelBorderClass} bg-stage-panel p-4`}
           style={{ pointerEvents: "auto", opacity: nightEnter.opacity }}
         >
           <WerewolfNightActionBody ctx={props.ctx} />
@@ -3779,7 +3886,10 @@ export function WerewolfStageCanvas(props: {
       </If>
 
       <If when={isSplitDayTable()}>
-        <TabletopRingStage ctx={props.ctx} />
+        <TabletopRingStage
+          ctx={props.ctx}
+          onOpenChronicle={() => chronicleOpen.set(true)}
+        />
       </If>
 
       <If when={isVotingPhase()}>
@@ -3797,6 +3907,12 @@ export function WerewolfStageCanvas(props: {
           onOpenReplay={() => historyRoute.set({ view: "current" })}
         />
       </If>
+      <PublicChronicleDialog
+        open={chronicleOpen()}
+        state={st()}
+        locale={loc()}
+        onClose={() => chronicleOpen.set(false)}
+      />
       <WerewolfHistoryOverlay ctx={props.ctx} route={historyRoute()} onClose={() => historyRoute.set(null)} />
     </View>
   );

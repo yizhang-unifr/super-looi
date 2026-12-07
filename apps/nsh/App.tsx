@@ -1,8 +1,9 @@
 import { t } from "./i18n";
-import { appInfo, effect, host, mount, signal, Text, View } from "nsh";
+import { appInfo, computed, effect, host, mount, signal, Text, View } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import { createAppStore } from "./store";
-import { ActionButton, Panel, TextField } from "./ui/Controls";
+import { listSelectableTierModels } from "./store-models";
+import { ActionButton, Panel, ResponsePanel, TextField } from "./ui/Controls";
 import { developmentHost } from "./generated/looi-runtime.js";
 import { DeveloperToolsView } from "./ui/DeveloperToolsView";
 import { PluginPermissionPanel } from "./ui/PluginPermissionPanel";
@@ -89,6 +90,9 @@ function App() {
     }
   });
 
+  const inFace = computed(() => store.activeSpace() === "face");
+  const selectableTierModels = computed(() => listSelectableTierModels(store.llm()));
+
   const toggleLiveVoice = () => {
     store.dismissWakeGuide();
     if (!store.ready()) return;
@@ -119,15 +123,15 @@ function App() {
   return (
     <View
       class={
-        store.activeSpace() === "face"
+        inFace()
           ? "flex-1 bg-stage-bg"
           : "flex-1 bg-background"
       }
     >
       <View class="flex-1 min-h-0" style={{ display: debugPage() ? "none" : "flex" }}>
-      <RetainedPage active={store.activeSpace() === "face"}>
+      <RetainedPage active={inFace()}>
         <MorphableStage
-          active={store.activeSpace() === "face" && debugPage() === null}
+          active={inFace() && debugPage() === null}
           ready={store.ready()}
           busy={store.busy()}
           cutoutInsets={missingCutout()}
@@ -141,6 +145,9 @@ function App() {
           responseText={responseText()}
           composeOpen={compose()}
           composeDraft={draft()}
+          modelOverrideOptions={selectableTierModels()}
+          turnModelOverride={store.turnModelOverride()}
+          onSelectTurnModelOverride={(binding) => store.setTurnModelOverride(binding)}
           activeStage={store.activeStage()}
           resumableStage={store.resumableStage()}
           getPluginViewContext={(id) => store.pluginViewContext(id)}
@@ -161,7 +168,7 @@ function App() {
           }
         />
       </RetainedPage>
-      <RetainedPage active={store.activeSpace() !== "face"}>
+      <RetainedPage active={!inFace()}>
         <ManagementShell
           store={store}
           cutoutInsets={missingCutout()}
@@ -184,16 +191,11 @@ function App() {
         }}
       />
       {/* Global View Response Modal */}
-      <Panel
+      <ResponsePanel
         open={responseOpen()}
-        title={t("looisReply")}
+        text={responseText()}
         onClose={() => responseOpen.set(false)}
-        height={500}
-      >
-        <View selectable={true}>
-          <Text class="text-foreground text-base">{responseText()}</Text>
-        </View>
-      </Panel>
+      />
 
       {/* Global Interactive Security & Question Modal */}
       <Panel

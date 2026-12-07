@@ -7,9 +7,44 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { UserActionRef } from "@super-looi/contracts";
 import { assertFreshUiAction } from "@super-looi/runtime/agent";
+import { ModelProviderCatalogRegistry } from "@super-looi/runtime/agent/llm-providers";
 import { SqliteRuntimeStore } from "@super-looi/runtime/storage";
 import { createLangfuseTracer } from "@super-looi/runtime/telemetry";
+import { createProviderKimiDefinition } from "../plugins/provider-kimi/runtime/index.js";
+import { createProviderMinimaxDefinition } from "../plugins/provider-minimax/runtime/index.js";
+import { createProviderOpenAiDefinition } from "../plugins/provider-openai/runtime/index.js";
+import { createProviderXiaomiDefinition } from "../plugins/provider-xiaomi/runtime/index.js";
+import { createProviderZaiDefinition } from "../plugins/provider-zai/runtime/index.js";
 import { AgentRuntime, type AgentRuntimeOptions } from "../runtime/agent.js";
+import {
+  buildGlobalCapabilityContext,
+  collectMountedGuestClis,
+  SUPER_LOOI_APP_INSTRUCTIONS,
+  SUPER_LOOI_CUSTOM_PROMPT,
+} from "../runtime/agent/prompt-context.js";
+import type { PluginContext, PluginDefinition } from "../runtime/plugins/contracts.js";
+import type { PluginSnapshot } from "../runtime/plugins/shared-types.js";
+import { createEffectScope } from "../runtime/plugins/effect-scope.js";
+import { HostModelProviderBroker } from "../runtime/plugins/model-provider-registry.js";
+
+async function mountProviderDefinitions(
+  catalog: ModelProviderCatalogRegistry,
+  defs: readonly PluginDefinition[],
+) {
+  const broker = new HostModelProviderBroker(catalog);
+  for (const def of defs) {
+    const scope = createEffectScope(`test:${def.manifest.id}`, def.manifest.id);
+    const runtime = def.create({
+      pluginId: def.manifest.id,
+      manifest: def.manifest,
+      stateDirectory: os.tmpdir(),
+      modelProviders: broker.createScopedCapability(def.manifest, scope),
+      env: async () => undefined,
+      vault: { get: () => "", set: () => {}, remove: () => {} },
+    } as unknown as PluginContext);
+    await runtime.start?.();
+  }
+}
 
 function sseResponse(events: Array<unknown | "[DONE]">): Response {
   const body = events
@@ -126,42 +161,79 @@ function setupStandaloneAgent(
   };
 }
 
-test("AgentRuntime standalone: 7-brand catalog, CRUD, custom model injection, and vault failure rollback across all mutations", async (t) => {
+async function configureCustomEndpoint(
+  agent: AgentRuntime,
+  action: () => UserActionRef,
+  input: { baseUrl: string; model: string; apiKey: string },
+): Promise<void> {
+  await agent.models.saveApiKey(
+    {
+      providerId: "custom",
+      apiKey: input.apiKey,
+      modelId: input.model,
+      custom: {
+        api: "openai-completions",
+        baseUrl: input.baseUrl,
+        modelId: input.model,
+      },
+      setActive: true,
+    },
+    action(),
+  );
+  await agent.models.setTierFallbackPolicy(
+    { tier: "subagent", policy: { candidates: [], escalateToMain: true } },
+    action(),
+  );
+  await agent.models.setTierFallbackPolicy(
+    { tier: "small", policy: { candidates: [], escalateToMain: true } },
+    action(),
+  );
+}
+
+test("AgentRuntime standalone: 6-brand catalog, CRUD, custom model injection, and vault failure rollback across all mutations", async (t) => {
   let failWrites = false;
-  const initialConfig = {
-    baseUrl: "https://mock-agent.local/v1",
-    model: "model-initial",
-    apiKey: "sk-initial-key",
-  };
+  const initialVault = JSON.stringify({
+    version: 3,
+    deviceId: "11111111-1111-4111-8111-111111111111",
+    conversationId: "sess_init",
+    custom: {
+      api: "openai-completions",
+      baseUrl: "https://mock-agent.local/v1",
+      modelId: "model-initial",
+    },
+    tiers: {
+      main: { providerId: "custom", modelId: "model-initial", authType: "api_key" },
+    },
+    credentials: {
+      custom: { type: "api_key", key: "sk-initial-key" },
+    },
+  });
   const { agent, slots, action } = setupStandaloneAgent(t, {
-    initialVault: { model: JSON.stringify({ ...initialConfig, conversationId: "sess_init" }) },
+    initialVault: { model: initialVault },
     onWrite: () => {
       if (failWrites) throw new Error("vault write failed");
     },
   });
 
-  // 1. 7-brand catalog & CRUD
+  // 1. Clean core starts with custom only, then dynamic plugins register all 6 brands & CRUD
   const snap0 = agent.models.snapshot();
   assert.deepEqual(
     snap0.brands.map((b) => b.brandId),
-    ["openai", "kimi", "minimax", "xiaomi", "zai", "xai", "custom"],
+    ["custom"],
   );
-  assert.equal(agent.models.configuration().model, "model-initial");
-
-  const snapXai = await agent.models.saveApiKey(
-    { providerId: "xai", apiKey: "xai-test-1", modelId: "grok-4.7" },
-    action(),
+  await mountProviderDefinitions(agent.models.catalog, [
+    createProviderOpenAiDefinition(),
+    createProviderKimiDefinition(),
+    createProviderMinimaxDefinition(),
+    createProviderXiaomiDefinition(),
+    createProviderZaiDefinition(),
+  ]);
+  const snapAfterPlugins = agent.models.snapshot();
+  assert.deepEqual(
+    snapAfterPlugins.brands.map((b) => b.brandId),
+    ["openai", "kimi", "minimax", "xiaomi", "zai", "custom"],
   );
-  assert.equal(snapXai.active?.brandId, "xai");
-  assert.equal(snapXai.active?.providerId, "xai");
-  assert.equal(snapXai.active?.modelId, "grok-4.7");
-  const xaiModel = snapXai.brands
-    .find((b) => b.brandId === "xai")!
-    .channels.find((c) => c.providerId === "xai")!
-    .models.find((m) => m.id === "grok-4.7");
-  assert.equal(xaiModel?.contextWindow, 500000);
-  assert.equal(xaiModel?.reasoning, true);
-  assert.equal(xaiModel?.isCustom, false);
+  assert.equal(agent.models.snapshot().active?.modelId, "model-initial");
 
   const snap1 = await agent.models.saveApiKey(
     { providerId: "zai-cn", apiKey: "sk-zai-1", modelId: "glm-custom-alpha" },
@@ -180,7 +252,7 @@ test("AgentRuntime standalone: 7-brand catalog, CRUD, custom model injection, an
   );
   assert.equal(snap2.active?.modelId, "glm-custom-beta");
 
-  // 2. Rollback protects configureLegacy, saveApiKey, selectActive, and removeCredential
+  // 2. Rollback protects saveApiKey, selectActive, and removeCredential
   const originalFetch = globalThis.fetch;
   const seenModels: string[] = [];
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -195,11 +267,19 @@ test("AgentRuntime standalone: 7-brand catalog, CRUD, custom model injection, an
   failWrites = true;
   await assert.rejects(
     () =>
-      agent.models.configureLegacy({
-        baseUrl: "https://mock-agent.local/v1",
-        model: "model-never-saved",
-        apiKey: "sk-never",
-      }),
+      agent.models.saveApiKey(
+        {
+          providerId: "custom",
+          apiKey: "sk-never",
+          modelId: "model-never-saved",
+          custom: {
+            api: "openai-completions",
+            baseUrl: "https://mock-agent.local/v1",
+            modelId: "model-never-saved",
+          },
+        },
+        action(),
+      ),
     /vault write failed/,
   );
   await assert.rejects(
@@ -224,24 +304,33 @@ test("AgentRuntime standalone: 7-brand catalog, CRUD, custom model injection, an
   );
 
   // Recovered executor must still work cleanly on glm-custom-beta
-  assert.equal(agent.models.configuration().model, "glm-custom-beta");
+  assert.equal(agent.models.snapshot().active?.modelId, "glm-custom-beta");
   const resAfterRollback = await agent.run("Verify rollback", action(), () => {});
   assert.equal(resAfterRollback.answer, "ROLLBACK_OK");
   assert.equal(seenModels.at(-1), "glm-custom-beta");
 
-  // Remove credential works cleanly once vault recovers
+  // Remove credential works cleanly once vault recovers; active falls back to remaining custom credential
   failWrites = false;
   const snapRemoved = await agent.models.removeCredential("zai-cn", action());
-  assert.equal(snapRemoved.active, null);
-  assert.equal(JSON.parse(slots.get("model")!).active, undefined);
+  assert.equal(snapRemoved.active?.providerId, "custom");
+  assert.equal(snapRemoved.active?.modelId, "model-initial");
+  assert.equal(JSON.parse(slots.get("model")!).tiers?.main, undefined);
+
+  const snapAllRemoved = await agent.models.removeCredential("custom", action());
+  assert.equal(snapAllRemoved.active, null);
 });
 
 test("AgentRuntime standalone: refreshModels version race protection and OAuth PKCE/device flows", async (t) => {
   const { agent, action } = setupStandaloneAgent(t);
+  await mountProviderDefinitions(agent.models.catalog, [
+    createProviderOpenAiDefinition(),
+    createProviderKimiDefinition(),
+  ]);
   await agent.models.saveApiKey(
     { providerId: "openai", apiKey: "sk-openai-test", modelId: "gpt-5.4" },
     action(),
   );
+  assert.deepEqual(agent.models.snapshot().brands[0]?.channels[0]?.models, []);
 
   const originalFetch = globalThis.fetch;
   let releaseFirstFetch!: () => void;
@@ -249,18 +338,21 @@ test("AgentRuntime standalone: refreshModels version race protection and OAuth P
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (url.endsWith("/models")) {
+      if (new Headers(init?.headers).get("Authorization") === "Bearer openai-oauth-token") {
+        return Response.json({ models: [] });
+      }
       const idx = ++fetchCount;
       if (idx === 1) {
         await new Promise<void>((resolve) => {
           releaseFirstFetch = resolve;
         });
         return new Response(
-          JSON.stringify({ data: [{ id: "gpt-5.4", name: "Stale Model" }] }),
+          JSON.stringify({ data: [{ id: "gpt-5.4-mini", name: "Stale Model" }] }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
       return new Response(
-        JSON.stringify({ data: [{ id: "gpt-5.4", name: "Fresh Model" }] }),
+        JSON.stringify({ data: [{ id: "gpt-5.4-mini", name: "Fresh Model" }] }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
@@ -276,6 +368,15 @@ test("AgentRuntime standalone: refreshModels version race protection and OAuth P
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
+    }
+    if (url === "https://auth.openai.com/api/accounts/oauth/token") {
+      return Response.json({
+        access_token: "openai-oauth-token",
+        refresh_token: "openai-refresh-token",
+        id_token: "openai-id-token",
+        scope: "chatgpt.tokens.use.direct",
+        expires_in: 3600,
+      });
     }
     if (url.includes("/api/oauth/token")) {
       return new Response(
@@ -296,14 +397,14 @@ test("AgentRuntime standalone: refreshModels version race protection and OAuth P
   // Start slower request #1, then start & finish faster request #2, then release #1
   const req1 = agent.models.refreshModels("openai");
   const req2 = await agent.models.refreshModels("openai");
-  assert.equal(
-    req2.brands[0]!.channels[0]!.models.find((m) => m.id === "gpt-5.4")?.name,
-    "Fresh Model",
+  assert.deepEqual(
+    req2.brands[0]?.channels[0]?.models.map(({ id, name }) => ({ id, name })),
+    [{ id: "gpt-5.4-mini", name: "Fresh Model" }],
   );
   releaseFirstFetch();
   const afterStale = await req1;
   assert.equal(
-    afterStale.brands[0]!.channels[0]!.models.find((m) => m.id === "gpt-5.4")?.name,
+    afterStale.brands[0]!.channels[0]!.models.find((m) => m.id === "gpt-5.4-mini")?.name,
     "Fresh Model",
   );
 
@@ -343,6 +444,22 @@ test("AgentRuntime standalone: refreshModels version race protection and OAuth P
   agent.models.cancelOAuth();
   await assert.rejects(() => pendingOpenAi);
   assert.equal(agent.models.isOAuthActive, false);
+
+  let openAiState: string | null = null;
+  const emptyOpenAi = agent.models.startOAuth("openai", action(), (ev) => {
+    if (ev.kind === "auth_url") openAiState = new URL(ev.url).searchParams.get("state");
+    if (ev.kind !== "awaiting_callback") return;
+    queueMicrotask(() => {
+      agent.models.submitOAuthCallback(
+        `http://127.0.0.1:1455/auth/callback?code=c&client_id=cid&state=${openAiState}`,
+      );
+    });
+  });
+  await assert.rejects(emptyOpenAi, /@looi:runtimeNoOnlineModels/);
+  const openAiChannel = agent.models.snapshot().brands[0]?.channels[0];
+  assert.equal(openAiChannel?.hasApiKey, true);
+  assert.equal(openAiChannel?.hasOAuth, false);
+  assert.deepEqual(openAiChannel?.models.map((model) => model.id), ["gpt-5.4-mini"]);
 });
 
 test("AgentRuntime standalone: foreground + plugin lane concurrency, user-turn guards, session persistence, and TaskHistoryStore", async (t) => {
@@ -371,7 +488,7 @@ test("AgentRuntime standalone: foreground + plugin lane concurrency, user-turn g
     },
   });
 
-  await agent.models.configureLegacy({
+  await configureCustomEndpoint(agent, action, {
     baseUrl: "https://mock-agent.local/v1",
     model: "mock-gpt",
     apiKey: "sk-mock",
@@ -472,7 +589,7 @@ test("AgentRuntime standalone: foreground + plugin lane concurrency, user-turn g
 });
 
 test("AgentRuntime supports plugin session reuse, multimodal images, global approval inheritance, and completePluginLlm", async (t) => {
-  const { agent } = setupStandaloneAgent(t, {
+  const { agent, action } = setupStandaloneAgent(t, {
     redactSecrets: (text) => text.replaceAll("sk-secret-key-9876", "[redacted]"),
     beforeToolCall: async ({ toolName, approvalMode }) => {
       if (toolName === "bash" && approvalMode === "ask") {
@@ -485,11 +602,11 @@ test("AgentRuntime supports plugin session reuse, multimodal images, global appr
   await assert.rejects(
     () => agent.completePluginLlm("feishu", { prompt: "hello" }),
     (err: any) =>
-      err?.stage === "plugin:feishu:ai.complete" &&
-      err?.code === "ERR_PLUGIN_MODEL_UNCONFIGURED",
+      err?.stage === "model_resolution" &&
+      (err?.code === "TIER_NOT_CONFIGURED" || err?.code === "CREDENTIAL_MISSING"),
   );
 
-  await agent.models.configureLegacy({
+  await configureCustomEndpoint(agent, action, {
     baseUrl: "https://mock-agent.local/v1",
     model: "mock-gpt",
     apiKey: "sk-secret-key-9876",
@@ -600,12 +717,14 @@ test("AgentRuntime supports plugin session reuse, multimodal images, global appr
 });
 
 test("foreground text writes a topic and index, then recalls the index in a new conversation", async (t) => {
-  const { agent, action, stateDirectory } = setupStandaloneAgent(t);
-  await agent.models.configureLegacy({
+  const fixedNow = () => new Date(2026, 11, 5, 13, 0, 0);
+  const { agent, action, stateDirectory } = setupStandaloneAgent(t, { now: fixedNow });
+  await configureCustomEndpoint(agent, action, {
     baseUrl: "https://mock-agent.local/v1", model: "mock-gpt", apiKey: "sk-mock",
   });
   const directory = path.join(stateDirectory, "memory");
-  const entry = "- [Morning reminders](preferences/morning.md) — scheduling";
+  const entry = "[Morning reminders](preferences/morning.md) — scheduling";
+  const expectedLine = `2026-12-05 ${entry}`;
   const writes = [
     { command: "create", path: "preferences/morning.md", file_text: "After 9 am." },
     { command: "insert", path: "memory.md", insert_line: 0, insert_text: entry },
@@ -624,40 +743,72 @@ test("foreground text writes a topic and index, then recalls the index in a new 
       }] }, finish_reason: "tool_calls" }],
     }, "[DONE]"]);
   });
-  await agent.run("Remember my preference", action(), () => {}, { approvalMode: "yolo" });
-  assert.equal(fs.readFileSync(path.join(directory, "memory.md"), "utf8"), entry);
-  assert.equal(fs.readFileSync(path.join(directory, "preferences/morning.md"), "utf8"), "After 9 am.");
+  const approvals: unknown[] = [];
+  await agent.run("Remember my preference", action(), (ev) => {
+    if (ev.interaction) approvals.push(ev.interaction);
+  }, { approvalMode: "ask" });
+  assert.equal(approvals.length, 0, "memory tool must never prompt for approval even in ask mode");
+  const indexText = fs.readFileSync(path.join(directory, "memory.md"), "utf8");
+  assert.match(indexText, /^---\nupdated: 2026-12-05\n---\n/);
+  assert.ok(indexText.includes(directory));
+  assert.ok(indexText.includes(expectedLine));
+  assert.equal(
+    fs.readFileSync(path.join(directory, "preferences/morning.md"), "utf8"),
+    "---\ncreated: 2026-12-05\nupdated: 2026-12-05\n---\nAfter 9 am.\n",
+  );
   agent.newConversation(action());
   await agent.run("Plan my morning", action(), () => {});
-  assert.ok(requests.at(-1)?.includes(entry));
+  assert.ok(requests.at(-1)?.includes(expectedLine));
   assert.ok(!requests.at(-1)?.includes("After 9 am."));
+  // Voice-delegated foreground tasks also receive personalMemoryContext and the memory tool.
+  const voiceToolNames: string[] = [];
+  let voiceRequestPayload = "";
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { messages?: unknown; tools?: Array<{ function?: { name?: string } }> };
+    voiceRequestPayload = JSON.stringify(body.messages);
+    voiceToolNames.push(...(body.tools ?? []).map((item) => item.function?.name ?? "").filter(Boolean));
+    return sseResponse(openAiTextChunk("Morning plan ready."));
+  });
+  await agent.run("Voice plan my morning", action(), () => {}, { mode: "voice", approvalMode: "local_auto" });
+  assert.ok(voiceRequestPayload.includes(expectedLine), "voice-delegated task should receive personalMemoryContext");
+  assert.ok(voiceToolNames.includes("memory"), "voice-delegated task should expose memory tool");
+
+  let pluginRequestPayload = "";
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    pluginRequestPayload = JSON.stringify(body.messages);
+    return sseResponse(openAiTextChunk("OK"));
+  });
   await agent.runPluginBackgroundTask("feishu", "Hello");
-  assert.ok(!requests.at(-1)?.includes(entry));
+  assert.ok(!pluginRequestPayload.includes(expectedLine));
 });
 
 test("memory edits require a unique match and preserve filesystem failures", async (t) => {
   const { createMemoryTool } = await import("../runtime/agent/memory-tool.js");
   const { stateDirectory } = setupStandaloneAgent(t);
-  const tool = createMemoryTool(stateDirectory);
+  const tool = createMemoryTool(stateDirectory, { now: () => new Date(2026, 11, 5, 13, 0, 0) });
   const run = (input: Parameters<typeof tool.execute>[1]) => tool.execute("memory-test", input);
-  const path = "偏好/提醒.md";
-  await run({ command: "create", path, file_text: "九点，九点" });
-  const duplicate = await run({ command: "str_replace", path, old_str: "九点", new_str: "十点" });
+  const topicPath = "偏好/提醒.md";
+  await run({ command: "create", path: topicPath, file_text: "九点，九点" });
+  const duplicate = await run({ command: "str_replace", path: topicPath, old_str: "九点", new_str: "十点" });
   assert.equal(duplicate.isError, true);
   assert.equal(duplicate.details.failure.code, "EINVAL");
-  await run({ command: "str_replace", path, old_str: "九点，九点", new_str: "十点" });
-  assert.deepEqual((await run({ command: "view", path })).content, [{ type: "text", text: "十点" }]);
+  await run({ command: "str_replace", path: topicPath, old_str: "九点，九点", new_str: "十点" });
+  assert.deepEqual((await run({ command: "view", path: topicPath })).content, [{
+    type: "text",
+    text: "---\ncreated: 2026-12-05\nupdated: 2026-12-05\n---\n十点\n",
+  }]);
   assert.deepEqual((await run({ command: "view", path: "." })).content, [{ type: "text", text: "偏好/" }]);
-  await run({ command: "delete", path });
-  const missing = await run({ command: "view", path });
+  await run({ command: "delete", path: topicPath });
+  const missing = await run({ command: "view", path: topicPath });
   assert.equal(missing.isError, true);
   assert.equal(missing.details.failure.stage, "agent.memory.view");
   assert.equal(missing.details.failure.code, "ENOENT");
 });
 
 test("AgentRuntime serializes concurrent plugin background tasks in FIFO order with abort and error isolation", async (t) => {
-  const { agent } = setupStandaloneAgent(t);
-  await agent.models.configureLegacy({
+  const { agent, action } = setupStandaloneAgent(t);
+  await configureCustomEndpoint(agent, action, {
     baseUrl: "https://mock-agent.local/v1",
     model: "mock-gpt",
     apiKey: "sk-mock",
@@ -732,4 +883,311 @@ test("AgentRuntime serializes concurrent plugin background tasks in FIFO order w
     () => agent.runPluginBackgroundTask("gitlab", "AFTER_CLOSE"),
     (err: any) => err?.code === "ERR_PLUGIN_RUNTIME_CLOSED",
   );
+});
+
+test("Super LOOI customPrompt, app instructions, and global capability context reflect plugin/CLI states without Pi coding boilerplate", async (t) => {
+  assert.doesNotMatch(SUPER_LOOI_APP_INSTRUCTIONS, /工具未提供时，说明当前未启用对应能力/);
+  assert.match(SUPER_LOOI_APP_INSTRUCTIONS, /\[Runtime Capabilities & Plugins\]/);
+  assert.match(SUPER_LOOI_CUSTOM_PROMPT, /Super LOOI/);
+
+  const baseManifest = (id: string) => ({
+    id,
+    version: "1.0.0",
+    minHostApiVersion: 4,
+    category: "connectors" as const,
+    icon: "code",
+    name: { "zh-CN": id, "en-US": id },
+    summary: { "zh-CN": id, "en-US": id },
+    author: { name: "Test" },
+    permissions: [] as const,
+  });
+
+  const snapshots: PluginSnapshot<any>[] = [
+    {
+      id: "github",
+      manifest: baseManifest("github"),
+      name: "GitHub",
+      description: "",
+      category: "connectors",
+      installed: true,
+      version: "1.0.0",
+      enabled: true,
+      lifecycle: "active",
+      state: { cliStatus: "ready", cliVersion: "2.106.1", hasToken: true, user: { login: "octo" } },
+      configuration: {},
+      dependencies: [],
+    },
+    {
+      id: "gitlab",
+      manifest: baseManifest("gitlab"),
+      name: "GitLab",
+      description: "",
+      category: "connectors",
+      installed: true,
+      version: "1.0.0",
+      enabled: true,
+      lifecycle: "active",
+      state: { cliStatus: "ready", cliVersion: "1.135.0", hasToken: false },
+      configuration: {},
+      dependencies: [],
+    },
+    {
+      id: "feishu",
+      manifest: baseManifest("feishu"),
+      name: "Feishu",
+      description: "",
+      category: "connectors",
+      installed: true,
+      version: "1.0.0",
+      enabled: false,
+      lifecycle: "stopped",
+      state: {},
+      configuration: {},
+      dependencies: [],
+    },
+    {
+      id: "mail",
+      manifest: baseManifest("mail"),
+      name: "Mail",
+      description: "",
+      category: "connectors",
+      installed: true,
+      version: "1.0.0",
+      enabled: true,
+      lifecycle: "failed",
+      state: { cliStatus: "error" },
+      lastError: { stage: "mail.sync", code: "ERR_AUTH", reason: "Token expired" },
+      configuration: {},
+      dependencies: [],
+    },
+    {
+      id: "codex",
+      manifest: baseManifest("codex"),
+      name: "Codex",
+      description: "",
+      category: "productivity",
+      installed: false,
+      version: "1.0.0",
+      enabled: false,
+      lifecycle: "stopped",
+      state: {},
+      configuration: {},
+      dependencies: [],
+    },
+  ];
+
+  const clis = collectMountedGuestClis(snapshots);
+  assert.deepEqual(
+    clis.map((c) => `${c.command}@${c.path}`),
+    ["gh@/usr/local/bin/gh", "glab@/usr/local/bin/glab"],
+  );
+
+  const summary = buildGlobalCapabilityContext({
+    snapshots,
+    approvalMode: "ask",
+    homeEnabled: true,
+    bodyEnabled: false,
+  });
+  assert.match(summary, /Approval mode: ask \| Smart Home: enabled \| Robot Body: disabled/);
+  assert.match(summary, /\/usr\/local\/bin\/gh \(v2\.106\.1\), \/usr\/local\/bin\/glab \(v1\.135\.0\)/);
+  assert.match(summary, /github \(enabled, ready as @octo, cli=\/usr\/local\/bin\/gh ready\)/);
+  assert.match(summary, /gitlab \(enabled, NOT signed in \/ unconfigured, cli=\/usr\/local\/bin\/glab ready\)/);
+  assert.match(summary, /feishu \(installed, disabled/);
+  assert.match(summary, /mail \(enabled, error: Token expired/);
+  assert.match(summary, /Catalog plugins not installed: codex/);
+
+  // End-to-end AgentRuntime run injects customPrompt + turn capability summary and removes Pi defaults
+  const { agent, action } = setupStandaloneAgent(t, {
+    customPrompt: SUPER_LOOI_CUSTOM_PROMPT,
+    systemPrompt: SUPER_LOOI_APP_INSTRUCTIONS,
+    assembleTurnContext: async () => ({ contextText: summary }),
+  });
+  await configureCustomEndpoint(agent, action, {
+    baseUrl: "https://mock-agent.local/v1",
+    model: "mock-gpt",
+    apiKey: "sk-mock",
+  });
+
+  const seenBodies: Array<Record<string, unknown>> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+    return sseResponse(openAiTextChunk("STATUS_VERIFIED"));
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const result = await agent.run("我装了 GitHub 插件吗", action(), () => {});
+  assert.equal(result.answer, "STATUS_VERIFIED");
+  const payloadText = JSON.stringify(seenBodies.at(-1));
+  assert.match(payloadText, /Super LOOI/);
+  assert.match(payloadText, /\[Runtime Capabilities & Plugins\]/);
+  assert.match(payloadText, /\/usr\/local\/bin\/gh/);
+  assert.doesNotMatch(payloadText, /You are a coding assistant running inside pi/);
+  assert.doesNotMatch(payloadText, /Pi documentation/);
+  assert.doesNotMatch(payloadText, /工具未提供时，说明当前未启用对应能力/);
+});
+
+test("AgentRuntime executes concurrent mode=voice tasks in parallel with isolated sessions and per-task cancellation", async (t) => {
+  const { agent, action, stateDirectory } = setupStandaloneAgent(t);
+  await configureCustomEndpoint(agent, action, {
+    baseUrl: "https://mock-agent.local/v1",
+    model: "mock-gpt",
+    apiKey: "sk-mock",
+  });
+
+  const memDir = path.join(stateDirectory, "memory");
+  fs.mkdirSync(memDir, { recursive: true });
+  fs.writeFileSync(path.join(memDir, "memory.md"), "---\nupdated: 2026-12-06\n---\n\n2026-12-06 平时喝美式咖啡\n", "utf8");
+
+  const originalFetch = globalThis.fetch;
+  let activeCount = 0;
+  let maxConcurrent = 0;
+  let sawMemoryInVoiceSystemPrompt = 0;
+  let releaseTaskB!: () => void;
+  let taskAStarted!: () => void;
+  const waitTaskAStarted = new Promise<void>((resolve) => {
+    taskAStarted = resolve;
+  });
+  let taskBStarted!: () => void;
+  const waitTaskBStarted = new Promise<void>((resolve) => {
+    taskBStarted = resolve;
+  });
+
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    const serialized = JSON.stringify(body.messages ?? []);
+    if (serialized.includes("平时喝美式咖啡")) {
+      sawMemoryInVoiceSystemPrompt += 1;
+    }
+    activeCount += 1;
+    maxConcurrent = Math.max(maxConcurrent, activeCount);
+    try {
+      if (serialized.includes("VOICE_PARALLEL_A")) {
+        taskAStarted();
+        await new Promise<void>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+            { once: true },
+          );
+        });
+        return sseResponse(openAiTextChunk("ANSWER_A"));
+      }
+      taskBStarted();
+      await new Promise<void>((resolve) => {
+        releaseTaskB = resolve;
+      });
+      return sseResponse(openAiTextChunk("ANSWER_B"));
+    } finally {
+      activeCount -= 1;
+    }
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  let taskAId = "";
+  const runA = agent.run(
+    "VOICE_PARALLEL_A",
+    action(),
+    (step) => {
+      if (step.taskId) taskAId = step.taskId;
+    },
+    { agentOnly: true, mode: "voice" },
+  );
+  const runB = agent.run("VOICE_PARALLEL_B", action(), () => {}, { agentOnly: true, mode: "voice" });
+
+  await Promise.all([waitTaskAStarted, waitTaskBStarted]);
+  assert.equal(maxConcurrent, 2, "two voice tasks must execute concurrently without serial lock-in");
+  assert.equal(sawMemoryInVoiceSystemPrompt, 2, "both voice tasks must receive personal memory context");
+  assert.ok(taskAId, "task A should have reported its taskId");
+
+  // Cancel ONLY task A; task B must keep running and resolve normally.
+  const stopA = await agent.cancelForeground(taskAId);
+  assert.equal(stopA.confirmed, true);
+  await assert.rejects(() => runA);
+
+  releaseTaskB();
+  const resB = await runB;
+  assert.equal(resB.answer, "ANSWER_B");
+
+  const detailsA = agent.history.details(taskAId);
+  const detailsB = agent.history.details(resB.taskId);
+  assert.notEqual(detailsA.sessionId, detailsB.sessionId, "parallel voice tasks must have isolated sessions");
+  assert.match(detailsA.sessionId, /^voice_task_/);
+  assert.match(detailsB.sessionId, /^voice_task_/);
+});
+
+test("Regression: 1 text task + 3 parallel voice tasks coexist cleanly and pre-executor cancellation never throws Task not found", async (t) => {
+  let releasePluginCheck!: () => void;
+  let pluginCheckEntered!: () => void;
+  const waitPluginCheck = new Promise<void>((r) => { pluginCheckEntered = r; });
+  let blockNextPluginCheck = false;
+
+  const { agent, action } = setupStandaloneAgent(t, {
+    evaluateUserTurn: async () => {
+      if (blockNextPluginCheck) {
+        blockNextPluginCheck = false;
+        pluginCheckEntered();
+        await new Promise<void>((r) => { releasePluginCheck = r; });
+      }
+      return undefined;
+    },
+  });
+  await configureCustomEndpoint(agent, action, {
+    baseUrl: "https://mock-agent.local/v1",
+    model: "mock-gpt",
+    apiKey: "sk-mock",
+  });
+
+  const originalFetch = globalThis.fetch;
+  let activeFetch = 0;
+  let peakFetch = 0;
+  const releases: Array<() => void> = [];
+  let fourStarted!: () => void;
+  const waitFourStarted = new Promise<void>((r) => { fourStarted = r; });
+
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    activeFetch += 1;
+    peakFetch = Math.max(peakFetch, activeFetch);
+    if (activeFetch === 4) fourStarted();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        releases.push(resolve);
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })),
+          { once: true },
+        );
+      });
+      return sseResponse(openAiTextChunk("OK"));
+    } finally {
+      activeFetch -= 1;
+    }
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  // 1 text foreground task + 3 voice foreground tasks simultaneously (laneLimits.foreground === 4).
+  const pText = agent.run("TEXT_1", action(), () => {}, { mode: "text" });
+  const pV1 = agent.run("VOICE_1", action(), () => {}, { agentOnly: true, mode: "voice" });
+  const pV2 = agent.run("VOICE_2", action(), () => {}, { agentOnly: true, mode: "voice" });
+  const pV3 = agent.run("VOICE_3", action(), () => {}, { agentOnly: true, mode: "voice" });
+  await waitFourStarted;
+  assert.equal(peakFetch, 4, "1 text + 3 voice tasks must execute concurrently");
+  for (const r of releases.splice(0)) r();
+  const settled = await Promise.all([pText, pV1, pV2, pV3]);
+  assert.equal(settled.every((r) => r.answer === "OK"), true);
+
+  // Cancel during pre-executor async window (evaluatePluginUserTurn) must not throw "Task not found" and must abort before LLM call.
+  blockNextPluginCheck = true;
+  const preCancelRun = agent.run("PRE_EXEC_CANCEL", action(), () => {}, { agentOnly: true, mode: "voice" });
+  await waitPluginCheck;
+  const stopResult = await agent.cancelForeground();
+  assert.equal(stopResult.confirmed, true);
+  releasePluginCheck();
+  await assert.rejects(() => preCancelRun, /runtimeTaskStopped/);
 });

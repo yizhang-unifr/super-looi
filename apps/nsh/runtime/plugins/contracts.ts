@@ -16,6 +16,19 @@ import type {
   BodySensorPacket,
   NativeDeviceMotionSample,
 } from "./shared-types.js";
+export { type PluginManagementCapability } from "./management-contracts.js";
+import type {
+  PluginTelemetryCapability,
+  PluginTraceContext,
+} from "./telemetry-contracts.js";
+export type {
+  PluginSpanEndResult,
+  PluginSpanHandle,
+  PluginSpanOptions,
+  PluginSubSpanInput,
+  PluginTelemetryCapability,
+  PluginTraceContext,
+} from "./telemetry-contracts.js";
 export {
   MAIL_READER_SERVICE_ID,
   type MailAccountSummary,
@@ -73,6 +86,7 @@ import {
   type PluginStagePresentation,
   type PluginVoiceTool,
   type PluginWebSocketConnection,
+  type RemoteManagementOrigin,
   type ResumableStageView,
   type StageDrawerDetent,
   type SystemCalendarAttendee,
@@ -117,6 +131,7 @@ export {
   type PluginStagePresentation,
   type PluginVoiceTool,
   type PluginWebSocketConnection,
+  type RemoteManagementOrigin,
   type ResumableStageView,
   type StageDrawerDetent,
   type SystemCalendarAttendee,
@@ -187,6 +202,8 @@ export interface PluginTaskContext {
   approvalMode: "ask" | "local_auto" | "yolo";
   commandTimeoutMs: number;
   scheduleExecutionPolicy?: "check_only" | "authorized_action";
+  readonly traceContext?: PluginTraceContext;
+  readonly getToolTraceContext?: (toolCallId: string) => PluginTraceContext | undefined;
 }
 
 export interface ResumableStageSessionInput {
@@ -407,7 +424,7 @@ export interface PluginAiCapability {
     scope?: EffectScope,
   ): Dispose;
   speak(options: PluginSpeakOptions): Promise<{ readonly completed: boolean; readonly interruptedReason?: string }>;
-  prepareBroadcast?(): Promise<void>;
+  prepareBroadcast?(options?: { readonly holdAliveMs?: number }): Promise<boolean | void>;
   releaseBroadcast?(): void;
   listenUntil(deadlineMs: number, signal: AbortSignal, onTranscript?: (text: string) => boolean): Promise<void>;
   isQuietHoursNow(): boolean;
@@ -450,7 +467,10 @@ export interface PluginContext<TState = Record<string, unknown>> {
   readonly secrets?: PluginSecretCapability;
   readonly network?: PluginNetworkCapability;
   readonly ai?: PluginAiCapability;
+  readonly modelProviders?: import("./model-provider-contracts.js").PluginModelProviderCapability;
   readonly stage?: PluginStageCapability;
+  readonly management?: import("./management-contracts.js").PluginManagementCapability;
+  readonly telemetry: PluginTelemetryCapability;
 }
 
 export interface PluginRuntime<TCommand = unknown, TResult = unknown> {

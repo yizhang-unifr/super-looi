@@ -85,7 +85,7 @@ test("voice observer folds audio and finalizes root synchronously", async () => 
   const handshake = spans().find((span: any) => span.name === "realtime.handshake");
   assert.ok(Number(attrs(handshake)["langfuse.observation.metadata.handshakeMs"].intValue) >= 120);
   const turn = spans().find((span: any) => span.name === "realtime.user_turn");
-  assert.equal(attrs(turn)["langfuse.observation.metadata.inputFrames"].intValue, "100");
+  assert.equal(attrs(turn)["langfuse.observation.metadata.inputFrames"].intValue, 100);
   assert.equal(attrs(turn)["langfuse.observation.output"].stringValue, "开灯");
   const root = spans().find((span: any) => span.name === "voice.session");
   assert.deepEqual(JSON.parse(attrs(root)["langfuse.observation.input"].stringValue), [{ role: "user", content: "开灯" }]);
@@ -94,10 +94,10 @@ test("voice observer folds audio and finalizes root synchronously", async () => 
   const generation = spans().find((span: any) => span.name === "realtime.response");
   assert.deepEqual(JSON.parse(attrs(generation)["langfuse.observation.input"].stringValue), [{ role: "user", content: "开灯" }]);
   assert.deepEqual(JSON.parse(attrs(generation)["langfuse.observation.output"].stringValue), [{ role: "assistant", content: "好的" }]);
-  assert.equal(attrs(turn)["langfuse.observation.metadata.turn"].intValue, "1");
+  assert.equal(attrs(turn)["langfuse.observation.metadata.turn"].intValue, 1);
   assert.equal(generation.parentSpanId, turn.spanId);
-  assert.equal(attrs(generation)["langfuse.observation.metadata.outputFrames"].intValue, "50");
-  assert.equal(attrs(generation)["langfuse.observation.metadata.outputBytes"].intValue, "150");
+  assert.equal(attrs(generation)["langfuse.observation.metadata.outputFrames"].intValue, 50);
+  assert.equal(attrs(generation)["langfuse.observation.metadata.outputBytes"].intValue, 150);
   assert.equal(typeof attrs(generation)["langfuse.observation.completion_start_time"].stringValue, "string");
 });
 
@@ -121,9 +121,9 @@ test("MOSS attributes overlapping replies and interruptions by provider turn and
   await tracer.shutdown();
   const replies = spans().filter(span => span.name === "realtime.response");
   const byRun = (id: string) => replies.find(span => attrs(span)["langfuse.observation.metadata.responseId"].stringValue === id);
-  const turn = (n: string) => spans().find(span => span.name === "realtime.user_turn" && attrs(span)["langfuse.observation.metadata.turn"].intValue === n);
-  assert.equal(byRun("A").parentSpanId, turn("1").spanId);
-  assert.equal(byRun("B").parentSpanId, turn("2").spanId);
+  const turn = (n: number) => spans().find(span => span.name === "realtime.user_turn" && attrs(span)["langfuse.observation.metadata.turn"].intValue === n);
+  assert.equal(byRun("A").parentSpanId, turn(1).spanId);
+  assert.equal(byRun("B").parentSpanId, turn(2).spanId);
   assert.equal(attrs(byRun("A"))["langfuse.observation.metadata.cancelled"].boolValue, false);
   assert.equal(attrs(byRun("B"))["langfuse.observation.metadata.cancelled"].boolValue, true);
   assert.equal(spans().find(span => span.name === "realtime.interruption").parentSpanId, byRun("B").spanId);
@@ -154,7 +154,7 @@ test("OpenAI transcript arriving after response remains on its user turn", async
   assert.deepEqual(JSON.parse(attrs(root)["langfuse.observation.input"].stringValue), [{ role: "user", content: "打开灯" }]);
   assert.deepEqual(JSON.parse(attrs(generation)["langfuse.observation.input"].stringValue), [{ role: "user", content: "打开灯" }]);
   assert.equal(attrs(turn)["langfuse.observation.output"].stringValue, "打开灯");
-  assert.equal(attrs(turn)["langfuse.observation.metadata.inputFrames"].intValue, "1");
+  assert.equal(attrs(turn)["langfuse.observation.metadata.inputFrames"].intValue, 1);
 });
 
 test("session replay keeps user and assistant messages in turn order", async () => {
@@ -436,4 +436,52 @@ test("wrapStreamFnWithLangfuse renders full systemPrompt across structured secti
   assert.match(input.systemPrompt, /New context/);
   assert.doesNotMatch(input.systemPrompt, /Old context/);
   assert.deepEqual(input.tools, [{ name: "ping", description: "ping", parameters: { type: "object", properties: {} } }]);
+  assert.equal(attrs(generation)["langfuse.observation.metadata.stopReason"].stringValue, "stop");
+  assert.equal(attrs(generation)["langfuse.observation.metadata.toolCallsCount"].intValue, 0);
+});
+
+test("wrapStreamFnWithLangfuse records stopReason for toolUse, length, and stream-end fallback", async () => {
+  const { tracer, spans, attrs } = fixture();
+  const model = {
+    id: "stop-reason-model",
+    api: "openai-completions",
+    provider: "openai",
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  } as any;
+  const runCase = async (
+    stopReason: "toolUse" | "length",
+    content: any[],
+    emitDoneEvent: boolean,
+  ) => {
+    const msg = {
+      role: "assistant",
+      content,
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0, totalTokens: 7, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason,
+      timestamp: Date.now(),
+    } as any;
+    const stream = createAssistantMessageEventStream();
+    if (emitDoneEvent) stream.push({ type: "done", reason: stopReason === "toolUse" ? "toolUse" : "length", message: msg });
+    stream.end(msg);
+    const wrapped = wrapStreamFnWithLangfuse(() => stream, {
+      tracer,
+      getTraceContext: () => ({ traceId: "e".repeat(32), parentSpanId: "f".repeat(16), traceName: "agent.run", sessionId: stopReason }),
+    });
+    const res = await wrapped(model, { messages: [] } as any);
+    await res.result();
+  };
+
+  await runCase("toolUse", [{ type: "toolCall", id: "tc_1", name: "ping", arguments: {} }], true);
+  await runCase("length", [{ type: "text", text: "cut" }], false);
+  await tracer.shutdown();
+
+  const chatSpans = spans().filter((span: any) => span.name === "llm.chat");
+  assert.equal(chatSpans.length, 2);
+  assert.equal(attrs(chatSpans[0])["langfuse.observation.metadata.stopReason"].stringValue, "toolUse");
+  assert.equal(attrs(chatSpans[0])["langfuse.observation.metadata.toolCallsCount"].intValue, 1);
+  assert.equal(attrs(chatSpans[1])["langfuse.observation.metadata.stopReason"].stringValue, "length");
+  assert.equal(attrs(chatSpans[1])["langfuse.observation.metadata.toolCallsCount"].intValue, 0);
 });

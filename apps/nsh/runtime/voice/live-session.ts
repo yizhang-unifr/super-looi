@@ -20,6 +20,20 @@ import type { VoiceSession } from "./session.js";
 import type { VoiceProactiveNotice, VoiceSocket, VoiceState } from "./types.js";
 
 const CONNECT_DEADLINE_MS = 15_000;
+const VOICE_INSTRUCTIONS_CACHE = new Map<string, string>();
+
+function cachedVoiceInstructions(
+  language: ConversationLanguage,
+  continuing: boolean,
+): string {
+  const key = `${language}:${continuing ? 1 : 0}`;
+  let cached = VOICE_INSTRUCTIONS_CACHE.get(key);
+  if (cached === undefined) {
+    cached = voiceInstructions(language, continuing);
+    VOICE_INSTRUCTIONS_CACHE.set(key, cached);
+  }
+  return cached;
+}
 
 /**
  * Owns the complete lifecycle of one foreground Realtime WebSocket session,
@@ -41,6 +55,7 @@ class SessionRuntime implements VoiceSession {
   continuingLanguage = false;
   contextNote: string;
   marketNote: string;
+  contextNoteSynced = true;
   pluginContextNote: string;
   turnWaterfallNote = "";
   activeSpokenNotice?: VoiceProactiveNotice;
@@ -66,6 +81,20 @@ class SessionRuntime implements VoiceSession {
   pendingAutoResponseCancel = false;
   pendingInstructionSync = false;
   pendingInstructionSyncStage = "context.update";
+  pendingAmbientSync = false;
+  private lastSyncedInstructions = "";
+  private lastSyncedToolsSignature = "";
+  private cachedToolsSignature = "";
+  private instructionSyncScheduled = false;
+  private scheduledInstructionSyncStage = "context.update";
+  private readonly historyBlock: string;
+  private renderedInstructions = "";
+  private renderedLanguage: ConversationLanguage;
+  private renderedContinuing = false;
+  private renderedAmbient = "";
+  private renderedPluginContext = "";
+  private renderedWaterfall = "";
+  private renderedContextNote = "";
 
   get socket(): VoiceSocket | undefined {
     return this.transport.socket;
@@ -75,12 +104,15 @@ class SessionRuntime implements VoiceSession {
   }
   nextTickAt?: number;
   tickTimer?: ReturnType<typeof setTimeout>;
+  preCaptureTimer?: ReturnType<typeof setTimeout>;
   deadlineTimer?: ReturnType<typeof setTimeout>;
   idleTimer?: ReturnType<typeof setTimeout>;
   awaitingTimer?: ReturnType<typeof setTimeout>;
 
   audioWriting = false;
   dispatchingNotice = false;
+  preCaptureActive = false;
+  preCapturedFrames = 0;
 
   discardOutput = false;
   lastSettledCancelEventId = "";
@@ -97,6 +129,11 @@ class SessionRuntime implements VoiceSession {
   readonly sessionId: string;
   readonly previousHomeChoices: string;
   connectStartedAt = 0;
+  wsConnectedAt = 0;
+  handshakeSentAt = 0;
+  sessionReadyAt = 0;
+  firstReplyAudioAt = 0;
+  usedPrewarmedSocket = false;
   connectionStage = "websocket.connect";
 
   constructor(readonly options: LiveVoiceSessionOptions) {
@@ -108,9 +145,13 @@ class SessionRuntime implements VoiceSession {
     this.purpose = options.purpose ?? "conversation";
     this.muted = Boolean(options.initialMuted);
     this.conversationLanguage = options.initialLanguage;
+    this.renderedLanguage = options.initialLanguage;
     this.contextNote = (options.initialContextNote ?? "").trim();
     this.marketNote = (options.initialMarketNote ?? "").trim();
     this.pluginContextNote = (options.initialPluginContext ?? "").trim();
+    this.historyBlock = options.history?.length
+      ? `[Previous Voice Conversation]\n以下是重连前可见的语音对话，按发生顺序排列。回答历史追问时同时参考这些对话与任务回执，保留日期、时间和数字原文。\n${JSON.stringify(options.history)}`
+      : "";
     this.transport = new NativeRealtimeTransport({
       protocol: options.protocol,
       voiceId: options.voiceId,
@@ -119,18 +160,31 @@ class SessionRuntime implements VoiceSession {
       fromWakeWord: options.fromWakeWord,
       tracer: options.tracer,
       connect: options.connect,
+      takePrewarmedSocket: options.takePrewarmedSocket,
       stage: (stage) => {
         this.connectionStage = stage;
+      },
+      onMilestone: (milestone, atMs, meta) => {
+        if (milestone === "ws_connected") {
+          this.wsConnectedAt = atMs;
+          if (meta?.prewarmedSocket !== undefined) {
+            this.usedPrewarmedSocket = meta.prewarmedSocket;
+          }
+        } else if (milestone === "handshake_sent") {
+          this.handshakeSentAt = atMs;
+        }
       },
       onEvent: (event, raw) => this.handleEvent(event, raw),
       onInterrupt: () => this.applyInterrupt(),
       onMute: (value) => this.applyMute(value),
     });
+    this.renderedInstructions = this.renderInstructions();
     this.agent = new RealtimeAgent({
       name: "LOOI",
-      instructions: this.renderInstructions(),
+      instructions: this.renderedInstructions,
       tools: this.buildSessionTools(options.pluginVoiceTools),
     });
+    this.cachedToolsSignature = this.toolsSignature();
     this.session = new RealtimeSession(this.agent, {
       transport: this.transport,
       tracingDisabled: true,
@@ -187,6 +241,8 @@ class SessionRuntime implements VoiceSession {
         schedule: this.options.schedule,
         openUrl: this.options.openUrl,
         yahooStream: this.options.yahooStream,
+        setExpression: this.options.setExpression,
+        expressionResolver: this.options.expressionResolver,
         controlBody: this.options.controlBody,
         pluginTools,
         evaluateToolCall: this.options.evaluateVoiceToolCall,
@@ -207,8 +263,24 @@ class SessionRuntime implements VoiceSession {
     this.agent.instructions = this.renderInstructions();
     if (this.socket && this.phase !== "connecting") {
       this.pendingInstructionSync = false;
-      void this.syncInstructions().catch((error) => {
-        this.failWithCause(stage, error);
+      if (stage !== "context.update" || !this.instructionSyncScheduled) {
+        this.scheduledInstructionSyncStage = stage;
+      }
+      if (this.instructionSyncScheduled) return;
+      this.instructionSyncScheduled = true;
+      queueMicrotask(() => {
+        const syncStage = this.scheduledInstructionSyncStage;
+        this.instructionSyncScheduled = false;
+        this.scheduledInstructionSyncStage = "context.update";
+        if (this.disposed) return;
+        if (!this.socket || this.phase === "connecting") {
+          this.pendingInstructionSync = true;
+          this.pendingInstructionSyncStage = syncStage;
+          return;
+        }
+        void this.syncInstructions().catch((error) => {
+          this.failWithCause(syncStage, error);
+        });
       });
     } else {
       this.pendingInstructionSync = true;
@@ -219,10 +291,14 @@ class SessionRuntime implements VoiceSession {
   updateContextNote(note: string, syncImmediately = false): void {
     if (this.disposed) return;
     const next = note.trim();
-    if (next === this.contextNote) return;
+    const changed = next !== this.contextNote;
+    if (!changed && (!syncImmediately || this.contextNoteSynced)) return;
     this.contextNote = next;
     if (syncImmediately) {
+      this.contextNoteSynced = true;
       this.requestInstructionSync("context.update");
+    } else if (changed) {
+      this.contextNoteSynced = false;
     }
   }
 
@@ -234,6 +310,29 @@ class SessionRuntime implements VoiceSession {
     if (syncImmediately) {
       this.requestInstructionSync("market.update");
     }
+  }
+
+  refreshAmbientContext(syncImmediately = true): void {
+    if (this.disposed || this.purpose === "preview") return;
+    this.agent.instructions = this.renderInstructions();
+    if (!syncImmediately) return;
+    if (!this.socket || this.phase === "connecting") {
+      this.pendingInstructionSync = true;
+      this.pendingInstructionSyncStage = "context.update";
+      return;
+    }
+    if (this.phase === "speaking" || this.responseInProgress) {
+      // Defer background memory sync until playback completes so sidecar writes never compete with active speech.
+      this.pendingAmbientSync = true;
+      return;
+    }
+    this.pendingAmbientSync = false;
+    void this.syncInstructions().catch((error) => {
+      console.warn("Deferred ambient voice context sync failed", {
+        stage: "voice.memory.sidecar.sync",
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   updatePluginContext(note: string, syncImmediately = false): void {
@@ -249,14 +348,75 @@ class SessionRuntime implements VoiceSession {
   updatePluginVoiceTools(pluginTools: readonly PluginVoiceTool[], syncImmediately = true): void {
     if (this.disposed || this.purpose === "preview") return;
     this.agent.tools = this.buildSessionTools(pluginTools);
+    this.cachedToolsSignature = this.toolsSignature();
     if (syncImmediately) {
       this.requestInstructionSync("tools.update");
+    }
+  }
+
+  stopWakePreCapture(): void {
+    if (this.preCaptureTimer) {
+      clearTimeout(this.preCaptureTimer);
+      this.preCaptureTimer = undefined;
+    }
+  }
+
+  private startPreCapture(): void {
+    if (
+      this.disposed ||
+      this.purpose !== "conversation" ||
+      this.muted
+    ) {
+      return;
+    }
+    try {
+      const status = this.options.audio.status();
+      if (status.state !== "running" || status.errorCode) return;
+      if (!this.options.fromWakeWord && status.captureMode === "idle") return;
+      if (status.captureMode !== "conversation") {
+        this.options.audio.setCaptureMode("conversation");
+      }
+      this.options.audio.setMuted(false);
+      this.preCaptureActive = true;
+      const pump = () => {
+        if (this.disposed || this.phase !== "connecting") {
+          this.stopWakePreCapture();
+          return;
+        }
+        try {
+          const { peakLevel, bufferedFrames } = this.audioPipeline.drainPreCapture(
+            this.options.audio,
+            this.muted,
+          );
+          this.preCapturedFrames = bufferedFrames;
+          this.options.onAudioLevel?.(peakLevel);
+        } catch (error) {
+          this.preCaptureActive = false;
+          this.stopWakePreCapture();
+          console.warn("Wake pre-capture pump stopped", {
+            stage: "audio.pre_capture",
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+        this.preCaptureTimer = setTimeout(pump, 20);
+      };
+      this.preCaptureTimer = setTimeout(pump, 20);
+    } catch {
+      // Fall back to standard capture switch in `session_ready` if early switch is unavailable.
+      this.preCaptureActive = false;
     }
   }
 
   async open(): Promise<void> {
     if (this.disposed) return;
     this.connectStartedAt = Date.now();
+    this.wsConnectedAt = 0;
+    this.handshakeSentAt = 0;
+    this.sessionReadyAt = 0;
+    this.firstReplyAudioAt = 0;
+    this.preCaptureActive = false;
+    this.preCapturedFrames = 0;
     this.options.tracer?.registerSecret(this.options.apiKey);
     this.publish({
       phase: "connecting",
@@ -266,15 +426,22 @@ class SessionRuntime implements VoiceSession {
       purpose: this.purpose,
       activeVoiceId: this.options.voiceId,
     });
+    // Zero-wait capture: begin buffering microphone audio into the 3s FIFO
+    // while WebSocket TLS + session handshake run in parallel.
+    this.startPreCapture();
+    const connectDeadlineMs = Math.max(
+      1_000,
+      this.options.connectDeadlineMs ?? CONNECT_DEADLINE_MS,
+    );
     this.deadlineTimer = setTimeout(() => {
       this.failWithCause(
         this.connectionStage,
         Object.assign(
-          new Error("Voice connection was not ready within 15000ms"),
+          new Error(`Voice connection was not ready within ${connectDeadlineMs}ms`),
           { code: "ETIMEDOUT" },
         ),
       );
-    }, CONNECT_DEADLINE_MS);
+    }, connectDeadlineMs);
 
     try {
       if (
@@ -288,7 +455,26 @@ class SessionRuntime implements VoiceSession {
           throw new Error("MOSS preview requires its prerecorded 16 kHz input");
       }
       this.pendingInstructionSync = false;
-      this.agent.instructions = this.renderInstructions();
+      this.instructionSyncScheduled = false;
+      if (
+        !(this.purpose === "preview" && this.options.protocol.providerId === "moss")
+      ) {
+        const ambient = this.options.ambientContext?.().trim() ?? "";
+        const resolvedContextNote = (this.options.getContextNote?.() ?? this.contextNote).trim();
+        if (
+          this.conversationLanguage !== this.renderedLanguage ||
+          this.continuingLanguage !== this.renderedContinuing ||
+          ambient !== this.renderedAmbient ||
+          this.pluginContextNote !== this.renderedPluginContext ||
+          this.turnWaterfallNote !== this.renderedWaterfall ||
+          resolvedContextNote !== this.renderedContextNote
+        ) {
+          this.renderedInstructions = this.renderInstructionsWith(ambient, resolvedContextNote);
+          this.agent.instructions = this.renderedInstructions;
+        }
+      }
+      this.lastSyncedInstructions = this.renderedInstructions;
+      this.lastSyncedToolsSignature = this.cachedToolsSignature;
       await this.session.connect({ apiKey: this.options.apiKey });
     } catch (error) {
       this.failWithCause(this.connectionStage, error);
@@ -338,6 +524,7 @@ class SessionRuntime implements VoiceSession {
     }
 
     this.clearTimers();
+    this.instructionSyncScheduled = false;
     this.noticeQueue.length = 0;
     this.seenNoticeIds.clear();
     this.toolCallResponseIds.clear();
@@ -363,33 +550,73 @@ class SessionRuntime implements VoiceSession {
       this.purpose === "preview" &&
       this.options.protocol.providerId === "moss"
     ) {
-      return `这是音色试听。听到问候后，只朗读下面引号内的完整文本，不增加解释或其他内容：
+      const rendered = `这是音色试听。听到问候后，只朗读下面引号内的完整文本，不增加解释或其他内容：
 ${JSON.stringify(this.previewSample())}`;
+      this.renderedInstructions = rendered;
+      return rendered;
     }
-    const base = voiceInstructions(
+    const ambient = this.options.ambientContext?.().trim() ?? "";
+    const resolvedContextNote = (this.options.getContextNote?.() ?? this.contextNote).trim();
+    return this.renderInstructionsWith(ambient, resolvedContextNote);
+  }
+
+  private renderInstructionsWith(ambient: string, resolvedContextNote: string): string {
+    const base = cachedVoiceInstructions(
       this.conversationLanguage,
       this.continuingLanguage,
     );
-    const history = this.options.history?.length
-      ? `[Previous Voice Conversation]\n以下是重连前可见的语音对话，按发生顺序排列。回答历史追问时同时参考这些对话与任务回执，保留日期、时间和数字原文。\n${JSON.stringify(this.options.history)}`
-      : "";
-    return [
+    this.renderedLanguage = this.conversationLanguage;
+    this.renderedContinuing = this.continuingLanguage;
+    this.renderedAmbient = ambient;
+    this.renderedPluginContext = this.pluginContextNote;
+    this.renderedWaterfall = this.turnWaterfallNote;
+    this.renderedContextNote = resolvedContextNote;
+    const rendered = [
       base,
-      history,
+      ambient,
+      this.historyBlock,
       this.previousHomeChoices,
       this.pluginContextNote,
       this.turnWaterfallNote,
-      this.contextNote,
+      resolvedContextNote,
       this.marketNote,
     ]
       .filter(Boolean)
       .join("\n\n");
+    this.renderedInstructions = rendered;
+    return rendered;
+  }
+
+  private toolsSignature(): string {
+    return this.agent.tools.map((tool) => tool.name).join(",");
   }
 
   async syncInstructions(): Promise<void> {
-    this.agent.instructions = this.renderInstructions();
-    await this.session.updateAgent(this.agent);
-    await this.writeQueue;
+    const nextInstructions = this.renderInstructions();
+    const nextToolsSig = this.cachedToolsSignature;
+    this.agent.instructions = nextInstructions;
+    if (
+      this.lastSyncedInstructions === nextInstructions &&
+      this.lastSyncedToolsSignature === nextToolsSig
+    ) {
+      return;
+    }
+    const prevInstructions = this.lastSyncedInstructions;
+    const prevToolsSig = this.lastSyncedToolsSignature;
+    this.lastSyncedInstructions = nextInstructions;
+    this.lastSyncedToolsSignature = nextToolsSig;
+    try {
+      await this.session.updateAgent(this.agent);
+      await this.writeQueue;
+    } catch (error) {
+      if (this.lastSyncedInstructions === nextInstructions) {
+        this.lastSyncedInstructions = prevInstructions;
+      }
+      if (this.lastSyncedToolsSignature === nextToolsSig) {
+        this.lastSyncedToolsSignature = prevToolsSig;
+      }
+      throw error;
+    }
   }
 
   readonly canDispatchNotice = canDispatchNotice;

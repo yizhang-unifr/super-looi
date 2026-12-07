@@ -4,13 +4,18 @@ import mossPreviewInputUrl from "./assets/moss-preview-greeting.pcm?url";
 import { VideoAccount, type XiaomiVideoLoginState, type XiaomiVideoAuthState } from "./runtime/video-account";
 import type { CameraVideoState } from "./ui/CameraVideo";
 export type { XiaomiVideoLoginStep, XiaomiVideoLoginState, XiaomiVideoAuthState } from "./runtime/video-account";
-import { uiMessage } from "./runtime/messages";
+import { nativeErrorReason, uiMessage } from "./runtime/messages";
 import { HomePowerState } from "./runtime/home-power-state";
 import { bindLocale, resolveLocale, t, translateMessage, type LanguagePreference } from "./i18n";
+import { INITIAL_LLM_SNAPSHOT, localizeLlmSnapshot } from "./store-models";
+export { INITIAL_LLM_SNAPSHOT };
 import { voiceProviderLabel } from "./ui/doubao-voices";
 import { clearDynamicFaceRecipe, registerDynamicFaceRecipe } from "./ui/face-recipes";
+import { decisionProviders } from "./runtime/decision-catalog";
+import { redactSecret } from "./runtime/openai-setup";
 import type { PluginViewContext } from "./ui/plugins/ui-contracts";
 import {
+  Clipboard,
   cleanup,
   colorScheme,
   computed,
@@ -18,6 +23,7 @@ import {
   lifecycle,
   locale,
   openUrl,
+  platform,
   reduceMotion,
   setColorScheme,
   signal,
@@ -25,6 +31,7 @@ import {
   windowSize,
 } from "nsh";
 import {
+  AppUpdateHost,
   CalendarHost,
   CredentialVault,
   DeviceCameraHost,
@@ -53,7 +60,13 @@ import {
   type LocalTtsSnapshot,
   type LocalTtsSpeakOptions,
   type LocalTtsSpeakResult,
+  VoiceMemoryObserver,
+  type VoiceExpressionRequest,
+  type VoiceExpressionResult,
+  type CanonicalFaceExpression,
   MiotLoginFlow,
+  verifyOpenAiApiKey,
+  type OpenAiKeyVerificationFailure,
   type VoiceState,
   type VoiceConfigurationSnapshot,
   type CascadedModelId,
@@ -74,6 +87,8 @@ import {
   type HomeRoomSection,
   type HomeSourceId,
   type TileSpan,
+  HOST_PLUGIN_API_VERSION,
+  type AppUpdateSnapshot,
   type NativeRuntime,
   type PluginSnapshot,
   type PluginStagePresentation,
@@ -84,6 +99,10 @@ import {
   type UiAction,
   type LlmCatalogSnapshot,
   type LlmOAuthUiEvent,
+  type AgentModelTier,
+  type TierFallbackPolicy,
+  type TierModelBinding,
+  type PluginCategory,
   type ScheduleRule,
   type ScheduleRunRecord,
   type ScheduleSettings,
@@ -95,8 +114,30 @@ import {
   type NativeScheduleExactAlarmStatus,
   type NativeScheduleHost,
   type OpenUrlResult,
+  type CreateWorkItemInput,
+  type UpdateWorkItemInput,
+  type WorkItem,
+  type WorkItemFilter,
+  type WorkItemSessionRef,
+  type WorkItemSummary,
 } from "./generated/looi-runtime.js";
+import { buildWorkItemAdvancePrompt } from "./ui/work-item-view-model";
 type TraceContext = { traceId: string; parentSpanId?: string; traceName: string; sessionId?: string };
+
+export type TasksSubView = "checklist" | "sessions";
+
+export type TraceExportUiFeedback = {
+  readonly kind: "success" | "warning" | "error";
+  readonly title: string;
+  readonly detail?: string;
+};
+
+function formatTraceBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export type AppSpace =
   | "face"
@@ -215,261 +256,6 @@ const DEFAULT_CASCADED_STAGE: CascadedStageState = {
   interrupted: false,
 };
 
-export const INITIAL_LLM_SNAPSHOT: LlmCatalogSnapshot = {
-  brands: [
-    {
-      brandId: "openai",
-      label: "OpenAI / ChatGPT",
-      shortLabel: "OpenAI",
-      configured: false,
-      channels: [
-        {
-          providerId: "openai",
-          label: "@looi:runtimeOfficialApiChatgptSubscription",
-          baseUrl: "https://api.openai.com/v1",
-          protocolLabel: "OpenAI Responses",
-          authTypes: ["oauth", "api_key"],
-          defaultModelId: "gpt-5.4",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-      ],
-    },
-    {
-      brandId: "kimi",
-      label: "Kimi",
-      shortLabel: "Kimi",
-      configured: false,
-      channels: [
-        {
-          providerId: "kimi-coding",
-          label: "@looi:runtimeKimiCodeSubscription",
-          baseUrl: "https://api.kimi.com/coding/v1",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["oauth", "api_key"],
-          defaultModelId: "k3.1-pro",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "moonshotai-cn",
-          label: "@looi:runtimeMoonshotPlatformChina",
-          baseUrl: "https://api.moonshot.cn/v1",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "kimi-k3.1-pro",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "moonshotai",
-          label: "@looi:runtimeMoonshotPlatformGlobal",
-          baseUrl: "https://api.moonshot.ai/v1",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "kimi-k3.1-pro",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-      ],
-    },
-    {
-      brandId: "minimax",
-      label: "MiniMax",
-      shortLabel: "MiniMax",
-      configured: false,
-      channels: [
-        {
-          providerId: "minimax-cn",
-          label: "@looi:runtimeChinaMinimaxicom",
-          baseUrl: "https://api.minimaxi.com/anthropic",
-          protocolLabel: "Anthropic Messages",
-          authTypes: ["api_key"],
-          defaultModelId: "MiniMax-M3.1-Flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "minimax",
-          label: "@looi:runtimeGlobalMinimaxio",
-          baseUrl: "https://api.minimax.io/anthropic",
-          protocolLabel: "Anthropic Messages",
-          authTypes: ["api_key"],
-          defaultModelId: "MiniMax-M3.1-Flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-      ],
-    },
-    {
-      brandId: "xiaomi",
-      label: "@looi:runtimeXiaomiMimo",
-      shortLabel: "@looi:runtimeXiaomi",
-      configured: false,
-      channels: [
-        {
-          providerId: "xiaomi",
-          label: "@looi:runtimePayasyougoApi",
-          baseUrl: "https://api.xiaomimimo.com/v1",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "mimo-v2.6-flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "xiaomi-token-plan-cn",
-          label: "@looi:runtimeTokenPlanChina",
-          baseUrl: "https://token-plan-cn.xiaomimimo.com/v1",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "mimo-v2.6-flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "xiaomi-token-plan-sgp",
-          label: "@looi:runtimeTokenPlanSingapore",
-          baseUrl: "https://token-plan-sgp.xiaomimimo.com/v1",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "mimo-v2.6-flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "xiaomi-token-plan-ams",
-          label: "@looi:runtimeTokenPlanEurope",
-          baseUrl: "https://token-plan-ams.xiaomimimo.com/v1",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "mimo-v2.6-flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-      ],
-    },
-    {
-      brandId: "zai",
-      label: "@looi:runtimeZhipuZai",
-      shortLabel: "@looi:runtimeZhipu",
-      configured: false,
-      channels: [
-        {
-          providerId: "zai-cn",
-          label: "@looi:runtimeStandardApiChinaBigmodel",
-          baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "glm-5.3-flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "zai-intl",
-          label: "@looi:runtimeStandardApiGlobalZai",
-          baseUrl: "https://api.z.ai/api/paas/v4",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "glm-5.3-flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "zai-coding-cn",
-          label: "@looi:runtimeCodingPlanChina",
-          baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "glm-5.3-flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-        {
-          providerId: "zai",
-          label: "@looi:runtimeCodingPlanGlobal",
-          baseUrl: "https://api.z.ai/api/coding/paas/v4",
-          protocolLabel: "OpenAI Chat Completions",
-          authTypes: ["api_key"],
-          defaultModelId: "glm-5.3-flash",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-      ],
-    },
-    {
-      brandId: "xai",
-      label: "xAI / Grok",
-      shortLabel: "xAI",
-      configured: false,
-      channels: [
-        {
-          providerId: "xai",
-          label: "@looi:runtimeOfficialApiSupergrokSubscription",
-          baseUrl: "https://api.x.ai/v1",
-          protocolLabel: "OpenAI Responses",
-          authTypes: ["oauth", "api_key"],
-          defaultModelId: "grok-4.7",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-      ],
-    },
-    {
-      brandId: "custom",
-      label: "@looi:runtimeCompatibleApi",
-      shortLabel: "@looi:runtimeCompatible",
-      configured: false,
-      channels: [
-        {
-          providerId: "custom",
-          label: "@looi:runtimeCustomCompatibleEndpoint",
-          baseUrl: "",
-          protocolLabel: "@looi:runtimeSelectableProtocol",
-          authTypes: ["api_key"],
-          defaultModelId: "",
-          hasApiKey: false,
-          hasOAuth: false,
-          oauthExpiresAt: null,
-          models: [],
-        },
-      ],
-    },
-  ],
-  active: null,
-  custom: { api: "openai-completions", baseUrl: "", modelId: "" },
-};
-
 /** Orders pending interactions with foreground prompts ahead of scheduled tasks (FIFO within a source). */
 export function orderPendingInteractions(
   items: readonly PendingInteractionItem[],
@@ -533,16 +319,17 @@ export function clearInteractionsBySourceInQueue(
 /** One owner for the surface. Credentials stay in the native vault/runtime. */
 export function createAppStore() {
   const languagePreference = signal<LanguagePreference>("system");
-  const effectiveLocale = () => resolveLocale(languagePreference(), locale());
+  const effectiveLocale = computed(() => resolveLocale(languagePreference(), locale()));
   bindLocale(effectiveLocale);
   const ready = signal(false),
-    busy = signal(false),
+    textTaskRunning = signal(false),
+    activeVoiceTaskCount = signal(0),
+    busy = computed(() => textTaskRunning() || activeVoiceTaskCount() > 0),
     status = signal("@looi:runtimeStandingBy"),
     message = signal(""),
     toast = signal(""),
     wakeGuideDismissed = signal(true);
-  const voiceTaskRunning = signal(false);
-  const foregroundBusy = computed(() => busy() && !voiceTaskRunning());
+  const foregroundBusy = computed(() => textTaskRunning());
   const TOAST_DURATION_MS = 3200;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   const notify = (text: string) => {
@@ -574,6 +361,9 @@ export function createAppStore() {
   let voice: VoiceRuntime | undefined;
   let unsubscribeCascadedModels: (() => void) | undefined;
   let unsubscribeCascadedStage: (() => void) | undefined;
+  let unsubscribeLlmCatalog: (() => void) | undefined;
+  const turnModelOverride = signal<TierModelBinding | null>(null);
+  const requestedPluginCategory = signal<PluginCategory | "all" | null>(null);
   const syncVoiceConfig = (cfg: VoiceConfigurationSnapshot) => {
     voiceProviderId.set(cfg.providerId);
     voiceConfigured.set(cfg.hasKey);
@@ -606,6 +396,7 @@ export function createAppStore() {
     localTtsBusy.set(false);
     localTts?.stop();
   };
+  let voiceMemoryObserver: VoiceMemoryObserver | undefined;
   const stopVoiceSessionMotion = () => {
     if (!alive || !runtime) return;
     void runtime.body
@@ -615,9 +406,49 @@ export function createAppStore() {
       })
       .catch(() => {});
   };
-  const configuration = signal({ baseUrl: "", model: "", hasKey: false });
   const activeSpace = signal<AppSpace>("face");
   const plugins = signal<PluginSnapshot[]>([]);
+  const pluginsCheckingUpdates = signal(false);
+  const pluginsUpdatingAll = signal(false);
+  const appUpdate = signal<AppUpdateSnapshot>({
+    current: {
+      version: "0.2.0",
+      build: 1,
+      hostPluginApiVersion: HOST_PLUGIN_API_VERSION,
+    },
+    status: "idle",
+  });
+  let unsubscribeAppUpdate: (() => void) | undefined;
+  let startupUpdateTimer: ReturnType<typeof setTimeout> | undefined;
+  const availablePluginUpdateCount = computed(
+    () =>
+      plugins().filter(
+        (item) =>
+          item.installed !== false &&
+          !item.manifest?.builtinCore &&
+          item.update?.status === "update_available",
+      ).length,
+  );
+  const hostUpgradeRequiredPluginCount = computed(
+    () =>
+      plugins().filter(
+        (item) =>
+          item.installed !== false &&
+          !item.manifest?.builtinCore &&
+          (item.update?.status === "host_upgrade_required" ||
+            Boolean(item.update?.hostUpgradeTargetVersion)),
+      ).length,
+  );
+  const hasAppUpdateNotice = computed(() => {
+    const s = appUpdate().status;
+    return (
+      s === "available" ||
+      s === "downloading" ||
+      s === "downloaded" ||
+      s === "permission_required" ||
+      s === "installing"
+    );
+  });
   const permissionPrompts = signal<PendingPluginPermission[]>([]);
   const activeStage = signal<{
     pluginId: string;
@@ -646,11 +477,25 @@ export function createAppStore() {
   let unsubscribePlugins: (() => void) | undefined;
   let stopDevelopmentPoll = () => {};
   let previousCatalogError = "";
-  const refreshPluginCatalog = async () => {
+  const SPACE_AUTO_REFRESH_COOLDOWN_MS = 3_000;
+  const lastSpaceAutoRefreshAt: Partial<Record<AppSpace, number>> = {};
+  let spaceRefreshEpoch = 0;
+  const canAutoRefreshSpace = (space: AppSpace): boolean => {
+    const last = lastSpaceAutoRefreshAt[space];
+    return last === undefined || Date.now() - last >= SPACE_AUTO_REFRESH_COOLDOWN_MS;
+  };
+  const markSpaceRefreshed = (space: AppSpace): void => {
+    lastSpaceAutoRefreshAt[space] = Date.now();
+  };
+  const refreshPluginCatalog = async (manual = false) => {
     const opened = runtime;
     if (!opened) return;
+    if (manual) {
+      markSpaceRefreshed("plugins");
+      pluginsCheckingUpdates.set(true);
+    }
     try {
-      await opened.plugins.refreshCatalog();
+      await opened.plugins.refreshCatalog({ manual });
       previousCatalogError = "";
     } catch (error) {
       if (alive && runtime === opened && (activeSpace() === "plugins" || opened.plugins.watchesDevelopmentPackages) && previousCatalogError !== String(error)) {
@@ -660,13 +505,19 @@ export function createAppStore() {
       }
     } finally {
       if (alive && runtime === opened) plugins.set(opened.plugins.snapshots());
+      if (alive && manual) pluginsCheckingUpdates.set(false);
     }
   };
+  const pluginBusyCountById = new Map<string, number>();
   const pluginAction = async <TResult = unknown>(
     id: string,
     run: (host: NativeRuntime) => Promise<TResult>,
+    options?: { readonly allowConcurrent?: boolean },
   ): Promise<TResult | undefined> => {
-    if (!runtime || pluginBusyById()[id] === true) return undefined;
+    if (!runtime) return undefined;
+    if (!options?.allowConcurrent && pluginBusyById()[id] === true) return undefined;
+    const nextCount = (pluginBusyCountById.get(id) ?? 0) + 1;
+    pluginBusyCountById.set(id, nextCount);
     setPluginBusy(id, true);
     setPluginUiError(id, "");
     try {
@@ -694,11 +545,14 @@ export function createAppStore() {
       }
       return undefined;
     } finally {
+      const remaining = Math.max(0, (pluginBusyCountById.get(id) ?? 1) - 1);
+      if (remaining === 0) pluginBusyCountById.delete(id);
+      else pluginBusyCountById.set(id, remaining);
       if (alive) {
         if (runtime) {
           plugins.set(runtime.plugins.snapshots());
         }
-        setPluginBusy(id, false);
+        setPluginBusy(id, remaining > 0);
       }
     }
   };
@@ -713,27 +567,7 @@ export function createAppStore() {
   const llmSnapshot = signal<LlmCatalogSnapshot>(INITIAL_LLM_SNAPSHOT);
   const localizedLlm = computed(() => {
     effectiveLocale();
-    const snapshot = llmSnapshot();
-    return {
-      ...snapshot,
-      brands: snapshot.brands.map((brand) => {
-        const labels = INITIAL_LLM_SNAPSHOT.brands.find((item) => item.brandId === brand.brandId);
-        return {
-          ...brand,
-          label: translateMessage(labels?.label ?? brand.label),
-          shortLabel: translateMessage(labels?.shortLabel ?? brand.shortLabel),
-          channels: brand.channels.map((channel) => {
-            const channelLabels = labels?.channels.find((item) => item.providerId === channel.providerId);
-            return {
-              ...channel,
-              protocolLabel: translateMessage(channelLabels?.protocolLabel ?? channel.protocolLabel),
-              label: translateMessage(channelLabels?.label ?? channel.label),
-              modelsError: translateMessage(channel.modelsError ?? ""),
-            };
-          }),
-        };
-      }),
-    };
+    return localizeLlmSnapshot(llmSnapshot());
   });
   const modelRefreshCounts = signal<Record<string, number>>({});
   const oauthFlow = signal<{
@@ -1014,6 +848,33 @@ export function createAppStore() {
   const bodyActiveCommand = signal<BodyControlAction | null>(null);
   let bodyDriveOperation = 0;
   let bodyConnectionOperation = 0;
+  const tasksSubView = signal<TasksSubView>("checklist");
+  const workItems = signal<WorkItemSummary[]>([]);
+  const selectedWorkItemId = signal<string | undefined>(undefined);
+  const selectedWorkItem = signal<WorkItem | undefined>(undefined);
+  const workItemFilter = signal<WorkItemFilter>("all");
+  const workItemBusy = signal(false);
+  const workItemCreateNonce = signal(0);
+  const refreshWorkItemsState = (preferredId?: string) => {
+    if (!alive || !runtime) return;
+    try {
+      const items = runtime.workItems.list();
+      workItems.set(items);
+      const currentSelected = selectedWorkItemId();
+      const targetId =
+        preferredId && items.some((item) => item.id === preferredId)
+          ? preferredId
+          : currentSelected && items.some((item) => item.id === currentSelected)
+            ? currentSelected
+            : windowSize().width >= 600
+              ? items[0]?.id
+              : undefined;
+      selectedWorkItemId.set(targetId);
+      selectedWorkItem.set(targetId ? runtime.workItems.get(targetId) : undefined);
+    } catch (error) {
+      fail(error);
+    }
+  };
   const tasks = signal<NativeTaskPage>({ total: 0, offset: 0, items: [] });
   const task = signal<NativeTask | undefined>(undefined);
   const shellOutput = signal<{taskId:string;callId:string;command:string;text:string;status:string} | undefined>(undefined);
@@ -1079,6 +940,7 @@ export function createAppStore() {
   const selectedScheduleRuleId = signal<string | null>(null);
   const scheduleRunningRuleId = signal<string | null>(null);
   const scheduleClockTick = signal(Date.now());
+  const memoryDreamEnabled = signal(true);
   const composeRequestNonce = signal(0);
   const driver = new RobotFaceController({
     onStateChange: () => face.set(driver.getState()),
@@ -1092,6 +954,7 @@ export function createAppStore() {
   });
   const face = signal(driver.getState());
   let unsubscribeTaskActivity: (() => void) | undefined;
+  let unsubscribeWorkItems: (() => void) | undefined;
   let unsubscribeScheduleActivity: (() => void) | undefined;
   let unsubscribeScheduleInteractions: (() => void) | undefined;
   let scheduleMinuteTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1161,8 +1024,84 @@ export function createAppStore() {
   };
   const transientDockExpression = signal<"dock_snap" | "undock_float" | null>(null);
   const transientScheduleExpression = signal<"task_verified" | "task_warning" | null>(null);
+  const voiceExpressionOverride = signal<{
+    readonly expression: CanonicalFaceExpression;
+    readonly intent: "explicit" | "autonomous";
+  } | null>(null);
+  const transientInterruptedExpression = signal<"interrupted" | null>(null);
   let dockExpressionTimer: ReturnType<typeof setTimeout> | undefined;
   let scheduleExpressionTimer: ReturnType<typeof setTimeout> | undefined;
+  let voiceExpressionTimer: ReturnType<typeof setTimeout> | undefined;
+  let interruptedExpressionTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearVoiceExpression = (onlyIntent?: "explicit" | "autonomous") => {
+    const current = voiceExpressionOverride();
+    if (onlyIntent && current?.intent !== onlyIntent) return;
+    if (voiceExpressionTimer) {
+      clearTimeout(voiceExpressionTimer);
+      voiceExpressionTimer = undefined;
+    }
+    if (current !== null) {
+      voiceExpressionOverride.set(null);
+    }
+  };
+  const clearInterruptedExpression = () => {
+    if (interruptedExpressionTimer) {
+      clearTimeout(interruptedExpressionTimer);
+      interruptedExpressionTimer = undefined;
+    }
+    if (transientInterruptedExpression() !== null) {
+      transientInterruptedExpression.set(null);
+    }
+  };
+  const applyVoiceExpression = (request: VoiceExpressionRequest): VoiceExpressionResult => {
+    if (!alive || lifecycle() !== "active") {
+      return {
+        applied: false,
+        expression: request.expression,
+        intent: request.intent,
+        durationMs: request.durationMs,
+        reason: "app_not_active",
+      };
+    }
+    const current = voiceExpressionOverride();
+    if (request.intent === "autonomous" && current?.intent === "explicit") {
+      return {
+        applied: false,
+        expression: request.expression,
+        intent: request.intent,
+        durationMs: request.durationMs,
+        reason: "explicit_expression_active",
+      };
+    }
+    if (voiceExpressionTimer) clearTimeout(voiceExpressionTimer);
+    voiceExpressionOverride.set({
+      expression: request.expression,
+      intent: request.intent,
+    });
+    voiceExpressionTimer = setTimeout(() => {
+      voiceExpressionTimer = undefined;
+      if (alive) voiceExpressionOverride.set(null);
+    }, request.durationMs);
+    return {
+      applied: true,
+      expression: request.expression,
+      intent: request.intent,
+      durationMs: request.durationMs,
+    };
+  };
+  const handleVoiceUserSpeechStarted = (interruptedSpeaking: boolean) => {
+    if (!alive) return;
+    // User speaking immediately clears autonomous emotion overlays while keeping explicit requests.
+    clearVoiceExpression("autonomous");
+    if (interruptedSpeaking && lifecycle() === "active") {
+      if (interruptedExpressionTimer) clearTimeout(interruptedExpressionTimer);
+      transientInterruptedExpression.set("interrupted");
+      interruptedExpressionTimer = setTimeout(() => {
+        interruptedExpressionTimer = undefined;
+        if (alive) transientInterruptedExpression.set(null);
+      }, 450);
+    }
+  };
   const clearDockExpression = () => {
     if (dockExpressionTimer) {
       clearTimeout(dockExpressionTimer);
@@ -1320,13 +1259,15 @@ export function createAppStore() {
     stopLocalTtsInternal();
     void stopBodyNow();
     try {
-      if (voiceTaskCoordinator?.hasActiveTask) {
-        await voiceTaskCoordinator.cancel();
-        return;
+      const hadVoiceTasks = Boolean(voiceTaskCoordinator?.hasActiveTask);
+      if (hadVoiceTasks) {
+        await voiceTaskCoordinator?.cancelAll();
       }
-      const stopped = await runtime?.cancelForeground();
-      if (!alive) return;
-      status.set(stopped?.confirmed ? "@looi:runtimeTaskStopped" : "@looi:runtimeStopResultUnverified");
+      if (textTaskRunning() || !hadVoiceTasks) {
+        const stopped = await runtime?.cancelForeground();
+        if (!alive) return;
+        status.set(stopped?.confirmed ? "@looi:runtimeTaskStopped" : "@looi:runtimeStopResultUnverified");
+      }
     } catch (error) {
       if (alive) fail(error);
     }
@@ -1343,23 +1284,33 @@ export function createAppStore() {
     runtime?.plugins.setForegroundActive(active);
     runtime?.setYahooForegroundActive(active);
     void runtime?.schedule.setForegroundActive(active);
-    const conversational = !active
+    const baseConversational = !active
       ? null
       : voiceState().phase === "speaking" || localTtsState().phase === "speaking"
         ? "speaking"
         : voiceState().phase === "listening"
           ? "listening"
           : voiceState().phase === "connecting"
-            ? "curious"
+            ? "wake_spark"
             : foregroundBusy()
               ? "thinking"
               : null;
+    const voiceOverride = active ? voiceExpressionOverride() : null;
+    const explicitVoiceExpression = voiceOverride?.intent === "explicit" ? voiceOverride.expression : null;
+    const autonomousVoiceExpression = voiceOverride?.intent === "autonomous" ? voiceOverride.expression : null;
+    // Keep P1 dock/schedule transients and P2 foreground plugins above conversational face overrides;
+    // within P3 conversational: brief barge-in flash > explicit voice performance > autonomous emotion > phase state.
+    const conversational = active
+      ? (transientInterruptedExpression() ?? explicitVoiceExpression ?? autonomousVoiceExpression ?? baseConversational)
+      : null;
     const dockTransient = active
       ? (transientDockExpression() ?? transientScheduleExpression())
       : null;
     if (!active) {
       clearDockExpression();
       clearScheduleExpression();
+      clearVoiceExpression();
+      clearInterruptedExpression();
       homeLogin?.cancel();
       stopLocalTtsInternal();
       void stopBodyNow();
@@ -1382,6 +1333,7 @@ export function createAppStore() {
       if (enteredForeground && ready() && runtime) {
         refreshSystemPermissions(true);
         void syncNativeScheduleOnForeground(runtime);
+        void runtime.updates.onForegroundResumed().catch(() => {});
       }
     }
   });
@@ -1402,23 +1354,41 @@ export function createAppStore() {
       scheduleMinuteTimer = undefined;
     }
   });
+  let standbyArmed = false;
   effect(() => {
     if (!ready() || !voice) return;
+    const state = voiceState();
     if (lifecycle() !== "active" || homeLoggingIn() || oauthFlow().running) {
       stopLocalTtsInternal();
+      standbyArmed = false;
       voice.stopStandby();
-      if (voice.snapshot().phase !== "idle") voice.stop();
+      if (state.phase !== "idle") voice.stop();
       else voice.stopIdleCue();
-    } else if (activeSpace() !== "face" && activeSpace() !== "voice") {
-      voice.stopStandby();
-      if (voiceState().phase !== "idle" && !voiceState().broadcast) {
+      return;
+    }
+    const space = activeSpace();
+    if (space !== "face" && space !== "voice") {
+      if (state.broadcast) return;
+      if (state.phase === "standby" || state.phase === "permission" || (state.phase === "idle" && standbyArmed)) {
+        standbyArmed = false;
+        voice.stopStandby();
+      } else if (state.phase !== "idle") {
         stopLocalTtsInternal();
+        standbyArmed = false;
         voice.stop();
       }
-    } else if (activeSpace() === "face" && voiceState().purpose === "preview") {
+      return;
+    }
+    if (space === "face" && state.purpose === "preview") {
+      standbyArmed = false;
       voice.endSession();
-    } else if (!isLocalTtsActive() && voiceState().wakeEnabled && voiceState().phase === "idle") {
+    } else if (!isLocalTtsActive() && state.wakeEnabled && state.phase === "idle") {
+      standbyArmed = true;
       void voice.enterStandby();
+      voice.prewarm();
+    } else if (state.phase === "idle" || state.phase === "standby") {
+      if (state.phase === "standby") standbyArmed = true;
+      voice.prewarm();
     }
   });
   effect(() => {
@@ -1516,7 +1486,11 @@ export function createAppStore() {
       } catch (error) {
         xiaomiVideoLogin.update(state => ({ ...state, error: String(error) }));
       }
-      const opened = await openRuntime(new NodeCompat(), vault, { connect, preparePluginUi });
+      const opened = await openRuntime(new NodeCompat(), vault, {
+        connect,
+        preparePluginUi,
+        platform: platform.os,
+      });
       if (!alive) {
         await opened.close();
         return;
@@ -1547,6 +1521,40 @@ export function createAppStore() {
         hostCalendarBridge = calHost;
         opened.plugins.attachNativeSystemCalendarHost(calHost);
       } catch {}
+      try {
+        const updateHost = new AppUpdateHost();
+        opened.updates.attachNativeInstaller({
+          appInfo: () => {
+            const raw = updateHost.appInfo();
+            if (!raw) return null;
+            try {
+              const parsed = JSON.parse(raw) as { version?: string; build?: number };
+              if (typeof parsed.version === "string" && parsed.version.trim()) {
+                return {
+                  version: parsed.version.trim(),
+                  build: typeof parsed.build === "number" && parsed.build >= 1 ? parsed.build : 1,
+                };
+              }
+            } catch {
+              return null;
+            }
+            return null;
+          },
+          canRequestPackageInstalls: () => {
+            const state = updateHost.canRequestPackageInstalls();
+            return state === "granted" || state === "denied" ? state : "unavailable";
+          },
+          openInstallPermissionSettings: () => updateHost.openInstallPermissionSettings(),
+          installApk: async (virtualPath) => {
+            const raw = await updateHost.installApk(virtualPath);
+            return JSON.parse(raw) as { status: "launched" | "permission_required" };
+          },
+        });
+      } catch {}
+      appUpdate.set(opened.updates.snapshot());
+      unsubscribeAppUpdate = opened.updates.subscribe((snap) => {
+        if (alive) appUpdate.set(snap);
+      });
       opened.plugins.setForegroundActive(lifecycle() === "active");
       plugins.set(opened.plugins.snapshots());
       if (opened.plugins.watchesDevelopmentPackages) {
@@ -1600,6 +1608,16 @@ export function createAppStore() {
         }
       });
       unsubscribeTaskActivity = opened.agent.history.subscribe(refreshTaskActivity);
+      unsubscribeWorkItems = opened.workItems.subscribe((event) => {
+        if (!alive) return;
+        const preferred =
+          event.kind === "created"
+            ? event.workItemId
+            : event.kind === "deleted" && selectedWorkItemId() === event.workItemId
+              ? undefined
+              : selectedWorkItemId();
+        refreshWorkItemsState(preferred);
+      });
       for (const pending of opened.schedule.pendingInteractions()) {
         enqueueInteraction({
           ...pending.interaction,
@@ -1651,7 +1669,7 @@ export function createAppStore() {
         const contextNote = `[Scheduled Task: ${ruleTitle}] ${clippedSummary}`;
         const importance = run.importance ?? "silent";
         if (importance === "silent") {
-          voice?.setContextNote(contextNote, false);
+          voice?.setContextNote(contextNote, true);
           return;
         }
         const quietNow = Boolean(event.isQuietHours || opened.schedule.isQuietHoursNow());
@@ -1660,7 +1678,7 @@ export function createAppStore() {
           summary: clippedSummary,
         });
         if (quietNow) {
-          voice?.setContextNote(contextNote, false);
+          voice?.setContextNote(contextNote, true);
           if (lifecycle() === "active") {
             notify(toastText);
           }
@@ -1760,19 +1778,21 @@ export function createAppStore() {
       syncBodyStatus(opened.body.status(), { suppressFeedback: true });
       voiceTaskCoordinator = new VoiceTaskCoordinator({
         defaultLanguage: effectiveLocale,
-        isExternalBusy: () => busy(),
+        maxConcurrentTasks: 3,
+        maxQueuedTasks: 3,
         sendRunningTaskMessage: (taskId, message, behavior) => {
           if (!runtime) throw new Error("@looi:runtimeRuntimeUnavailable");
           return runtime.agent.sendMessage(taskId, message, behavior, action());
         },
         runTask: async (prompt, hooks, traceContext) => {
-          if (!alive || !runtime || busy() || !prompt.trim()) {
+          if (!alive || !runtime || !prompt.trim()) {
             throw new Error("@looi:runtimeATaskIsRunningTryAgainLater");
           }
           api.dismissWakeGuide();
-          voiceTaskRunning.set(true);
-          busy.set(true);
-          shellOutput.set(undefined);
+          activeVoiceTaskCount.update((count) => count + 1);
+          if (activeVoiceTaskCount() === 1 && !textTaskRunning()) {
+            shellOutput.set(undefined);
+          }
           let activeVoiceTaskId: string | undefined;
           try {
             const result = await runtime.agent.run(
@@ -1802,19 +1822,24 @@ export function createAppStore() {
             return { answer: result.answer, taskId: result.taskId };
           } finally {
             if (alive) {
-              busy.set(false);
-              voiceTaskRunning.set(false);
+              activeVoiceTaskCount.update((count) => Math.max(0, count - 1));
               if (activeVoiceTaskId) clearInteractionsForTask(activeVoiceTaskId);
-              else clearInteractionsBySource("foreground");
+              else if (activeVoiceTaskCount() === 0 && !textTaskRunning()) {
+                clearInteractionsBySource("foreground");
+              }
               syncBodyStatus(runtime.body.status());
             }
           }
         },
-        cancelRunningTask: async () => {
-          clearInteractionsBySource("foreground");
-          void stopBodyNow();
+        cancelRunningTask: async (taskId) => {
+          if (taskId) {
+            clearInteractionsForTask(taskId);
+          } else {
+            clearInteractionsBySource("foreground");
+            void stopBodyNow();
+          }
           try {
-            const stopped = await runtime?.cancelForeground();
+            const stopped = await runtime?.cancelForeground(taskId);
             if (alive) {
               status.set(
                 stopped?.confirmed
@@ -1851,6 +1876,19 @@ export function createAppStore() {
         },
         onContextNote: (note) => {
           if (alive) voice?.setContextNote(note);
+        },
+        onTasksChanged: () => {
+          if (alive) voice?.refreshAmbientContext(true);
+        },
+      });
+      voiceMemoryObserver = new VoiceMemoryObserver({
+        stateDirectory: opened.memoryStateDirectory,
+        completeSmallLlm: (req) => opened.completeSidecarSmallLlm(req),
+        onMemoryUpdated: () => {
+          if (alive) voice?.refreshAmbientContext(true);
+        },
+        onError: (err) => {
+          console.warn("Voice sidecar memory extraction failed", err);
         },
       });
       const sharedVoiceAudio = new VoiceAudio();
@@ -1892,8 +1930,26 @@ export function createAppStore() {
         yahooStream: () => runtime?.voiceYahooStream(),
         localTts: () => localTts?.asCascadedTtsPort(),
         isQuietHoursNow: () => Boolean(runtime?.schedule.isQuietHoursNow()),
+        idleSleepMs: 25_000,
+        ambientContext: () =>
+          runtime ? runtime.voiceAmbientContext(voiceTaskCoordinator?.recentTasks()) : "",
+        setExpression: (request) => applyVoiceExpression(request),
+        expressionResolver: {
+          resolveWithDecision: (input) => opened.decideVoiceExpressionWithJev(input),
+          resolveWithSmallLlm: (input) => opened.completeSidecarSmallLlm(input),
+        },
+        onUserSpeechStarted: ({ interruptedSpeaking }) =>
+          handleVoiceUserSpeechStarted(interruptedSpeaking),
+        onConversationUpdated: (conversationId, messages) => {
+          voiceMemoryObserver?.observe(conversationId, messages);
+        },
         onConversationActivity: () => opened.agent.touchVoiceConversation(),
-        onSessionEnd: stopVoiceSessionMotion,
+        onSessionEnd: () => {
+          clearVoiceExpression();
+          clearInterruptedExpression();
+          void voiceMemoryObserver?.flush();
+          stopVoiceSessionMotion();
+        },
         initialPluginContext: () => opened.plugins.ambientVoiceContext(),
         pluginVoiceTools: () => opened.plugins.voiceTools(),
         evaluateVoiceToolCall: (call) => opened.plugins.evaluateVoiceToolCall(call),
@@ -1972,7 +2028,7 @@ export function createAppStore() {
         }));
       }
       opened.plugins.setAiBridge({
-        prepareBroadcast: async (pluginId) => { if (alive) await voice?.prepareBroadcast(pluginId); },
+        prepareBroadcast: async (pluginId, options) => (alive && voice ? voice.prepareBroadcast(pluginId, options) : false),
         releaseBroadcast: (pluginId) => voice?.releaseBroadcast(pluginId),
         speak: ({
           pluginId,
@@ -2036,9 +2092,27 @@ export function createAppStore() {
       unsubscribeCascadedStage = voice.subscribeCascadedStageState((next) => {
         if (alive) cascadedStage.set(next);
       });
-      configuration.set(opened.agent.models.configuration());
       decisionSettings.set(opened.decision.snapshot());
-      llmSnapshot.set(opened.agent.models.snapshot());
+      const syncLlmCatalog = (snap: LlmCatalogSnapshot) => {
+        if (!alive) return;
+        llmSnapshot.set(snap);
+        for (const brand of snap.brands) {
+          for (const channel of brand.channels) {
+            if (
+              channel.onlineModelListOnly &&
+              (channel.hasApiKey || channel.hasOAuth) &&
+              !channel.modelsFetched &&
+              !channel.modelsError &&
+              !api.isProviderModelsRefreshing(channel.providerId)
+            ) {
+              void api.refreshProviderModels(channel.providerId);
+            }
+          }
+        }
+      };
+      syncLlmCatalog(opened.agent.models.snapshot());
+      unsubscribeLlmCatalog = opened.agent.models.subscribeCatalog(syncLlmCatalog);
+      memoryDreamEnabled.set(opened.agent.memoryDreamSettings().enabled);
       homeLogin = new MiotLoginFlow({
         runtime: opened.home,
         browser: () => {
@@ -2070,8 +2144,20 @@ export function createAppStore() {
         });
       }
       ready.set(true);
+      refreshWorkItemsState();
       if (activeSpace() === "tasks") refreshTaskActivity(true);
       status.set("@looi:runtimeStandingBy");
+      startupUpdateTimer = setTimeout(() => {
+        if (!alive || runtime !== opened) return;
+        void opened
+          .checkAllUpdates({ manual: false })
+          .then(({ app }) => {
+            if (!alive || runtime !== opened) return;
+            appUpdate.set(app);
+            plugins.set(opened.plugins.snapshots());
+          })
+          .catch(() => {});
+      }, 1500);
     } catch (error) {
       if (alive) {
         homeLoading.set(false);
@@ -2083,17 +2169,24 @@ export function createAppStore() {
   cleanup(() => {
     alive = false;
     unsubscribeTaskActivity?.();
+    unsubscribeWorkItems?.();
     unsubscribeScheduleActivity?.();
     unsubscribeScheduleInteractions?.();
     stopDevelopmentPoll();
     unsubscribePlugins?.();
+    unsubscribeAppUpdate?.();
+    if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
     unsubscribeCascadedModels?.();
     unsubscribeCascadedStage?.();
+    unsubscribeLlmCatalog?.();
     if (toastTimer) clearTimeout(toastTimer);
     if (dockExpressionTimer) clearTimeout(dockExpressionTimer);
     if (scheduleExpressionTimer) clearTimeout(scheduleExpressionTimer);
+    if (voiceExpressionTimer) clearTimeout(voiceExpressionTimer);
+    if (interruptedExpressionTimer) clearTimeout(interruptedExpressionTimer);
     if (scheduleMinuteTimer) clearTimeout(scheduleMinuteTimer);
     voiceTaskCoordinator?.markExternallyCancelled();
+    voiceMemoryObserver?.close();
     homeLogin?.cancel();
     runtime?.agent.models.cancelOAuth();
     runtime?.plugins.attachFaceController(undefined);
@@ -2191,10 +2284,110 @@ export function createAppStore() {
     },
     refreshPlugin: (id: string) => pluginAction(id, host => host.plugins.refresh(id)),
     configurePlugin: (id: string, values: Record<string, string>) => pluginAction(id, host => host.plugins.configure(id, plugins().find(item => item.id === id)?.enabled ?? true, values, action())),
-    changePluginPackage: (id: string, operation: "install" | "uninstall") => pluginAction(id, host => host.plugins.changePackage(id, operation, action())),
+    changePluginPackage: (id: string, operation: "install" | "update" | "uninstall") => pluginAction(id, host => host.plugins.changePackage(id, operation, action())),
+    appUpdate: () => appUpdate(),
+    pluginsCheckingUpdates: () => pluginsCheckingUpdates(),
+    pluginsUpdatingAll: () => pluginsUpdatingAll(),
+    availablePluginUpdateCount: () => availablePluginUpdateCount(),
+    hostUpgradeRequiredPluginCount: () => hostUpgradeRequiredPluginCount(),
+    hasAppUpdateNotice: () => hasAppUpdateNotice(),
+    reportExternalError: (msg: string) => notify(msg),
+    async checkAppUpdate() {
+      if (!runtime) return;
+      const snap = await runtime.updates.checkForUpdate({ manual: true });
+      if (alive) appUpdate.set(snap);
+    },
+    skipAppUpdate(version: string) {
+      if (!runtime) return;
+      appUpdate.set(runtime.updates.skipVersion(version));
+    },
+    unskipAppUpdate() {
+      if (!runtime) return;
+      appUpdate.set(runtime.updates.unskipVersion());
+    },
+    async downloadAndInstallAppUpdate() {
+      if (!runtime) return;
+      const downloaded = await runtime.updates.downloadApk();
+      if (alive) appUpdate.set(downloaded);
+      if (alive && downloaded.status === "downloaded") {
+        const installed = await runtime.updates.installDownloadedApk();
+        if (alive) appUpdate.set(installed);
+      }
+    },
+    cancelAppUpdateDownload() {
+      runtime?.updates.cancelDownload();
+    },
+    async installDownloadedAppUpdate() {
+      if (!runtime) return;
+      const snap = await runtime.updates.installDownloadedApk();
+      if (alive) appUpdate.set(snap);
+    },
+    async openAppInstallPermissionSettings() {
+      if (!runtime) return;
+      await runtime.updates.openInstallPermissionSettings();
+    },
+    async openAppReleasePage() {
+      const targetUrl = appUpdate().latest?.htmlUrl;
+      if (!targetUrl) return;
+      try {
+        const { opened } = await openUrl(targetUrl);
+        if (!opened && alive) notify(`openUrl ${targetUrl}: ${t("linkNoHandler")}`);
+      } catch (error) {
+        if (alive) notify(error instanceof Error ? error.message : String(error));
+      }
+    },
+    async checkPluginUpdates() {
+      await refreshPluginCatalog(true);
+    },
+    async updatePlugin(id: string) {
+      const targetName = plugins().find((item) => item.id === id)?.manifest?.name?.[effectiveLocale()] ?? id;
+      const result = await pluginAction(id, async (host) => {
+        await host.plugins.changePackage(id, "update", action());
+        return true;
+      });
+      if (result && alive) {
+        notify(t("pluginUpdatedToast", { name: targetName }));
+      }
+    },
+    async updateAllPlugins() {
+      if (!runtime || pluginsUpdatingAll()) return;
+      pluginsUpdatingAll.set(true);
+      try {
+        const result = await runtime.plugins.updateAllPackages(action());
+        if (!alive) return;
+        plugins.set(runtime.plugins.snapshots());
+        if (result.failed.length > 0) {
+          const first = result.failed[0]!;
+          setPluginUiError(
+            first.pluginId,
+            `[stage=${first.failure.stage}${first.failure.code !== undefined ? ` code=${first.failure.code}` : ""}] ${first.failure.reason}`,
+          );
+          notify(
+            t("pluginBatchUpdatePartialToast", {
+              updated: result.updated.length,
+              failed: result.failed.length,
+            }),
+          );
+        } else if (result.updated.length > 0) {
+          notify(t("pluginBatchUpdatedToast", { count: result.updated.length }));
+        }
+      } catch (error) {
+        if (alive) fail(error);
+      } finally {
+        if (alive) pluginsUpdatingAll.set(false);
+      }
+    },
+    openAppUpdateFromPlugins() {
+      inspectedPluginId.set(null);
+      api.openSpace("settings");
+    },
     setPluginEnabled: (id: string, enabled: boolean) => pluginAction(id, host => host.plugins.setEnabled(id, enabled, action())),
     sendPluginCommand: <TCommand = unknown, TResult = unknown>(id: string, command: TCommand) =>
-      pluginAction<TResult>(id, host => host.plugins.sendCommand<TCommand, TResult>(id, command, action())),
+      pluginAction<TResult>(
+        id,
+        host => host.plugins.sendCommand<TCommand, TResult>(id, command, action()),
+        { allowConcurrent: true },
+      ),
     beginPluginLogin: (id: string) => pluginAction(id, host => host.plugins.beginLogin(id, action())),
     cancelPluginLogin: (id: string) => pluginAction(id, host => host.plugins.cancelLogin(id)),
     logoutPlugin: (id: string) => pluginAction(id, host => host.plugins.logout(id, action())),
@@ -2289,18 +2482,49 @@ export function createAppStore() {
       }
       if (space !== "home" && homeSubView() === "video_login") api.cancelXiaomiVideoLogin();
       activeSpace.set(space);
-      if (space === "plugins") void refreshPluginCatalog();
-      if (space === "tasks" && ready()) {
-        api.refreshTasks(tasks().offset);
-      }
-      if (space === "schedules" && ready()) {
-        void api.refreshSchedules();
-      }
-      if (space === "settings") {
-        refreshSystemPermissions(false);
+      const epoch = ++spaceRefreshEpoch;
+      if (
+        space === "plugins" ||
+        space === "tasks" ||
+        space === "schedules" ||
+        space === "settings"
+      ) {
+        queueMicrotask(() => {
+          if (!alive || epoch !== spaceRefreshEpoch || activeSpace() !== space) return;
+          if (!canAutoRefreshSpace(space)) return;
+          if (space === "plugins") {
+            if (!runtime) return;
+            markSpaceRefreshed("plugins");
+            void refreshPluginCatalog();
+          } else if (space === "tasks") {
+            if (!ready()) return;
+            markSpaceRefreshed("tasks");
+            refreshWorkItemsState();
+            api.refreshTasks(tasks().offset);
+          } else if (space === "schedules") {
+            if (!ready()) return;
+            markSpaceRefreshed("schedules");
+            void api.refreshSchedules();
+          } else if (space === "settings") {
+            markSpaceRefreshed("settings");
+            refreshSystemPermissions(false);
+          }
+        });
       }
     },
+    requestedPluginCategory: () => requestedPluginCategory(),
+    consumeRequestedPluginCategory(): PluginCategory | "all" | null {
+      const next = requestedPluginCategory();
+      if (next !== null) requestedPluginCategory.set(null);
+      return next;
+    },
+    openPluginsCategory(category: PluginCategory | "all") {
+      requestedPluginCategory.set(category);
+      inspectedPluginId.set(null);
+      api.openSpace("plugins");
+    },
     backToFace() {
+      ++spaceRefreshEpoch;
       if (oauthFlow().running) {
         api.cancelProviderOAuth();
       }
@@ -2362,7 +2586,10 @@ export function createAppStore() {
     appearance: () => colorScheme(),
     appearanceMode: () => appearancePreference(),
     systemPermissions: () => systemPermissions(),
-    refreshSystemPermissions: () => refreshSystemPermissions(false),
+    refreshSystemPermissions: () => {
+      markSpaceRefreshed("settings");
+      return refreshSystemPermissions(false);
+    },
     async openSystemAppSettings() {
       if (!hostCalendarBridge) return false;
       return await hostCalendarBridge.openSettings();
@@ -2392,6 +2619,19 @@ export function createAppStore() {
         if (alive) fail(error);
       });
     },
+    memoryDreamEnabled: () => memoryDreamEnabled(),
+    setMemoryDreamEnabled(enabled: boolean) {
+      if (!runtime) {
+        fail(new Error("@looi:runtimeLocalStorageIsNotReady"));
+        return;
+      }
+      try {
+        const updated = runtime.agent.setMemoryDreamEnabled(enabled, action());
+        memoryDreamEnabled.set(updated.enabled);
+      } catch (error) {
+        fail(error);
+      }
+    },
     setAppearance(mode: AppearancePreference) {
       appearancePreferenceTouched = true;
       setColorScheme(mode);
@@ -2405,6 +2645,113 @@ export function createAppStore() {
       if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
       decisionSettings.set(runtime.decision.save(input));
       notify("@looi:runtimeModelSettingsSavedAndApplied");
+    },
+    async configureOpenAiProApiServices(input: {
+      apiKey: string;
+      enableVoice: boolean;
+      enableDecision: boolean;
+    }): Promise<
+      | { ok: true; enabledVoice: boolean; enabledDecision: boolean }
+      | { ok: false; failure: OpenAiKeyVerificationFailure }
+    > {
+      if (!runtime) {
+        return {
+          ok: false,
+          failure: {
+            stage: "openai.key.validate",
+            code: "ERR_RUNTIME_NOT_READY",
+            reason: "@looi:runtimeLocalStorageIsNotReady",
+          },
+        };
+      }
+      if (!input.enableVoice && !input.enableDecision) {
+        return {
+          ok: false,
+          failure: {
+            stage: "openai.key.validate",
+            code: "ERR_NO_TARGET_SELECTED",
+            reason: "@looi:openAiGuideSelectAtLeastOne",
+          },
+        };
+      }
+      if (input.enableVoice && !voice) {
+        return {
+          ok: false,
+          failure: {
+            stage: "openai.key.validate",
+            code: "ERR_VOICE_NOT_READY",
+            reason: "@looi:runtimeVoiceIsNotReady",
+          },
+        };
+      }
+      const trimmedKey = input.apiKey.trim();
+      const verified = await verifyOpenAiApiKey(trimmedKey);
+      if (!verified.ok) return verified;
+
+      // Never overwrite vault("model").credentials.openai so Step 1's ChatGPT OAuth stays intact.
+      const persistenceFailure = (
+        stage: "openai.key.save_voice" | "openai.key.save_decision",
+        fallbackCode: string,
+        error: unknown,
+      ): { ok: false; failure: OpenAiKeyVerificationFailure } => {
+        const record = error && typeof error === "object" ? (error as { code?: unknown; cause?: unknown }) : undefined;
+        const causeCode =
+          record?.cause && typeof record.cause === "object"
+            ? (record.cause as { code?: unknown }).code
+            : undefined;
+        const rawCode = causeCode ?? record?.code;
+        const code =
+          typeof rawCode === "string" || typeof rawCode === "number"
+            ? rawCode
+            : fallbackCode;
+        const rawReason = error instanceof Error ? error.message : String(error);
+        return {
+          ok: false,
+          failure: {
+            stage,
+            code,
+            reason: redactSecret(rawReason, trimmedKey),
+          },
+        };
+      };
+
+      if (input.enableVoice && voice) {
+        try {
+          voice.selectProvider("openai");
+          voice.configure(trimmedKey);
+          syncVoiceConfig(voice.configuration());
+          voiceState.set(voice.snapshot());
+        } catch (error) {
+          return persistenceFailure("openai.key.save_voice", "ERR_VOICE_SAVE", error);
+        }
+      }
+      if (input.enableDecision) {
+        try {
+          decisionSettings.set(
+            runtime.decision.save({
+              provider: "openai",
+              protocol: "openai",
+              endpoint: decisionProviders.openai.endpoint,
+              model: decisionProviders.openai.model,
+              apiKey: trimmedKey,
+            }),
+          );
+        } catch (error) {
+          return persistenceFailure("openai.key.save_decision", "ERR_DECISION_SAVE", error);
+        }
+      }
+      notify(
+        input.enableVoice && input.enableDecision
+          ? "@looi:openAiGuideServicesEnabledToast"
+          : input.enableVoice
+            ? "@looi:openAiGuideVoiceEnabledToast"
+            : "@looi:openAiGuideDecisionEnabledToast",
+      );
+      return {
+        ok: true,
+        enabledVoice: input.enableVoice,
+        enabledDecision: input.enableDecision,
+      };
     },
     llm: () => localizedLlm(),
     oauth: () => ({ ...oauthFlow(), instructions: translateMessage(oauthFlow().instructions), error: translateMessage(oauthFlow().error) }),
@@ -2426,6 +2773,7 @@ export function createAppStore() {
       if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
       const snap = await runtime.agent.models.saveApiKey(input, action());
       llmSnapshot.set(snap);
+      decisionSettings.set(runtime.decision.snapshot());
       const refreshedVoice = voice?.refreshCredentials(canAutoStandby(), input.providerId);
       if (refreshedVoice) syncVoiceConfig(refreshedVoice);
       else {
@@ -2436,7 +2784,6 @@ export function createAppStore() {
       if (input.providerId !== "custom") {
         await api.refreshProviderModels(input.providerId);
       }
-      configuration.set(runtime.agent.models.configuration());
       status.set("@looi:runtimeStandingBy");
       notify("@looi:runtimeModelSettingsSavedAndApplied");
     },
@@ -2452,8 +2799,50 @@ export function createAppStore() {
           action(),
         );
         llmSnapshot.set(snap);
-        configuration.set(runtime.agent.models.configuration());
         notify(uiMessage("switchedModel", { model: modelId }));
+      } catch (error) {
+        fail(error);
+      }
+    },
+    turnModelOverride: () => turnModelOverride(),
+    setTurnModelOverride(binding: TierModelBinding | null) {
+      turnModelOverride.set(binding);
+    },
+    affectedTiersForPlugin(pluginId: string): AgentModelTier[] {
+      if (!runtime) return [];
+      return runtime.agent.models.getAffectedTiersForPlugin(pluginId).affectedTiers;
+    },
+    async setTierModel(tier: AgentModelTier, binding: TierModelBinding) {
+      try {
+        if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
+        const snap = await runtime.agent.models.setTierModel(
+          { tier, binding },
+          action(),
+        );
+        llmSnapshot.set(snap);
+        notify(t("tierBindingSaved", { tier: t(tier === "main" ? "tierMainTitle" : tier === "subagent" ? "tierSubagentTitle" : "tierSmallTitle") }));
+      } catch (error) {
+        fail(error);
+      }
+    },
+    async clearTierModel(tier: AgentModelTier) {
+      try {
+        if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
+        const snap = await runtime.agent.models.clearTierModel(tier, action());
+        llmSnapshot.set(snap);
+        notify(t("tierBindingCleared", { tier: t(tier === "main" ? "tierMainTitle" : tier === "subagent" ? "tierSubagentTitle" : "tierSmallTitle") }));
+      } catch (error) {
+        fail(error);
+      }
+    },
+    async setTierFallbackPolicy(tier: AgentModelTier, policy?: TierFallbackPolicy) {
+      try {
+        if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
+        const snap = await runtime.agent.models.setTierFallbackPolicy(
+          { tier, policy },
+          action(),
+        );
+        llmSnapshot.set(snap);
       } catch (error) {
         fail(error);
       }
@@ -2466,6 +2855,7 @@ export function createAppStore() {
           action(),
         );
         llmSnapshot.set(snap);
+        decisionSettings.set(runtime.decision.snapshot());
         const refreshedVoice = voice?.refreshCredentials(canAutoStandby(), providerId);
         if (refreshedVoice) syncVoiceConfig(refreshedVoice);
         else {
@@ -2473,7 +2863,6 @@ export function createAppStore() {
           voiceConfiguredProviders.set({});
           voiceKeyHint.set("");
         }
-        configuration.set(runtime.agent.models.configuration());
         notify("@looi:runtimeProviderCredentialsRemoved");
       } catch (error) {
         fail(error);
@@ -2546,7 +2935,6 @@ export function createAppStore() {
         );
         if (!alive || attempt !== oauthAttempt) return;
         llmSnapshot.set(snap);
-        configuration.set(runtime.agent.models.configuration());
         oauthFlow.set({
           running: false,
           providerId: "",
@@ -2635,6 +3023,10 @@ export function createAppStore() {
     cascadedConfig: () => cascadedConfig(),
     cascadedModels: () => cascadedModels(),
     cascadedStage: () => cascadedStage(),
+    async releaseCascadedModelMemory() {
+      if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
+      await voice.releaseCascadedModelMemory();
+    },
     updateCascadedConfig(patch: Partial<CascadedVoiceConfig>) {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
       syncVoiceConfig(voice.setCascadedConfig(patch));
@@ -2703,6 +3095,7 @@ export function createAppStore() {
     },
     async retryVoiceWake() {
       stopLocalTtsInternal();
+      if (voice) standbyArmed = true;
       await voice?.enterStandby();
     },
     async restartVoiceSession() {
@@ -2852,7 +3245,6 @@ export function createAppStore() {
               : status()),
     message: () => translateMessage(message()),
     face: () => face(),
-    configuration: () => configuration(),
     homeConfiguration: () => homeConfiguration(),
     homeConnection: () => homeConnection(),
     homeDevices: () => homeDevices(),
@@ -3595,11 +3987,271 @@ export function createAppStore() {
     closeTask() {
       task.set(undefined);
     },
+    async copyTaskTrace(taskId: string): Promise<TraceExportUiFeedback> {
+      if (!runtime) {
+        return {
+          kind: "error",
+          title: t("traceExportFailedTitle"),
+          detail: "[stage=trace.export.clipboard code=ERR_RUNTIME_UNAVAILABLE] Runtime is not ready",
+        };
+      }
+      const prepared = runtime.traceExport.prepareClipboardExport(taskId);
+      if (!prepared.ok) {
+        if (prepared.code === "ERR_TRACE_CLIPBOARD_TOO_LARGE") {
+          const feedback: TraceExportUiFeedback = {
+            kind: "warning",
+            title: t("traceCopyTooLargeTitle"),
+            detail: t("traceCopyTooLargeDetail", {
+              size: formatTraceBytes(prepared.byteLength ?? 0),
+              limit: formatTraceBytes(prepared.maxBytes ?? 0),
+            }),
+          };
+          notify(feedback.title);
+          return feedback;
+        }
+        const feedback: TraceExportUiFeedback = {
+          kind: "error",
+          title: t("traceExportFailedTitle"),
+          detail: `[stage=${prepared.stage} code=${prepared.code}] ${prepared.reason}`,
+        };
+        notify(feedback.title);
+        return feedback;
+      }
+      try {
+        const writeStatus = await Clipboard.writeText(prepared.json);
+        if (writeStatus === "failed") {
+          const feedback: TraceExportUiFeedback = {
+            kind: "error",
+            title: t("traceExportFailedTitle"),
+            detail: `[stage=trace.export.clipboard code=ERR_CLIPBOARD_WRITE] ${t("clipboardWriteRejected")}`,
+          };
+          notify(feedback.title);
+          return feedback;
+        }
+        const feedback: TraceExportUiFeedback = {
+          kind: "success",
+          title: t(writeStatus === "written" ? "traceCopiedTitle" : "clipboardWriteRequested"),
+          detail: t("traceExportSummaryDetail", {
+            size: formatTraceBytes(prepared.byteLength),
+            spans: prepared.bundle.observations.length,
+          }),
+        };
+        notify(feedback.title);
+        return feedback;
+      } catch (error) {
+        const feedback: TraceExportUiFeedback = {
+          kind: "error",
+          title: t("traceExportFailedTitle"),
+          detail: `[stage=trace.export.clipboard code=ERR_CLIPBOARD_WRITE] ${nativeErrorReason(error)}`,
+        };
+        notify(feedback.title);
+        return feedback;
+      }
+    },
+    async exportTaskTraceFile(taskId: string): Promise<TraceExportUiFeedback> {
+      if (!runtime) {
+        return {
+          kind: "error",
+          title: t("traceExportFailedTitle"),
+          detail: "[stage=trace.export.write code=ERR_RUNTIME_UNAVAILABLE] Runtime is not ready",
+        };
+      }
+      const written = runtime.traceExport.writeWorkspaceExport(taskId);
+      if (!written.ok) {
+        const feedback: TraceExportUiFeedback = {
+          kind: "error",
+          title: t("traceExportFailedTitle"),
+          detail: `[stage=${written.stage} code=${written.code}] ${written.reason}`,
+        };
+        notify(feedback.title);
+        return feedback;
+      }
+      const feedback: TraceExportUiFeedback = {
+        kind: "success",
+        title: t("traceExportedFileTitle"),
+        detail: t("traceExportFileDetail", {
+          path: written.absolutePath,
+          size: formatTraceBytes(written.byteLength),
+          spans: written.observationsCount,
+        }),
+      };
+      notify(feedback.title);
+      return feedback;
+    },
+    tasksSubView: () => tasksSubView(),
+    setTasksSubView(view: TasksSubView) {
+      tasksSubView.set(view);
+      if (view === "sessions" && ready()) {
+        api.refreshTasks(tasks().offset);
+      }
+    },
+    workItems: () => workItems(),
+    selectedWorkItem: () => selectedWorkItem(),
+    workItemFilter: () => workItemFilter(),
+    setWorkItemFilter(filter: WorkItemFilter) {
+      workItemFilter.set(filter);
+    },
+    workItemBusy: () => workItemBusy(),
+    workItemCreateNonce: () => workItemCreateNonce(),
+    triggerCreateWorkItem() {
+      workItemCreateNonce.update((n) => n + 1);
+    },
+    refreshWorkItems() {
+      refreshWorkItemsState();
+    },
+    selectWorkItem(id: string | undefined) {
+      if (!runtime || !id) {
+        selectedWorkItemId.set(undefined);
+        selectedWorkItem.set(undefined);
+        return;
+      }
+      try {
+        selectedWorkItemId.set(id);
+        selectedWorkItem.set(runtime.workItems.get(id));
+      } catch (error) {
+        fail(error);
+      }
+    },
+    createWorkItem(input: CreateWorkItemInput) {
+      if (!runtime) return undefined;
+      try {
+        const created = runtime.workItems.create(input, action());
+        const currentFilter = workItemFilter();
+        if (
+          (currentFilter === "done" && created.state !== "done" && created.state !== "cancelled") ||
+          (currentFilter === "needs_user" && created.state !== "needs_user") ||
+          (currentFilter === "active" && (created.state === "done" || created.state === "cancelled"))
+        ) {
+          workItemFilter.set("all");
+        }
+        refreshWorkItemsState(created.id);
+        return created;
+      } catch (error) {
+        fail(error);
+        return undefined;
+      }
+    },
+    updateWorkItem(id: string, patch: UpdateWorkItemInput) {
+      if (!runtime) return undefined;
+      try {
+        const updated = runtime.workItems.update(id, patch, action());
+        refreshWorkItemsState(id);
+        return updated;
+      } catch (error) {
+        fail(error);
+        return undefined;
+      }
+    },
+    toggleWorkItemCriterion(id: string, criterionId: string, done: boolean) {
+      if (!runtime) return undefined;
+      try {
+        const updated = runtime.workItems.toggleCriterion(id, criterionId, done, action());
+        refreshWorkItemsState(id);
+        return updated;
+      } catch (error) {
+        fail(error);
+        return undefined;
+      }
+    },
+    addWorkItemCriterion(id: string, text: string) {
+      if (!runtime) return undefined;
+      try {
+        const updated = runtime.workItems.addCriterion(id, text, action());
+        refreshWorkItemsState(id);
+        return updated;
+      } catch (error) {
+        fail(error);
+        return undefined;
+      }
+    },
+    addWorkItemNote(id: string, text: string) {
+      if (!runtime) return undefined;
+      try {
+        const updated = runtime.workItems.addNote(id, text, action());
+        refreshWorkItemsState(id);
+        return updated;
+      } catch (error) {
+        fail(error);
+        return undefined;
+      }
+    },
+    deleteWorkItem(id: string) {
+      if (!runtime) return false;
+      try {
+        const deleted = runtime.workItems.delete(id, action());
+        refreshWorkItemsState();
+        return deleted;
+      } catch (error) {
+        fail(error);
+        return false;
+      }
+    },
+    async refreshWorkItemCloudStatus(id: string) {
+      if (!runtime || workItemBusy()) return undefined;
+      workItemBusy.set(true);
+      try {
+        const updated = await runtime.workItems.refreshCloudStatus(id, action());
+        if (alive) refreshWorkItemsState(id);
+        return updated;
+      } catch (error) {
+        if (alive) fail(error);
+        return undefined;
+      } finally {
+        if (alive) workItemBusy.set(false);
+      }
+    },
+    openLinkedSession(ref: WorkItemSessionRef) {
+      if (!runtime) return;
+      if (ref.kind === "agent_run") {
+        tasksSubView.set("sessions");
+        api.openSpace("tasks");
+        api.inspectTask(ref.id);
+        return;
+      }
+      if (ref.kind === "schedule_rule") {
+        selectedScheduleRuleId.set(ref.id);
+        scheduleSubView.set("rules");
+        api.openSpace("schedules");
+        return;
+      }
+      if (ref.kind === "main_chat") {
+        if (/^[a-zA-Z0-9_-]{1,100}$/.test(ref.id)) {
+          api.continueScheduledSession(ref.id);
+        } else {
+          api.backToFace();
+        }
+        return;
+      }
+      if (ref.url) {
+        void openUrl(ref.url).catch(fail);
+      }
+    },
+    async advanceWorkItem(id: string, instruction?: string) {
+      if (!runtime || foregroundBusy() || workItemBusy()) return false;
+      const item = runtime.workItems.get(id);
+      if (!item) return false;
+      const prompt = buildWorkItemAdvancePrompt(item, instruction, effectiveLocale());
+      workItemBusy.set(true);
+      try {
+        if (instruction?.trim()) {
+          runtime.workItems.addNote(id, instruction.trim(), action());
+          refreshWorkItemsState(id);
+        }
+        api.backToFace();
+        return await api.send(prompt);
+      } catch (error) {
+        if (alive) fail(error);
+        return false;
+      } finally {
+        if (alive) workItemBusy.set(false);
+      }
+    },
     pendingInteractions: () => pendingInteractions(),
     interaction: () => interaction(),
     interactionQueueCount: () => pendingInteractions().length,
-    pendingScheduleInteractionCount: () =>
-      pendingInteractions().filter((item) => item.source === "schedule").length,
+    pendingScheduleInteractionCount: computed(
+      () => pendingInteractions().filter((item) => item.source === "schedule").length,
+    ),
     scheduleRules: () => scheduleRules(),
     scheduleRuns: () => scheduleRuns(),
     scheduleSettings: () => scheduleSettings(),
@@ -3641,6 +4293,7 @@ export function createAppStore() {
     },
     async refreshSchedules() {
       if (!runtime) return;
+      markSpaceRefreshed("schedules");
       try {
         const snap = await runtime.schedule.snapshot();
         applyScheduleData(snap, snap.permissionStatus);
@@ -3768,6 +4421,7 @@ export function createAppStore() {
     },
     inspectScheduleTask(taskId: string) {
       if (!runtime || !taskId) return;
+      tasksSubView.set("sessions");
       api.openSpace("tasks");
       api.inspectTask(taskId);
     },
@@ -3785,22 +4439,16 @@ export function createAppStore() {
         return false;
       }
     },
-    async configure(value: { baseUrl: string; model: string; apiKey: string }) {
-      if (!runtime) throw new Error("@looi:runtimeLocalStorageIsNotReady");
-      await runtime.agent.models.configureLegacy(value);
-      configuration.set(runtime.agent.models.configuration());
-      llmSnapshot.set(runtime.agent.models.snapshot());
-      status.set("@looi:runtimeStandingBy");
-      notify("@looi:runtimeModelConfigured");
-    },
     async send(prompt: string, agentOnly = false, traceContext?: TraceContext) {
-      if (busy() || !runtime || !prompt.trim()) return false;
+      if (textTaskRunning() || !runtime || !prompt.trim()) return false;
       api.dismissWakeGuide();
-      busy.set(true);
+      textTaskRunning.set(true);
       shellOutput.set(undefined);
       message.set("");
       status.set("@looi:runtimeAgentIsThinking");
       let activeSendTaskId: string | undefined;
+      const manualOverride = turnModelOverride();
+      if (manualOverride) turnModelOverride.set(null);
       try {
         const result = await runtime.agent.run(
           prompt,
@@ -3817,7 +4465,15 @@ export function createAppStore() {
               });
             }
           },
-          { onShellOutput: receiveShellOutput, agentOnly, mode: agentOnly ? "voice" : "text", approvalMode: taskApprovalMode(), traceContext, defaultLanguage: effectiveLocale() },
+          {
+            onShellOutput: receiveShellOutput,
+            agentOnly,
+            mode: agentOnly ? "voice" : "text",
+            approvalMode: taskApprovalMode(),
+            traceContext,
+            defaultLanguage: effectiveLocale(),
+            ...(manualOverride ? { modelOverride: manualOverride } : {}),
+          },
         );
         if (alive) {
           message.set(result.answer);
@@ -3837,9 +4493,9 @@ export function createAppStore() {
         return false;
       } finally {
         if (alive) {
-          busy.set(false);
+          textTaskRunning.set(false);
           if (activeSendTaskId) clearInteractionsForTask(activeSendTaskId);
-          else clearInteractionsBySource("foreground");
+          else if (activeVoiceTaskCount() === 0) clearInteractionsBySource("foreground");
           syncBodyStatus(runtime.body.status());
         }
       }
@@ -3871,7 +4527,37 @@ export function createAppStore() {
     async cancelInteractionTask(target = interaction()) {
       if (!target) return;
       if (target.source === "foreground") {
-        await stop();
+        if (!target.taskId) {
+          await stop();
+          return;
+        }
+        clearInteractionsForTask(target.taskId);
+        const managed = voiceTaskCoordinator?.inspect(target.taskId);
+        if (
+          managed &&
+          (managed.state === "running" ||
+            managed.state === "waiting_user" ||
+            managed.state === "queued")
+        ) {
+          try {
+            await voiceTaskCoordinator?.cancel(target.taskId);
+          } catch (error) {
+            if (alive) fail(error);
+          }
+          return;
+        }
+        try {
+          const stopped = await runtime?.cancelForeground(target.taskId);
+          if (alive) {
+            status.set(
+              stopped?.confirmed
+                ? "@looi:runtimeTaskStopped"
+                : "@looi:runtimeStopResultUnverified",
+            );
+          }
+        } catch (error) {
+          if (alive) fail(error);
+        }
         return;
       }
       clearInteractionsForTask(target.taskId);

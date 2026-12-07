@@ -1,5 +1,8 @@
 //! App-owned native capabilities, registered in the fixed NSH host.
 use nsh_core::prelude::*;
+#[cfg(target_os = "android")]
+mod android_jni;
+mod app_update;
 #[cfg(target_os = "ios")]
 mod application_lifecycle;
 mod audio;
@@ -11,12 +14,16 @@ mod credentials;
 mod device_camera;
 mod device_motion;
 mod lan_room;
-#[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
+#[cfg(any(
+    test,
+    all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64")
+))]
 mod linux_shell;
 mod local_tts;
 mod login_browser;
 mod schedule_native;
 mod url_opener;
+use app_update::AppUpdateHost;
 use audio::VoiceAudio;
 use ble::LooiBle;
 use calendar_native::CalendarHost;
@@ -64,7 +71,8 @@ fn native(registry: &mut Registry) {
         .class::<device_motion::DeviceMotionHost>()
         .class::<lan_room::LanRoomHost>()
         .class::<ScheduleHost>()
-        .class::<CalendarHost>();
+        .class::<CalendarHost>()
+        .class::<AppUpdateHost>();
 }
 
 #[cfg(target_os = "ios")]

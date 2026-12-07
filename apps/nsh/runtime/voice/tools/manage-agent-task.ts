@@ -2,33 +2,38 @@ import type { VoiceToolContext, VoiceToolSchema } from "./types.js";
 
 const VALID_ACTIONS = new Set(["status", "cancel", "steer", "follow_up"]);
 
+const MANAGE_AGENT_TASK_SCHEMA: VoiceToolSchema = {
+  type: "function",
+  name: "manage_agent_task",
+  description:
+    "管理后台 Agent 任务：查询进度（status）、中止任务（cancel，仅中止后台任务而非机器人底座 stop 或定时取消）、中途补充纠正（steer）或排队续作（follow_up）。steer/follow_up 必填非空 message；省略 task_id 默认指向最新活跃任务。",
+  parameters: {
+    type: "object",
+    properties: {
+      action: {
+        type: "string",
+        enum: ["status", "cancel", "steer", "follow_up"],
+        description: "任务操作类型：status、cancel、steer 或 follow_up。",
+      },
+      task_id: {
+        type: "string",
+        description: "可选任务 ID；针对当前或最新任务时省略，勿传 None/null。",
+      },
+      message: {
+        type: "string",
+        description: "补充或纠正指令（action 为 steer 或 follow_up 时必填）。",
+      },
+    },
+    required: ["action"],
+    additionalProperties: false,
+  },
+};
+
 export function createManageAgentTask(
   context: Pick<VoiceToolContext, "taskBridge">,
 ) {
-  const schema: VoiceToolSchema = {
-    type: "function",
-    name: "manage_agent_task",
-    description:
-      "查询任务进度（status）、中止任务（cancel）、向执行中的任务补充或纠正要求（steer），或安排当前执行结束后继续处理的消息（follow_up）。补充消息使用 message 字段。",
-    parameters: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: ["status", "cancel", "steer", "follow_up"],
-        },
-        task_id: {
-          type: "string",
-        },
-        message: { type: "string" },
-      },
-      required: ["action"],
-      additionalProperties: false,
-    },
-  };
-
   return {
-    schema,
+    schema: MANAGE_AGENT_TASK_SCHEMA,
     async execute(args: Record<string, unknown>): Promise<unknown> {
       if (!context.taskBridge)
         throw new Error("Task management is not connected");
@@ -37,16 +42,34 @@ export function createManageAgentTask(
       if (!VALID_ACTIONS.has(action)) {
         throw new Error(`不支持的任务操作：${action}`);
       }
+      const rawTaskId =
+        typeof args.task_id === "string" ? args.task_id.trim() : "";
       const taskId =
-        typeof args.task_id === "string" && args.task_id.trim()
-          ? args.task_id.trim()
+        rawTaskId && !/^(?:none|null|undefined)$/i.test(rawTaskId)
+          ? rawTaskId
           : undefined;
       if (action === "status") {
         const snapshot = context.taskBridge.inspect(taskId);
-        output = snapshot ?? {
-          state: "none",
-          message: "当前没有运行中或最近记录的后台任务。",
-        };
+        const recent = !taskId ? context.taskBridge.recentTasks?.() : undefined;
+        output = snapshot
+          ? {
+              ...snapshot,
+              ...(recent && recent.length > 1
+                ? {
+                    queuedCount: recent.filter((item) => item.state === "queued").length,
+                    recentTasks: recent.slice(0, 5).map((item) => ({
+                      taskId: item.taskId,
+                      state: item.state,
+                      prompt: item.prompt.slice(0, 80),
+                      latestSummary: item.latestSummary.slice(0, 120),
+                    })),
+                  }
+                : {}),
+            }
+          : {
+              state: "none",
+              message: "当前没有运行中或最近记录的后台任务。",
+            };
       } else if (action === "cancel") {
         output = await context.taskBridge.cancel(taskId);
       } else {
