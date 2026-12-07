@@ -77,7 +77,7 @@ export async function buildRuntime(options: { release?: boolean; developmentHost
     export const developmentHost = ${options.developmentHost === true};
     export {utf8Tail} from "@super-looi/runtime/agent/shell-output";
     export {VoiceRuntime, VoiceTaskCoordinator, VoiceContextLedger, VoiceMemoryObserver, VoiceSocketPrewarmer, buildVoiceAmbientContext} from "./runtime/voice.ts";
-    export {LocalTtsRuntime, LOCAL_TTS_LANGUAGES, LOCAL_TTS_PACKS, LOCAL_TTS_VOICES, LOCAL_TTS_SAMPLE_RATE, localTtsVoicesForLanguage, localTtsVoiceById, localTtsPackById, localTtsPreviewSample, splitTtsSentences} from "./runtime/local-tts.ts";
+    export {LocalTtsRuntime, LOCAL_TTS_LANGUAGES, LOCAL_TTS_PACKS, LOCAL_TTS_VOICES, LOCAL_TTS_SAMPLE_RATE, localTtsVoicesForLanguage, localTtsVoiceById, localTtsPackById, localTtsPreviewSample, detectLocalTtsLanguage, splitTtsSentences} from "./runtime/local-tts.ts";
     export {MiotLoginFlow} from "./runtime/miot-login.ts";
     export {verifyOpenAiApiKey} from "./runtime/openai-setup.ts";
     export {resolveApplianceCardView, packBentoTiles} from "@super-looi/home-devices";
@@ -148,8 +148,8 @@ export type CascadedAsrMode = "local" | "cloud";
 export type CascadedTtsSource = "auto" | "local" | "mimo" | "minimax" | "openai" | "custom" | "system";
 export type CascadedPausePreset = "fast" | "balanced" | "patient";
 export interface CascadedLlmOverride {providerId:string;modelId:string}
-export interface CascadedVoiceConfig {asrMode:CascadedAsrMode;cloudAsrBaseUrl:string;cloudAsrApiKey:string;cloudAsrModel:string;llmOverride:CascadedLlmOverride|null;ttsSource:CascadedTtsSource;ttsVoiceId:string;ttsCustomBaseUrl:string;ttsCustomApiKey:string;ttsCustomModel:string;pausePreset:CascadedPausePreset;streamingSubtitleEnabled:boolean}
-export interface CascadedVoiceConfigurationSnapshot {asrMode:CascadedAsrMode;cloudAsrBaseUrl:string;hasCloudAsrApiKey:boolean;cloudAsrKeyHint?:string;cloudAsrModel:string;llmOverride:CascadedLlmOverride|null;ttsSource:CascadedTtsSource;ttsVoiceId:string;ttsCustomBaseUrl:string;hasTtsCustomApiKey:boolean;ttsCustomKeyHint?:string;ttsCustomModel:string;pausePreset:CascadedPausePreset;streamingSubtitleEnabled:boolean}
+export interface CascadedVoiceConfig {asrMode:CascadedAsrMode;cloudAsrBaseUrl:string;cloudAsrApiKey:string;cloudAsrModel:string;cloudAsrLanguage:string;llmOverride:CascadedLlmOverride|null;ttsSource:CascadedTtsSource;ttsVoiceId:string;ttsCustomBaseUrl:string;ttsCustomApiKey:string;ttsCustomModel:string;pausePreset:CascadedPausePreset;streamingSubtitleEnabled:boolean}
+export interface CascadedVoiceConfigurationSnapshot {asrMode:CascadedAsrMode;cloudAsrBaseUrl:string;hasCloudAsrApiKey:boolean;cloudAsrUsesOpenAiKey:boolean;cloudAsrKeyHint?:string;cloudAsrModel:string;cloudAsrLanguage:string;llmOverride:CascadedLlmOverride|null;ttsSource:CascadedTtsSource;ttsVoiceId:string;ttsCustomBaseUrl:string;hasTtsCustomApiKey:boolean;ttsCustomKeyHint?:string;ttsCustomModel:string;pausePreset:CascadedPausePreset;streamingSubtitleEnabled:boolean}
 export interface VoiceConfigurationSnapshot {hasKey:boolean;keyHint?:string;providerId:string;providerLabel:string;voiceId:string;configuredProviders:Record<string,boolean>;cascaded?:CascadedVoiceConfigurationSnapshot}
 export type CascadedModelId = "sensevoice" | "zipformer";
 export type ModelErrorStage = "model.disk_space" | "model.download" | "model.verify";
@@ -229,7 +229,7 @@ export interface LocalTtsStoragePort {get(key:string):string|null|undefined;set(
 export interface LocalTtsPackSpec {readonly id:LocalTtsPackId;readonly family:"vits"|"supertonic";readonly languages:readonly LocalTtsLanguageCode[];readonly downloadUrl?:string;readonly expectedSha256?:string;readonly approxBytes:number;readonly externalOnly?:boolean}
 export interface LocalTtsLanguageSpec {readonly code:LocalTtsLanguageCode;readonly nativeLabel:string;readonly defaultPackId:LocalTtsPackId;readonly previewSample:string}
 export interface LocalTtsVoicePreset {readonly id:string;readonly language:LocalTtsLanguageCode;readonly packId:LocalTtsPackId;readonly sid:number;readonly gender:LocalTtsVoiceGender;readonly label:string;readonly supertonicLang?:Exclude<LocalTtsLanguageCode,"zh">}
-export interface LocalTtsPreferences {readonly readRepliesAloud:boolean;readonly language:LocalTtsLanguageCode;readonly voiceId:string;readonly customZhSid:number|null;readonly speed:number}
+export interface LocalTtsPreferences {readonly readRepliesAloud:boolean;readonly autoLanguage:boolean;readonly language:LocalTtsLanguageCode;readonly voiceId:string;readonly customZhSid:number|null;readonly speed:number}
 export type LocalTtsPhase = "idle"|"loading"|"speaking"|"error";
 export interface LocalTtsSnapshot {readonly supported:boolean;readonly storageDir:string;readonly phase:LocalTtsPhase;readonly speakingText:string;readonly preferences:LocalTtsPreferences;readonly packs:readonly LocalTtsPackStatus[];readonly download:LocalTtsDownloadStatus;readonly model:LocalTtsModelStatus;readonly lastFirstChunkMs:number|null;readonly lastSynthMs:number|null;readonly lastRtf:number|null;readonly error:LocalTtsFailure|null}
 export interface LocalTtsSpeakOptions {readonly voiceId?:string;readonly language?:LocalTtsLanguageCode;readonly speed?:number;readonly customZhSid?:number|null}

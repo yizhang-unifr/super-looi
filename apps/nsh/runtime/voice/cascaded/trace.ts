@@ -245,7 +245,7 @@ export async function transcribeUtteranceWithTrace(params: {
   asr: AsrBackend;
   audio: VoiceAudioPort;
   pcm: Uint8Array;
-  language: ConversationLanguage;
+  language?: string;
   signal: AbortSignal;
   isSuperseded: () => boolean;
 }): Promise<

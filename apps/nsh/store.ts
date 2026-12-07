@@ -201,6 +201,7 @@ const INITIAL_LOCAL_TTS_SNAPSHOT: LocalTtsSnapshot = {
   speakingText: "",
   preferences: {
     readRepliesAloud: false,
+    autoLanguage: true,
     language: "zh",
     voiceId: "zh-f1",
     customZhSid: null,
@@ -240,7 +241,9 @@ const DEFAULT_CASCADED_CONFIG_SNAPSHOT: CascadedVoiceConfigurationSnapshot = {
   asrMode: "local",
   cloudAsrBaseUrl: "",
   hasCloudAsrApiKey: false,
+  cloudAsrUsesOpenAiKey: false,
   cloudAsrModel: "",
+  cloudAsrLanguage: "",
   llmOverride: null,
   ttsSource: "auto",
   ttsVoiceId: "",

@@ -90,7 +90,13 @@ export class CascadedVoiceSession implements VoiceSession {
     this.config = options.voiceIdOverride !== undefined ? { ...options.config, ttsVoiceId: options.voiceIdOverride } : options.config;
     const homeChoices = options.home?.references.lastPresented();
     this.previousHomeChoices = homeChoices?.length ? `重连前最后一组家居候选数据，按当时的返回顺序排列。用户继续选择时可参考这些引用，后续工具返回的候选优先。\n${JSON.stringify(homeChoices)}` : "";
-    this.asr = new AsrBackend({ audio: options.audio, config: () => this.config, fetch: options.fetch, redactSecrets: options.redactSecrets });
+    this.asr = new AsrBackend({
+      audio: options.audio,
+      config: () => this.config,
+      resolveFallbackApiKey: () => options.credentials.resolveCloudAsrApiKey(this.config),
+      fetch: options.fetch,
+      redactSecrets: options.redactSecrets,
+    });
     this.tts = new TtsBackend({ audio: options.audio, vault: options.vault, credentials: options.credentials, config: () => this.config, localTts: options.localTts, fetch: options.fetch, redactSecrets: options.redactSecrets });
     this.bargeIn = new BargeInController({
       audio: options.audio, isDisposed: () => this.disposed,
@@ -428,7 +434,7 @@ export class CascadedVoiceSession implements VoiceSession {
       res = await transcribeUtteranceWithTrace({
         tracer: this.options.tracer, sessionTrace: this.traceTracker.observation(), seq, durationMs: event.durationMs,
         asrMode: this.config.asrMode, asr: this.asr, audio: this.options.audio, pcm: event.pcm,
-        language: this.conversationLanguage, signal: asrController.signal,
+        language: this.config.cloudAsrLanguage || undefined, signal: asrController.signal,
         isSuperseded: () => this.disposed || seq !== this.utteranceSeq,
       });
     } finally {

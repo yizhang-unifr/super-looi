@@ -335,6 +335,96 @@ export function localTtsPreviewSample(language: LocalTtsLanguageCode): string {
   );
 }
 
+const DE_STOP_WORDS = new Set([
+  "ich", "du", "er", "sie", "es", "wir", "ihr", "nicht", "und", "der", "die", "das", "den", "dem", "des",
+  "ein", "eine", "einen", "einem", "einer", "ist", "sind", "war", "haben", "habe", "hat", "kann", "kannst",
+  "können", "wird", "werden", "mit", "für", "auf", "aus", "bei", "nach", "von", "zu", "zum", "zur", "über",
+  "unter", "aber", "oder", "wenn", "weil", "dass", "wie", "was", "wer", "wo", "warum", "hallo", "guten",
+  "morgen", "abend", "tag", "danke", "bitte", "gerne", "gut", "sehr", "auch", "schon", "noch", "hier",
+  "heute", "jetzt", "immer", "mehr", "alles", "nichts", "möchte", "würde", "tschüss", "ja", "nein",
+]);
+const FR_STOP_WORDS = new Set([
+  "je", "tu", "il", "elle", "nous", "vous", "ils", "elles", "le", "la", "les", "un", "une", "des", "du",
+  "de", "et", "ou", "mais", "donc", "avec", "pour", "dans", "sur", "sous", "par", "pas", "plus", "très",
+  "bien", "oui", "non", "bonjour", "bonsoir", "salut", "merci", "beaucoup", "comment", "pourquoi", "quand",
+  "où", "qui", "quoi", "est", "sont", "suis", "êtes", "sommes", "avoir", "être", "faire", "aller", "ça",
+  "tout", "tous", "aussi", "ici", "aujourd", "hui", "c", "est",
+]);
+const IT_STOP_WORDS = new Set([
+  "io", "tu", "lui", "lei", "noi", "voi", "loro", "il", "lo", "la", "gli", "le", "un", "uno", "una", "di",
+  "del", "della", "dei", "delle", "da", "in", "con", "su", "per", "tra", "fra", "che", "chi", "come", "dove",
+  "quando", "perché", "non", "anche", "molto", "bene", "grazie", "prego", "ciao", "buongiorno", "buonasera",
+  "sono", "sei", "siamo", "questo", "questa", "tutto", "tutti", "oggi", "domani", "qui", "sì", "cosa", "posso",
+]);
+const EN_STOP_WORDS = new Set([
+  "the", "and", "you", "your", "that", "this", "with", "for", "are", "was", "were", "have", "has", "had",
+  "not", "but", "what", "when", "where", "why", "how", "who", "can", "could", "would", "should", "will",
+  "from", "they", "them", "their", "there", "here", "about", "hello", "thanks", "thank", "please", "sorry",
+  "okay", "yes", "sure", "today", "tomorrow", "good", "great", "help", "need", "want", "just", "very", "also", "now",
+]);
+
+/**
+ * Lightweight, deterministic language detector for automatic local TTS pack/language routing.
+ * Distinguishes CJK (zh/ja/ko) by Unicode script and Latin languages (de/fr/it/en) by diacritics and high-frequency function words.
+ */
+export function detectLocalTtsLanguage(
+  rawText: string,
+  fallback: LocalTtsLanguageCode = "zh",
+): LocalTtsLanguageCode {
+  const prose = rawText
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .trim();
+  if (!prose) return fallback;
+
+  const kanaCount = prose.match(/[\u3040-\u30ff]/g)?.length ?? 0;
+  if (kanaCount >= 1) return "ja";
+
+  const hangulCount = prose.match(/[\uac00-\ud7af\u1100-\u11ff]/g)?.length ?? 0;
+  if (hangulCount >= 1) return "ko";
+
+  const hanCount = prose.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+  const latinLetters = prose.match(/[A-Za-z\u00c0-\u024f]/g)?.length ?? 0;
+  if (hanCount > 0 && (latinLetters === 0 || hanCount * 2 >= latinLetters)) {
+    return "zh";
+  }
+
+  if (latinLetters === 0) return fallback;
+
+  const scores: Record<"de" | "fr" | "it" | "en", number> = { de: 0, fr: 0, it: 0, en: 0 };
+  if (/ß/.test(prose)) scores.de += 5;
+  scores.de += (prose.match(/[äöüÄÖÜ]/g)?.length ?? 0) * 2.5;
+  scores.fr += (prose.match(/[çÇœŒæÆ]/g)?.length ?? 0) * 4;
+  scores.fr += (prose.match(/[éèêëàâîïôùûÿÉÈÊËÀÂÎÏÔÙÛŸ]/g)?.length ?? 0) * 1.2;
+  scores.it += (prose.match(/\b(?:è|perché|più|così|già|può|sì)\b/gi)?.length ?? 0) * 3;
+
+  const words = prose.toLowerCase().match(/[a-z\u00c0-\u024f]+/g) ?? [];
+  for (const word of words) {
+    if (DE_STOP_WORDS.has(word)) scores.de += 2;
+    if (FR_STOP_WORDS.has(word)) scores.fr += 2;
+    if (IT_STOP_WORDS.has(word)) scores.it += 2;
+    if (EN_STOP_WORDS.has(word)) scores.en += 2;
+  }
+
+  const ranked = (["de", "fr", "it", "en"] as const)
+    .map((lang) => ({ lang, score: scores[lang] }))
+    .sort((a, b) => b.score - a.score);
+
+  if (ranked[0]!.score > 0) {
+    // Break exact ties in favor of fallback if it's among the tied Latin languages.
+    if (ranked[0]!.score === ranked[1]!.score) {
+      if (fallback === ranked[0]!.lang || fallback === ranked[1]!.lang) return fallback;
+    }
+    return ranked[0]!.lang;
+  }
+
+  if (fallback === "de" || fallback === "fr" || fallback === "it" || fallback === "en") {
+    return fallback;
+  }
+  return "en";
+}
+
 const ABBREVIATIONS = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.$/i;
 const CLOSING_PUNCT = /[。！？；!?."”’')\]」』）】》»]/;
 const NEXT_BOUNDARY = /[\s"”’')\]」』）】》»]/;
@@ -448,6 +538,7 @@ export function splitTtsSentences(raw: string, maxChars = 140): string[] {
 
 export interface LocalTtsPreferences {
   readonly readRepliesAloud: boolean;
+  readonly autoLanguage: boolean;
   readonly language: LocalTtsLanguageCode;
   readonly voiceId: string;
   readonly customZhSid: number | null;
@@ -501,6 +592,7 @@ export interface LocalTtsRuntimeOptions {
 
 const DEFAULT_PREFERENCES: LocalTtsPreferences = Object.freeze({
   readRepliesAloud: false,
+  autoLanguage: true,
   language: "zh",
   voiceId: "zh-f1",
   customZhSid: null,
@@ -542,6 +634,7 @@ function loadPreferencesFromStorage(storage?: LocalTtsStoragePort): LocalTtsPref
         : (voices[0]?.id ?? DEFAULT_PREFERENCES.voiceId);
     return {
       readRepliesAloud: parsed.readRepliesAloud === true,
+      autoLanguage: parsed.autoLanguage !== false,
       language,
       voiceId,
       customZhSid: clampZhSid(parsed.customZhSid),
@@ -653,6 +746,10 @@ export class LocalTtsRuntime {
         patch.readRepliesAloud !== undefined
           ? Boolean(patch.readRepliesAloud)
           : this.preferences.readRepliesAloud,
+      autoLanguage:
+        patch.autoLanguage !== undefined
+          ? Boolean(patch.autoLanguage)
+          : this.preferences.autoLanguage,
       language,
       voiceId,
       customZhSid:
@@ -800,16 +897,33 @@ export class LocalTtsRuntime {
     const resolved = this.resolveVoice(options);
     const sample =
       options.sampleText?.trim() || localTtsPreviewSample(resolved.language);
-    return this.speak(sample, options);
+    return this.speak(sample, {
+      ...options,
+      language: resolved.language,
+      voiceId: options.voiceId ?? (options.language ? resolved.id : undefined),
+      customZhSid:
+        options.customZhSid !== undefined
+          ? options.customZhSid
+          : options.voiceId === undefined && resolved.packId === "zh-vits-theresa"
+            ? this.preferences.customZhSid
+            : undefined,
+    });
   }
 
-  /** Returns true when the host supports local TTS and the active voice pack is installed and complete. */
+  private isPackReady(packId: LocalTtsPackId): boolean {
+    const status = this.packs.find((p) => p.id === packId);
+    return Boolean(status?.installed && status.complete && !status.manifestError);
+  }
+
+  /** Returns true when the host supports local TTS and the active (or any auto-routable) voice pack is installed and complete. */
   isReadyForSynthesis(options: LocalTtsSpeakOptions = {}): boolean {
     if (this.disposed || !this.host.supported()) return false;
-    const voice = this.resolveVoice(options);
     this.packs = this.host.listPacks();
-    const packStatus = this.packs.find((p) => p.id === voice.packId);
-    return Boolean(packStatus?.installed && packStatus.complete && !packStatus.manifestError);
+    if (!options.voiceId && !options.language && this.preferences.autoLanguage) {
+      return this.packs.some((p) => p.installed && p.complete && !p.manifestError);
+    }
+    const voice = this.resolveVoice(options);
+    return this.isPackReady(voice.packId);
   }
 
   /**
@@ -845,9 +959,9 @@ export class LocalTtsRuntime {
           },
         };
       }
-      const voice = this.resolveVoice(options);
-      const speed = clampSpeed(options.speed, this.preferences.speed);
       this.packs = this.host.listPacks();
+      const voice = this.resolveVoiceForText(trimmed, options);
+      const speed = clampSpeed(options.speed, this.preferences.speed);
       const packStatus = this.packs.find((p) => p.id === voice.packId);
       if (!packStatus?.installed) {
         return {
@@ -972,8 +1086,9 @@ export class LocalTtsRuntime {
 
   /**
    * Adapts this runtime as a CascadedLocalTtsPort for CascadedVoiceSession.
-   * Intentionally uses the user's configured local voice pack rather than `opts.lang`
-   * so cascaded synthesis never attempts to load an uninstalled language pack.
+   * When `autoLanguage` is enabled, routes each chunk automatically between Chinese VITS
+   * and multilingual Supertonic 3 based on the chunk's detected language (with safe fallback
+   * to installed packs).
    */
   asCascadedTtsPort() {
     return {
@@ -1030,7 +1145,6 @@ export class LocalTtsRuntime {
       this.audio.clearPlayback();
     }
 
-    const voice = this.resolveVoice(options);
     const speed = clampSpeed(options.speed, this.preferences.speed);
     const startedAt = Date.now();
     this.error = null;
@@ -1053,6 +1167,7 @@ export class LocalTtsRuntime {
 
       // Refresh pack inventory to confirm target pack is installed and manifest is valid.
       this.packs = this.host.listPacks();
+      const voice = this.resolveVoiceForText(text, options);
       const packStatus = this.packs.find((p) => p.id === voice.packId);
       if (!packStatus?.installed) {
         return this.failSpeak(myGen, {
@@ -1286,6 +1401,57 @@ export class LocalTtsRuntime {
       localTtsVoicesForLanguage(this.preferences.language)[0] ??
       LOCAL_TTS_VOICES[0]!
     );
+  }
+
+  private pickVoiceForLanguage(language: LocalTtsLanguageCode): LocalTtsVoicePreset {
+    const base = this.resolveVoice({});
+    if (language === base.language) return base;
+    const candidates = localTtsVoicesForLanguage(language);
+    const suffix = base.id.includes("-") ? base.id.slice(base.id.indexOf("-") + 1) : "";
+    if (suffix) {
+      const sameSlot = candidates.find((v) => v.id === `${language}-${suffix}`);
+      if (sameSlot) return sameSlot;
+    }
+    const sameGender = candidates.find((v) => v.gender === base.gender);
+    return sameGender ?? candidates[0] ?? base;
+  }
+
+  /**
+   * Selects the best voice preset for `text`.
+   * When `preferences.autoLanguage` is enabled and the caller did not pin a voice/language,
+   * detects the text language and routes to the matching installed pack, falling back cleanly
+   * to an installed pack when only one pack is present.
+   */
+  private resolveVoiceForText(
+    text: string,
+    options: LocalTtsSpeakOptions,
+  ): LocalTtsVoicePreset {
+    if (options.voiceId || options.language || !this.preferences.autoLanguage) {
+      return this.resolveVoice(options);
+    }
+    const detectedLang = detectLocalTtsLanguage(text, this.preferences.language);
+    const preferred = this.pickVoiceForLanguage(detectedLang);
+    if (this.isPackReady(preferred.packId)) {
+      return preferred;
+    }
+    // Fall back to user's configured default voice if its pack is ready.
+    const configured = this.resolveVoice({});
+    if (configured.packId !== preferred.packId && this.isPackReady(configured.packId)) {
+      return configured;
+    }
+    // Otherwise fall back to any ready installed pack (preserving detected supertonicLang if supertonic is ready).
+    if (this.isPackReady("supertonic-3-int8")) {
+      const lang: Exclude<LocalTtsLanguageCode, "zh"> =
+        detectedLang === "zh" ? "en" : detectedLang;
+      return this.pickVoiceForLanguage(lang);
+    }
+    if (this.isPackReady("zh-vits-theresa")) {
+      return localTtsVoiceById("zh-f1") ?? LOCAL_TTS_VOICES[0]!;
+    }
+    if (this.isPackReady("looi-vits-zh")) {
+      return localTtsVoiceById("zh-looi") ?? LOCAL_TTS_VOICES[0]!;
+    }
+    return preferred;
   }
 
   private async enqueueChunked(
