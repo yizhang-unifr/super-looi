@@ -552,7 +552,7 @@ export class VoiceRuntime {
     }
     if (
       this.options.audio.status().permission !== "granted" ||
-      !this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() })
+      !this.credentials.isProviderReady(this.providerId, this.readinessOptions())
     ) {
       return false;
     }

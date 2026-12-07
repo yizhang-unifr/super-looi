@@ -37,6 +37,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Run repository guards and architecture check
+        run: |
+          pnpm check:guards
+          pnpm check:arch
+
       - name: Build packages
         run: pnpm --filter "./packages/*" build
 
