@@ -1,13 +1,38 @@
-import { computed, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, View } from "nsh";
 import { Accordion, AccordionHeader, AccordionItem, AccordionPanel, AccordionTrigger } from "nsh/base";
 import type { NativeObservation, NativeTask } from "../generated/looi-runtime.js";
 import { t, formatDate, translateMessage } from "../i18n";
+import type { TraceExportUiFeedback } from "../store";
 import { TaskTraceDetails } from "./TaskTraceDetails";
-import { TextField } from "./Controls";
+import { ActionButton, TextField } from "./Controls";
 import { TaskTraceTimeline, TraceButton, elapsed, traceStyles } from "./TaskTraceTimeline";
 import { filterTrace, traceDomain, traceRole, traceScope, traceState, traceSummary, traceTitle, type TimeWindow } from "./task-trace-model";
 
-export function TaskTraceView(props: { task: NativeTask }) {
+function generationTierTag(node: NativeObservation): string | undefined {
+  if (node.type !== "generation") return undefined;
+  const tier = node.attributes["langfuse.observation.metadata.model_tier"];
+  if (tier === "main") return t("tierMainTag");
+  if (tier === "subagent") return t("tierSubagentTag");
+  if (tier === "small") return t("tierSmallTag");
+  return undefined;
+}
+
+function generationRoutingTag(node: NativeObservation): string | undefined {
+  if (node.type !== "generation") return undefined;
+  const source = node.attributes["langfuse.observation.metadata.routing_source"];
+  if (source === "provider-recommended") return t("routingSourceRecommended");
+  if (source === "manual-override") return t("routingSourceManualOverride");
+  if (source === "explicit-fallback") return t("routingSourceExplicitFallback");
+  if (source === "explicit-escalation") return t("routingSourceEscalateToMain");
+  if (source === "auto-fallback") return t("routingSourceAutoFallback");
+  return undefined;
+}
+
+export function TaskTraceView(props: {
+  task: NativeTask;
+  onCopyTrace?: (taskId: string) => Promise<TraceExportUiFeedback>;
+  onExportTraceFile?: (taskId: string) => Promise<TraceExportUiFeedback>;
+}) {
   const session = signal(false);
   const searching = signal(false);
   const query = signal("");
@@ -16,6 +41,29 @@ export function TaskTraceView(props: { task: NativeTask }) {
   const expanded = signal<string[]>([]);
   const pageSize = 50;
   const anchor = signal<string | undefined>(undefined);
+  const busyAction = signal<"copy" | "file" | null>(null);
+  const exportFeedback = signal<TraceExportUiFeedback | null>(null);
+  effect(() => {
+    props.task.id;
+    busyAction.set(null);
+    exportFeedback.set(null);
+  });
+  async function runExport(kind: "copy" | "file") {
+    const actionFn = kind === "copy" ? props.onCopyTrace : props.onExportTraceFile;
+    if (!actionFn || busyAction() !== null) return;
+    busyAction.set(kind);
+    try {
+      exportFeedback.set(await actionFn(props.task.id));
+    } catch (error) {
+      exportFeedback.set({
+        kind: "error",
+        title: t("traceExportFailedTitle"),
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      busyAction.set(null);
+    }
+  }
   const scope = computed(() => traceScope(props.task.observations ?? [], props.task.trace?.spanId, session()));
   const byId = computed(() => new Map((props.task.observations ?? []).map(node => [node.spanId, node])));
   const domain = computed(() => traceDomain(scope().rows));
@@ -61,6 +109,60 @@ export function TaskTraceView(props: { task: NativeTask }) {
           onPress={() => { searching.set(!searching()); query.set(""); anchor.set(undefined); }} />
       </If>
     </View>
+    <If when={Boolean(props.onCopyTrace || props.onExportTraceFile)}>
+      <View class="gap-1.5 min-w-0" testID="trace-export-bar">
+        <View class="flex-row flex-wrap items-center gap-2 min-w-0">
+          <If when={Boolean(props.onCopyTrace)}>
+            <ActionButton
+              testID="trace-copy-json"
+              kind="quiet"
+              compact={true}
+              disabled={busyAction() !== null}
+              label={t(busyAction() === "copy" ? "traceCopying" : "traceCopyJson")}
+              onPress={() => void runExport("copy")}
+            />
+          </If>
+          <If when={Boolean(props.onExportTraceFile)}>
+            <ActionButton
+              testID="trace-export-workspace"
+              kind="quiet"
+              compact={true}
+              disabled={busyAction() !== null}
+              label={t(busyAction() === "file" ? "traceExporting" : "traceExportWorkspace")}
+              onPress={() => void runExport("file")}
+            />
+          </If>
+        </View>
+        <If when={Boolean(exportFeedback())}>
+          <View
+            testID="trace-export-status"
+            selectable={true}
+            class={
+              exportFeedback()?.kind === "error"
+                ? "rounded-xl border border-destructive bg-muted px-3 py-2 gap-0.5 min-w-0"
+                : exportFeedback()?.kind === "warning"
+                  ? "rounded-xl border border-warning bg-muted px-3 py-2 gap-0.5 min-w-0"
+                  : "rounded-xl border border-border bg-muted px-3 py-2 gap-0.5 min-w-0"
+            }
+          >
+            <Text
+              class={
+                exportFeedback()?.kind === "error"
+                  ? "text-destructive text-xs font-semibold"
+                  : exportFeedback()?.kind === "warning"
+                    ? "text-warning text-xs font-semibold"
+                    : "text-verified text-xs font-semibold"
+              }
+            >
+              {exportFeedback()!.title}
+            </Text>
+            <If when={Boolean(exportFeedback()?.detail)}>
+              <Text class="text-foreground text-xs font-mono">{exportFeedback()!.detail!}</Text>
+            </If>
+          </View>
+        </If>
+      </View>
+    </If>
     <If when={scope().path.length > 0}>
       <Text class="text-muted-foreground text-xs">{scope().path.map(traceTitle).join("  ›  ")}  ›  {t("traceCurrentTask")}</Text>
     </If>
@@ -91,6 +193,11 @@ export function TaskTraceView(props: { task: NativeTask }) {
             const summary = computed(() => traceSummary(node()));
             const style = computed(() => traceStyles[traceRole(node())]);
             const state = computed(() => traceState(node()));
+            const genTier = () => generationTierTag(node());
+            const genRoute = () => generationRoutingTag(node());
+            const usageMissing = () =>
+              node().type === "generation" &&
+              node().attributes["langfuse.observation.metadata.usage_reported"] === false;
             const title = () => {
               const step = node().attributes["langfuse.observation.metadata.step"];
               if (typeof step === "number") return t("traceStep", { n: step }) + " · " + traceTitle(node());
@@ -104,7 +211,18 @@ export function TaskTraceView(props: { task: NativeTask }) {
                       <View class={`rounded-md px-1.5 py-0.5 shrink-0 ${style().wash}`}>
                         <Text class={`text-xs font-semibold ${style().ink}`}>{t(style().label)}</Text>
                       </View>
+                      <If when={Boolean(genTier())}>
+                        <View class="rounded-md px-1.5 py-0.5 bg-muted border border-border shrink-0">
+                          <Text class="text-foreground text-xs font-semibold">{genTier()!}</Text>
+                        </View>
+                      </If>
                       <Text class="flex-1 min-w-0 text-foreground text-sm font-semibold" style={{ numberOfLines: 1 }}>{title()}</Text>
+                      <If when={Boolean(genRoute())}>
+                        <Text class="text-muted-foreground text-xs shrink-0">{genRoute()!}</Text>
+                      </If>
+                      <If when={usageMissing()}>
+                        <Text class="text-muted-foreground text-xs shrink-0">{t("taskUsageNotReported")}</Text>
+                      </If>
                       <Text class={state() === "traceFailed" ? "text-destructive text-xs" : state() === "traceVerified" ? "text-trace-context text-xs" : "text-muted-foreground text-xs"}>{t(state())}</Text>
                     </View>
                     <If when={Boolean(summary().request || summary().result)}>

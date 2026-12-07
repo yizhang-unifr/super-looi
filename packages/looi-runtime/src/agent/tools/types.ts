@@ -5,7 +5,9 @@ import type {
   AgentRunOptions,
   AgentScheduleExecutionPolicy,
 } from "../executor.js";
+import type { LangfuseTracer, TraceContext } from "../../telemetry/langfuse.js";
 import type { WorkspaceArtifactTracker } from "./artifact-tracker.js";
+import type { DelegateSubtaskResult } from "./delegate-subtask.js";
 
 export interface WorkspaceArtifact {
   path: string;
@@ -37,4 +39,12 @@ export interface WorkspaceToolsHost {
   ) => Promise<AgentInteractionAnswer>;
   additionalTools?: AgentTool<any>[];
   scheduleExecutionPolicy?: AgentScheduleExecutionPolicy;
+  tracer?: LangfuseTracer;
+  getToolTraceContext?: (toolCallId: string) => TraceContext | undefined;
+  runSubtask?: (request: {
+    objective: string;
+    context: string;
+    allowedTools?: string[];
+    signal?: AbortSignal;
+  }) => Promise<DelegateSubtaskResult>;
 }

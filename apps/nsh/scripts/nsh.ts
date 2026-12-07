@@ -1,11 +1,15 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { networkInterfaces } from "node:os";
+import { homedir, networkInterfaces } from "node:os";
 import { developmentKeys } from "./development-plugins.js";
 import { resolveNsh, revision } from "./resolve-nsh.js";
 import { resolve } from "node:path";
 import { parseEnv } from "node:util";
-import { nativePluginEnvironment, patchIosApp } from "./native-plugins.mjs";
+import {
+  nativePluginEnvironment,
+  patchIosApp,
+  verifyAndroidReleaseApk,
+} from "./native-plugins.mjs";
 import { runIosDevice } from "./ios-device.mjs";
 import { buildRuntime } from "./build-runtime.js";
 import { isIosSimulatorBuild, isLangfuseRunning, pickBuildVariables } from "./build-env.mjs";
@@ -35,6 +39,7 @@ const isAndroid = command.endsWith("-android") || target === "android";
 const iosSimulator = isIosSimulatorBuild(command, target, option("--device"));
 process.env.LOOI_PLUGIN_PUBLIC_KEY = (process.env.LOOI_PLUGIN_PUBLIC_KEY || config.LOOI_PLUGIN_PUBLIC_KEY || "").trim();
 delete process.env.LOOI_PLUGIN_DEV_URL;
+delete process.env.LOOI_BUNDLED_PLUGIN_SOURCE;
 if ((command === "dev" || command === "run") && !args.includes("--help")) {
   const keys = developmentKeys(binary);
   process.env.LOOI_PLUGIN_PUBLIC_KEY = readFileSync(resolve(keys, "root.pub"), "utf8").trim();
@@ -52,8 +57,8 @@ if ((command === "dev" || command === "run") && !args.includes("--help")) {
   const watcher = spawn(process.execPath, ["--import","tsx","scripts/watch-plugins.ts"], {
     cwd: app, env: {...process.env, LOOI_PLUGIN_DEV_PORT:port, NSH_CLI_PATH:binary}, stdio:["ignore","inherit","inherit","ipc"],
   });
-  await new Promise<void>((done,reject) => {
-    watcher.once("message", () => done());
+  process.env.LOOI_BUNDLED_PLUGIN_SOURCE = await new Promise<string>((done,reject) => {
+    watcher.once("message", (source: string) => done(source));
     watcher.once("error", reject);
     watcher.once("exit", code => reject(new Error(`plugin.dev server exited: ${code}`)));
   });
@@ -63,6 +68,18 @@ if ((command === "dev" || command === "run") && !args.includes("--help")) {
 }
 if (command === "package" && !(/^[A-Za-z0-9+/]{43}=$/.test(process.env.LOOI_PLUGIN_PUBLIC_KEY) && Buffer.from(process.env.LOOI_PLUGIN_PUBLIC_KEY, "base64").toString("base64") === process.env.LOOI_PLUGIN_PUBLIC_KEY)) {
   throw new Error("Mobile packages require a 32-byte base64 LOOI_PLUGIN_PUBLIC_KEY");
+}
+const androidRelease = command === "package" && target === "android" && !args.includes("--help");
+let signingPassword: string | undefined;
+if (androidRelease) {
+  const directory = resolve(homedir(), ".config/super-looi/android-release");
+  const keystore = option("--keystore") ?? process.env.ANDROID_RELEASE_KEYSTORE ?? resolve(directory, "release.p12");
+  if (!existsSync(keystore)) throw new Error(`Android release keystore missing: ${keystore}`);
+  if (!option("--keystore")) args.push("--keystore", keystore);
+  if (!option("--key-alias")) args.push("--key-alias", "super-looi");
+  if (!option("--keystore-password")) {
+    signingPassword = process.env.NSH_KEYSTORE_PASSWORD ?? readFileSync(resolve(directory, "password"), "utf8").trimEnd();
+  }
 }
 const devToolchain = args.includes("--help") ? undefined : prepareDevCli(binary, revision);
 if (devToolchain) binary = devToolchain.binary;
@@ -100,7 +117,6 @@ if (command === "build" || command === "package" || target === "android" || targ
 if (isIos || isAndroid) await prepareLinuxShell(isAndroid ? "android" : "ios", { ...process.env, ...buildVariables });
 const nativeEnvironment = nativePluginEnvironment(buildVariables, {
   android: command.endsWith("-android") || target === "android",
-  androidDevice: option("--device"),
   iosReleaseSimulator: command === "package" && target === "ios-simulator",
   ios: isIos,
   iosSimulator,
@@ -108,10 +124,10 @@ const nativeEnvironment = nativePluginEnvironment(buildVariables, {
     command !== "package" &&
     (command.endsWith("-ios") || target === "ios" || target === "ios-simulator"),
 });
-if (isAndroid && devToolchain) prepareAndroidRuntime(revision, command !== "package", nativeEnvironment);
-if (command === "dev" && target === "ios" && devToolchain) {
-  nativeEnvironment.NSH_DEV_HOST_SOURCE = devToolchain.source;
+if (androidRelease && signingPassword !== undefined) {
+  nativeEnvironment.NSH_KEYSTORE_PASSWORD = signingPassword;
 }
+if (isAndroid && devToolchain) prepareAndroidRuntime(revision, command !== "package", nativeEnvironment);
 if (command === "dev" || command === "run") {
   const runtime = resolve(app, "generated/looi-runtime.dev.js");
   nativeEnvironment.NSH_DEV_RESOLVE_ALIAS = JSON.stringify({
@@ -120,14 +136,26 @@ if (command === "dev" || command === "run") {
   });
 }
 if (isAndroid && option("--device")) {
-  const requested = option("--device")!;
-  const inventory = spawnSync("adb", ["devices"], {encoding:"utf8"}).stdout;
-  const connected = inventory.split("\n").map(line=>line.trim().split(/\s+/)).some(fields=>fields[0]===requested && fields[1]==="device");
-  if (!connected) throw new Error(`Android device is not connected: ${requested}`);
-  const index = args.indexOf("--device");
-  if (command !== "run" && command !== "dev") {
-    if (index >= 0) args.splice(index,2);
-    else args.splice(args.findIndex(arg=>arg.startsWith("--device=")),1);
+  if (command === "package" && !args.includes("--run")) {
+    const index = args.indexOf("--device");
+    if (index >= 0) args.splice(index, 2);
+    else args.splice(args.findIndex((arg) => arg.startsWith("--device=")), 1);
+  } else {
+    const requested = option("--device")!;
+    const sdk =
+      nativeEnvironment.NSH_REAL_ANDROID_SDK ??
+      process.env.ANDROID_HOME ??
+      process.env.ANDROID_SDK_ROOT;
+    const sdkAdb = sdk ? resolve(sdk, "platform-tools/adb") : undefined;
+    const adbCommand = sdkAdb && existsSync(sdkAdb) ? sdkAdb : "adb";
+    const probe = spawnSync(adbCommand, ["devices"], { encoding: "utf8" });
+    if (probe.error) throw probe.error;
+    const inventory = probe.stdout ?? "";
+    const connected = inventory
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/))
+      .some((fields) => fields[0] === requested && fields[1] === "device");
+    if (!connected) throw new Error(`Android device is not connected: ${requested}`);
   }
 }
 if (isIos && (command === "run" || command.startsWith("probe-") || command.startsWith("linux-"))) {
@@ -148,20 +176,20 @@ const standardUiSteps =
     'await app.waitFor("发送")',
     'await app.press("compose")',
     'await app.press("connection-settings")',
-    'await app.waitFor("OpenAI / ChatGPT")',
+    'await app.waitFor("文本模型")',
     'const hadSubscription = app.texts().includes("已连接订阅账号") && !app.texts().some((t) => t.includes("OAuth refresh failed"))',
     'if (hadSubscription) await app.waitFor("gpt-6.1-sol")',
     'if (app.texts().includes("使用 ChatGPT 订阅登录")) { await app.press("oauth-start-btn"); await app.waitFor("系统浏览器登录授权"); }',
     'await app.press("back-to-face")',
     'await app.waitFor("connection-settings")',
     'await app.press("connection-settings")',
-    'await app.waitFor("OpenAI / ChatGPT")',
+    'await app.waitFor("文本模型")',
     'await app.press("nav-settings")',
     'await app.waitFor("通用设置")',
     'await app.press("appearance-light")',
     'await app.waitFor("当前生效：浅色")',
     'await app.press("nav-models")',
-    'await app.waitFor("OpenAI / ChatGPT")',
+    'await app.waitFor("文本模型")',
     `await app.screenshot(${JSON.stringify(resolve(repo, `docs/artifacts/nsh-node-compat/${uiTarget}-settings-light.png`))})`,
     'await app.press("nav-body")',
     'await app.waitFor("方向轮盘")',
@@ -172,21 +200,22 @@ const standardUiSteps =
     'await app.waitFor("connection-settings")',
     `await app.screenshot(${JSON.stringify(resolve(repo, `docs/artifacts/nsh-node-compat/${uiTarget}-face-light.png`))})`,
     'await app.press("connection-settings")',
-    'await app.waitFor("OpenAI / ChatGPT")',
-    'if (app.texts().includes("使用 ChatGPT 订阅登录")) { await app.press("oauth-start-btn"); await app.waitFor("系统浏览器登录授权"); }',
+    'await app.waitFor("文本模型")',
+    'await app.press("models-subtab-providers")',
+    'await app.waitFor("brand-custom")',
     'await app.press("back-to-face")',
     'await app.waitFor("connection-settings")',
     'await app.press("connection-settings")',
-    'await app.waitFor("OpenAI / ChatGPT")',
+    'await app.waitFor("文本模型")',
     'await app.press("nav-settings")',
     'await app.waitFor("通用设置")',
     'await app.press("appearance-dark")',
     'await app.waitFor("当前生效：深色")',
     'await app.press("nav-models")',
-    'await app.waitFor("OpenAI / ChatGPT")',
+    'await app.waitFor("文本模型")',
     `await app.screenshot(${JSON.stringify(resolve(repo, `docs/artifacts/nsh-node-compat/${uiTarget}-settings.png`))})`,
-    'await app.press("brand-zai")',
-    'await app.waitFor("标准 API (国内 BigModel)")',
+    'await app.press("models-subtab-providers")',
+    'await app.waitFor("brand-custom")',
     `await app.screenshot(${JSON.stringify(resolve(repo, `docs/artifacts/nsh-node-compat/${uiTarget}-settings-zai.png`))})`,
     'await app.press("model-tab-voice")',
     'await app.waitFor("语音服务")',
@@ -221,6 +250,7 @@ const bilingualUiSteps = [
     "await app.press(\"nav-models\")",
     "await app.waitFor(\"Models\")",
     `await app.screenshot(${JSON.stringify(resolve(repo, "docs/artifacts/multilingual/ios-models-en.png"))})`,
+    "await app.press(\"models-subtab-providers\")",
     "await app.press(\"brand-custom\")",
     "await app.waitFor(\"Custom endpoint · Selectable protocol\")",
     `await app.screenshot(${JSON.stringify(resolve(repo, "docs/artifacts/multilingual/ios-custom-en.png"))})`,
@@ -249,7 +279,7 @@ const bilingualUiSteps = [
 const uiSteps = command === "ui-bilingual-ios" ? bilingualUiSteps : command.startsWith("ui-miot-") ? [
   'await app.waitFor("陪伴待机", {timeout:15000})',
   'await app.press("connection-settings")',
-  'await app.waitFor("OpenAI / ChatGPT")',
+  'await app.waitFor("文本模型")',
   'await app.press("nav-home")',
   'await app.waitFor("我的设备")',
   'await app.press("home-tab-services")',
@@ -398,5 +428,16 @@ if (
   const name = option("--name") ??
     JSON.parse(readFileSync(resolve(app, "nsh.json"), "utf8")).name;
   patchIosApp(resolve(app, out, `${name}.app`));
+}
+if (
+  result.status === 0 &&
+  androidRelease &&
+  (option("--format") ?? "apk") === "apk"
+) {
+  const out = option("--out") ?? option("-o") ?? ".nsh/out";
+  const name =
+    option("--name") ??
+    JSON.parse(readFileSync(resolve(app, "nsh.json"), "utf8")).name;
+  verifyAndroidReleaseApk(resolve(app, out, `${name}.apk`), nativeEnvironment);
 }
 process.exitCode = result.status ?? 1;

@@ -8,13 +8,16 @@ export function applyMute(this: SessionRuntime, value: boolean): void {
   this.muted = value;
   if (!value) {
     this.idleHoldUntilMs = 0;
+  } else {
+    this.stopWakePreCapture();
+    this.preCaptureActive = false;
   }
   this.options.audio.setMuted(value);
+  this.audioPipeline.clearCapture();
+  this.publish({ muted: value });
   if (this.phase !== "listening" && this.phase !== "speaking") {
     return;
   }
-  this.audioPipeline.clearCapture();
-  this.publish({ muted: value });
   const frame = this.options.protocol.encodeMute(value);
   if (frame) {
     void this.send(frame).catch((error) => {
@@ -107,7 +110,7 @@ export function applyInterrupt(
   });
 
   const waitForMossRun = options?.cancelNotice && this.options.protocol.providerId === "moss" &&
-    !this.serverResponseDone && (!this.responseId || !this.turnId);
+    !this.serverResponseDone && !this.responseId;
   this.discardOutput = this.options.protocol.providerId === "doubao" ||
     Boolean(cancelEventId) || Boolean(waitForMossRun);
   this.cancelEventId = cancelEventId ?? "";
@@ -171,6 +174,7 @@ export function finishResponseCancellation(this: SessionRuntime, responseId: str
   this.responseId = "";
   this.turnId = "";
   if (this.toolsRunning === 0 && this.turnActivity !== "user_speaking") {
+    this.silenceSince = Date.now();
     this.resumeWaiting();
   }
 }
@@ -182,9 +186,10 @@ export function flushStoppedPlayback(
 ): void {
   const queuedMs = this.options.audio.status().queuedPlaybackMs;
   const progress = this.audioPipeline.stopProgress(queuedMs);
+  const canSend = Boolean(this.socket && this.phase !== "connecting");
   for (const chunk of progress.completedChunks) {
     const frame = this.options.protocol.encodePlaybackChunkCompleted?.(chunk);
-    if (frame) {
+    if (frame && canSend) {
       void this.send(frame).catch(() => {});
     }
   }
@@ -198,7 +203,7 @@ export function flushStoppedPlayback(
       turnId: stoppedTurnId,
       playedMs,
     });
-    if (frame) {
+    if (frame && canSend) {
       void this.send(frame).catch(() => {});
     }
   }

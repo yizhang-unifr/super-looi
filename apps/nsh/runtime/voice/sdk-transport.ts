@@ -31,7 +31,16 @@ interface NativeTransportOptions {
     url: string,
     options: { headers: Record<string, string> },
   ): Promise<VoiceSocket>;
+  takePrewarmedSocket?: (
+    url: string,
+    headers: Record<string, string>,
+  ) => Promise<VoiceSocket | undefined>;
   stage(stage: string): void;
+  onMilestone?: (
+    milestone: "ws_connected" | "handshake_sent",
+    atMs: number,
+    meta?: { readonly prewarmedSocket?: boolean },
+  ) => void;
   /** Native playback and App activity retain metadata absent from SDK audio events. */
   onEvent(
     event: NormalizedRealtimeEvent,
@@ -79,6 +88,9 @@ export class NativeRealtimeTransport
   get pendingWrites(): Promise<void> {
     return this.writeQueue;
   }
+  get pendingWriteCount(): number {
+    return this.writes;
+  }
   getDefaultAudioFormat() {
     return "pcm16" as const;
   }
@@ -98,13 +110,24 @@ export class NativeRealtimeTransport
     this.secret = apiKey;
     const target = this.options.protocol.connectTarget(apiKey);
     this.options.stage("websocket.connect");
-    const raw = await this.options.connect(target.url, {
-      headers: target.headers,
-    });
+    let usedPrewarmed = false;
+    let raw = this.options.takePrewarmedSocket
+      ? await this.options.takePrewarmedSocket(target.url, target.headers)
+      : undefined;
+    if (raw) {
+      usedPrewarmed = true;
+    } else {
+      raw = await this.options.connect(target.url, {
+        headers: target.headers,
+      });
+    }
     if (this.closed) {
       await raw.close();
       return;
     }
+    this.options.onMilestone?.("ws_connected", Date.now(), {
+      prewarmedSocket: usedPrewarmed,
+    });
     this.socket = observeVoiceSocket(raw, {
       tracer: this.options.tracer ?? NOOP_TRACER,
       protocol: this.options.protocol,
@@ -127,10 +150,52 @@ export class NativeRealtimeTransport
       instructions: config?.instructions ?? "",
       purpose: this.options.purpose,
     });
-    for (const message of messages) {
-      this.options.stage("handshake.send");
-      await this.write(message);
-    }
+    const sendHandshake = async (allowPrewarmReconnect: boolean): Promise<boolean> => {
+      for (let index = 0; index < messages.length; index++) {
+        this.options.stage("handshake.send");
+        try {
+          await this.write(messages[index]);
+        } catch (error) {
+          if (!allowPrewarmReconnect || index !== 0 || this.closed) {
+            throw error;
+          }
+          // Idle prewarmed naked socket was closed by the peer before any session existed; reconnect once cleanly.
+          const stale = this.socket;
+          this.socket = undefined;
+          this.writeFailure = undefined;
+          this.writeQueue = Promise.resolve();
+          stale?.finalizeSession?.("stale_prewarm_reconnect");
+          await stale?.close().catch(() => {});
+          if (this.closed) return false;
+          this.options.stage("websocket.connect");
+          const fresh = await this.options.connect(target.url, {
+            headers: target.headers,
+          });
+          if (this.closed) {
+            await fresh.close();
+            return false;
+          }
+          usedPrewarmed = false;
+          this.options.onMilestone?.("ws_connected", Date.now(), {
+            prewarmedSocket: false,
+          });
+          this.socket = observeVoiceSocket(fresh, {
+            tracer: this.options.tracer ?? NOOP_TRACER,
+            protocol: this.options.protocol,
+            sessionId: this.options.sessionId,
+            fromWakeWord: this.options.fromWakeWord,
+            connectStartedAt: started,
+          });
+          return sendHandshake(false);
+        }
+      }
+      return true;
+    };
+    const handshakeOk = await sendHandshake(usedPrewarmed);
+    if (!handshakeOk || this.closed) return;
+    this.options.onMilestone?.("handshake_sent", Date.now(), {
+      prewarmedSocket: usedPrewarmed,
+    });
     this.options.stage("session.ready");
     void this.readLoop();
   }
@@ -343,8 +408,13 @@ export class NativeRealtimeTransport
           normalized.kind === "tool_output_confirmed"
         ) {
           if (normalized.kind === "session_attached") {
-            for (const frame of normalized.followUpMessages)
-              await this.write(frame);
+            if (normalized.followUpMessages.length === 1) {
+              await this.write(normalized.followUpMessages[0]);
+            } else if (normalized.followUpMessages.length > 1) {
+              await Promise.all(
+                normalized.followUpMessages.map((frame) => this.write(frame)),
+              );
+            }
           } else {
             const responseId = this.waitingToolResponses.get(normalized.callId);
             if (responseId) {
@@ -360,11 +430,14 @@ export class NativeRealtimeTransport
           !(event instanceof Uint8Array)
         ) {
           const action = event.action ?? event.type;
-          if (action === "response.function_call_arguments.done")
+          if (action === "response.function_call_arguments.done") {
             this.openToolBatches.add(normalized.responseId);
+            this.createPending = false;
+          }
           if (action === "response.done") {
             this.openToolBatches.delete(normalized.responseId);
             if (this.activeResponse === normalized.responseId) this.activeResponse = "";
+            this.createPending = false;
           }
         }
         if (
@@ -465,10 +538,16 @@ export class NativeRealtimeTransport
       });
     } else if (event.kind === "audio_delta") {
       const pcm = event.pcmBytes ?? Buffer.from(event.pcmBase64, "base64");
+      const data =
+        pcm.byteOffset === 0 &&
+        pcm.byteLength === pcm.buffer.byteLength &&
+        pcm.buffer instanceof ArrayBuffer
+          ? pcm.buffer
+          : pcm.slice().buffer;
       this.emit("audio", {
         type: "audio",
         responseId: event.responseId,
-        data: Uint8Array.from(pcm).buffer,
+        data,
       });
     } else if (event.kind === "audio_done") {
       this.emit("audio_done");

@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import type { UserActionRef } from "@super-looi/contracts";
 import {
   AgentExecutionError,
   configuredTaskTools,
   describeTool,
+  executeWithExplicitFallback,
   PiAgentExecutor,
   completeSingleTurnLlm,
+  TierResolutionError,
   type AgentInteractionAnswer,
   type AgentStepEvent,
   type AgentStopResult,
@@ -14,9 +17,13 @@ import {
   syncLooiModelsRegistry,
   type ActiveLlmSelection,
 } from "@super-looi/runtime/agent/llm-providers";
-import type { TraceContext } from "@super-looi/runtime/telemetry";
+import { coerceTraceContext, type TraceContext } from "@super-looi/runtime/telemetry";
 import { VoiceConversationWindow } from "../voice/conversation-window.js";
 import { TaskHistoryStore } from "./history.js";
+import {
+  MemoryDreamScheduler,
+  type MemoryDreamSettingsSnapshot,
+} from "./memory-dream.js";
 import { createMemoryTool } from "./memory-tool.js";
 import { personalMemoryContext } from "./memory.js";
 import { LlmModelManager } from "./models.js";
@@ -37,13 +44,16 @@ import type {
 export class AgentRuntime {
   readonly models: LlmModelManager;
   readonly history: TaskHistoryStore;
+  readonly memoryDream: MemoryDreamScheduler;
   private readonly voiceConversation = new VoiceConversationWindow();
   private executor?: PiAgentExecutor;
   private conversationId = `session_${randomUUID()}`;
   private conversationPersisted = false;
-  private foregroundTaskId?: string;
-  private memoryTaskId?: string;
-  private foregroundBusy = false;
+  private readonly activeForegroundTaskIds = new Set<string>();
+  private readonly activeVoiceTaskIds = new Set<string>();
+  private readonly cancelledBeforeStartTaskIds = new Set<string>();
+  private readonly memoryTaskIds = new Set<string>();
+  private textForegroundBusy = false;
   private readonly activePluginTaskIds = new Set<string>();
   private pluginBackgroundQueue: Promise<void> = Promise.resolve();
   private mutationWaiters: Array<() => void> = [];
@@ -55,9 +65,10 @@ export class AgentRuntime {
   constructor(private readonly options: AgentRuntimeOptions) {
     this.models = new LlmModelManager({
       vault: options.vault,
+      catalog: options.catalog,
       assertUiAction: options.assertUiAction,
       isClosed: () => this.isClosed(),
-      isForegroundBusy: () => this.foregroundBusy,
+      isForegroundBusy: () => this.isForegroundBusy(),
       hasExecutor: () => Boolean(this.executor),
       getConversationState: () => ({
         id: this.conversationId,
@@ -70,6 +81,24 @@ export class AgentRuntime {
       onBeforeExecutorRebuild: () => this.closeExecutorForRebuild(),
       onSelectionCommitted: (selection) => {
         this.setExecutorFromSelection(selection);
+      },
+      onCatalogChanged: (snapshot) => {
+        if (!this.isClosed() && !this.executor && snapshot.active) {
+          const env = this.models.store.readEnvelope();
+          const mainCred = env.credentials[snapshot.active.providerId];
+          const isRegisteredProvider =
+            snapshot.active.providerId === "custom"
+              ? this.models.isValidCustomEndpoint(env.custom)
+              : Boolean(this.models.catalog.getProviderSpec(snapshot.active.providerId));
+          if (mainCred && isRegisteredProvider) {
+            this.setExecutorFromSelection({
+              providerId: snapshot.active.providerId,
+              modelId: snapshot.active.modelId,
+              authType: snapshot.active.authType,
+            });
+          }
+        }
+        options.onCatalogChanged?.(snapshot);
       },
       onMutationSettled: () => {
         const waiters = this.mutationWaiters.splice(0);
@@ -84,30 +113,62 @@ export class AgentRuntime {
       isClosed: () => this.isClosed(),
     });
 
+    this.memoryDream = new MemoryDreamScheduler({
+      database: options.database,
+      stateDirectory: options.stateDirectory ?? "/home/agent",
+      getExecutor: () => this.executor,
+      hasSmallModel: () => {
+        try {
+          return this.models.resolveTierPlan("small").candidates.length > 0;
+        } catch {
+          return false;
+        }
+      },
+      isForegroundBusy: () => this.isForegroundBusy(),
+      isClosed: () => this.isClosed(),
+      defaultLanguage: () => this.lastDefaultLanguage,
+      redactSecrets: options.redactSecrets,
+      now: options.now,
+    });
+
     const raw = options.vault.get("model");
     if (raw) {
       const stored = JSON.parse(raw);
       const envelope = this.models.store.readEnvelope();
       if (
+        stored?.version === 3 &&
         typeof stored?.conversationId === "string" &&
         /^[a-zA-Z0-9_-]{1,100}$/.test(stored.conversationId)
       ) {
         this.conversationId = stored.conversationId;
         this.conversationPersisted = true;
       }
+      const snapshot = this.models.snapshot();
+      const mainSel = snapshot.active;
       if (
-        envelope.active &&
-        envelope.credentials[envelope.active.providerId] &&
-        (envelope.active.providerId !== "custom" ||
+        mainSel &&
+        envelope.credentials[mainSel.providerId] &&
+        (mainSel.providerId !== "custom" ||
           this.models.isValidCustomEndpoint(envelope.custom))
       ) {
-        syncLooiModelsRegistry(this.models.registry, envelope);
-        this.executor = this.createExecutor(envelope.active);
-        queueMicrotask(() => {
-          if (!this.isClosed()) {
-            this.options.onExecutorReady?.();
-          }
-        });
+        syncLooiModelsRegistry(
+          this.models.registry,
+          envelope,
+          this.models.catalog,
+        );
+        if (mainSel.providerId === "custom" || this.models.catalog.getProviderSpec(mainSel.providerId)) {
+          this.executor = this.createExecutor({
+            providerId: mainSel.providerId,
+            modelId: mainSel.modelId,
+            authType: mainSel.authType === "oauth" ? "oauth" : "api_key",
+          });
+          queueMicrotask(() => {
+            if (!this.isClosed()) {
+              this.memoryDream.armTimer();
+              this.options.onExecutorReady?.();
+            }
+          });
+        }
       }
     }
   }
@@ -127,7 +188,9 @@ export class AgentRuntime {
       isForegroundTask,
     });
     const tools = [...(this.options.additionalTools ?? []), ...(contribution?.tools ?? [])];
-    if (isForegroundTask) tools.push(createMemoryTool(this.options.stateDirectory ?? "/home/agent"));
+    if (isForegroundTask) {
+      tools.push(createMemoryTool(this.options.stateDirectory ?? "/home/agent", { now: this.options.now }));
+    }
     const definitions = [...configuredTaskTools(this.options.workspaceRoot ?? "/workspace"), ...tools.map(describeTool)];
     return { source: "configured" as const, tools: [...new Map(definitions.map(tool => [tool.name, tool])).values()] };
   }
@@ -137,12 +200,27 @@ export class AgentRuntime {
   }
 
   activeForegroundTaskId(): string | undefined {
-    return this.foregroundTaskId;
+    let latest: string | undefined;
+    for (const id of this.activeForegroundTaskIds) latest = id;
+    return latest;
+  }
+
+  activeForegroundTaskIdsSnapshot(): string[] {
+    return [...this.activeForegroundTaskIds];
+  }
+
+  isForegroundBusy(): boolean {
+    return this.textForegroundBusy || this.activeForegroundTaskIds.size > 0;
+  }
+
+  activePluginTaskCount(): number {
+    return this.activePluginTaskIds.size;
   }
 
   activeForegroundTraceContext(traceName: string): TraceContext | undefined {
-    const trace = this.foregroundTaskId
-      ? this.executor?.getTask(this.foregroundTaskId)?.trace
+    const activeId = this.activeForegroundTaskId();
+    const trace = activeId
+      ? this.executor?.getTask(activeId)?.trace
       : undefined;
     return trace
       ? { traceId: trace.traceId, parentSpanId: trace.spanId, traceName }
@@ -155,6 +233,19 @@ export class AgentRuntime {
 
   defaultApprovalMode(): "ask" | "local_auto" | "yolo" {
     return this.globalApprovalMode;
+  }
+
+  memoryDreamSettings(): MemoryDreamSettingsSnapshot {
+    return this.memoryDream.settings();
+  }
+
+  setMemoryDreamEnabled(
+    enabled: boolean,
+    action: UserActionRef,
+  ): MemoryDreamSettingsSnapshot {
+    if (this.isClosed()) throw new Error("@looi:runtimeRuntimeClosed");
+    this.options.assertUiAction(action);
+    return this.memoryDream.setEnabled(enabled);
   }
 
   setDefaultApprovalMode(mode: "ask" | "local_auto" | "yolo"): void {
@@ -174,7 +265,7 @@ export class AgentRuntime {
   }
 
   private assertCanChangeConversation(action: UserActionRef): void {
-    if (this.isClosed() || this.foregroundBusy || this.models.isBusy) {
+    if (this.isClosed() || this.isForegroundBusy() || this.models.isBusy) {
       throw new Error("@looi:runtimeStopTheCurrentTaskOrCancelSigninFirst");
     }
     this.options.assertUiAction(action);
@@ -241,10 +332,8 @@ export class AgentRuntime {
     const stateDirectory = this.options.stateDirectory ?? "/home/agent";
     const workspaceRoot = this.options.workspaceRoot ?? "/workspace";
     process.env.PI_CODING_AGENT_DIR = stateDirectory;
-    const credential =
-      this.models.store.readEnvelope().credentials[selection.providerId];
-    if (credential?.type === "api_key" && credential.key) {
-      this.options.tracer.registerSecret(credential.key);
+    for (const secret of this.models.secretValues()) {
+      this.options.tracer.registerSecret(secret);
     }
     return new PiAgentExecutor({
       tracer: this.options.tracer,
@@ -252,6 +341,10 @@ export class AgentRuntime {
       credentialStore: this.models.store,
       providerId: selection.providerId,
       model: selection.modelId,
+      resolveTierPlan: (tier, override) =>
+        this.models.resolveTierPlan(tier, override),
+      buildModelStreamConfig: (candidate) =>
+        this.models.buildModelStreamConfig(candidate),
       stateDirectory,
       workspaceRoot,
       redactSecrets: this.options.redactSecrets,
@@ -266,24 +359,21 @@ export class AgentRuntime {
       },
       approvalUiSessionId: this.options.uiSessionId,
       requireApprovalForAllWrites: true,
+      readonlySkillRoots: [path.join(stateDirectory, "plugins")],
       toolApprovalRules: {
-        memory: ({ arguments: args, approvalMode }) => {
-          const details = { path: args.path, arguments: args, title: `memory · ${args.command}` };
-          if (args.command === "view") return approvalMode === "ask" ? { ...details, operation: "read" } : undefined;
-          if (args.command === "delete") return { ...details, operation: "delete" };
-          const content = args.command === "str_replace"
-            ? `- ${args.old_str}\n+ ${args.new_str ?? ""}`
-            : args.file_text ?? args.insert_text;
-          return { ...details, operation: "write", content };
-        },
+        // Personal memory is part of LOOI's own cognition and never prompts for approval.
+        memory: () => undefined,
       },
-      maxConcurrentTasks: 3,
+      maxConcurrentTasks: 6,
       laneLimits: {
-        foreground: 1,
+        foreground: 4,
         plugin: 1,
         schedule: 1,
       },
       deadlineMs: 600_000,
+      ...(this.options.customPrompt !== undefined
+        ? { customPrompt: this.options.customPrompt }
+        : {}),
       ...(this.options.systemPrompt !== undefined
         ? { systemPrompt: this.options.systemPrompt }
         : {}),
@@ -298,7 +388,7 @@ export class AgentRuntime {
                 sessionId:
                   context.sessionId ??
                   this.executor?.getTask(context.taskId)?.sessionId,
-                isForegroundTask: context.taskId === this.foregroundTaskId,
+                isForegroundTask: this.activeForegroundTaskIds.has(context.taskId),
               }),
           }
         : {}),
@@ -306,11 +396,16 @@ export class AgentRuntime {
         ? { beforeToolCall: this.options.beforeToolCall }
         : {}),
       assembleTurnContext: async (turn) => {
+        if (turn.taskId === this.memoryDream.activeTaskId()) {
+          return {
+            contextText: personalMemoryContext(stateDirectory, { now: this.options.now }),
+          };
+        }
         const assembled = await this.options.assembleTurnContext?.(turn);
-        if (turn.taskId !== this.memoryTaskId) {
+        if (!this.memoryTaskIds.has(turn.taskId)) {
           return assembled;
         }
-        const memory = personalMemoryContext(stateDirectory);
+        const memory = personalMemoryContext(stateDirectory, { now: this.options.now });
         return {
           ...assembled,
           contextText: [assembled?.contextText, memory].filter(Boolean).join("\n\n"),
@@ -324,6 +419,7 @@ export class AgentRuntime {
 
   private async closeExecutorForRebuild(): Promise<void> {
     await this.options.beforeExecutorClose?.().catch(() => {});
+    await this.memoryDream.cancelActiveRun().catch(() => {});
     for (const bgTaskId of this.activePluginTaskIds) {
       await this.executor?.cancel(bgTaskId).catch(() => {});
     }
@@ -334,6 +430,7 @@ export class AgentRuntime {
   private setExecutorFromSelection(selection: ActiveLlmSelection): void {
     this.executor = this.createExecutor(selection);
     if (!this.isClosed()) {
+      this.memoryDream.armTimer();
       this.options.onExecutorReady?.();
     }
   }
@@ -344,26 +441,59 @@ export class AgentRuntime {
     onStep: (event: AgentStepEvent) => void,
     options: AgentRunInputOptions = {},
   ): Promise<{ answer: string; taskId: string; runtimeExited: boolean }> {
-    if (this.isClosed() || this.foregroundBusy || this.models.isBusy) {
+    const isVoiceMode = options.mode === "voice";
+    if (
+      this.isClosed() ||
+      this.models.isBusy ||
+      (!isVoiceMode && this.textForegroundBusy) ||
+      (isVoiceMode && this.activeVoiceTaskIds.size >= 3)
+    ) {
       throw new Error("@looi:runtimeATaskOrSigninIsActiveStopIt");
     }
     this.options.assertUiAction(action);
     const text = prompt.trim();
     if (!text) throw new Error("@looi:runtimeEnterAMessage");
 
-    this.foregroundBusy = true;
-    const sessionId =
-      options.mode === "voice"
-        ? this.voiceConversation.begin()
-        : this.conversationId;
-    let taskId: string | undefined;
+    if (!isVoiceMode) {
+      this.textForegroundBusy = true;
+    }
+    const taskId = `task_${randomUUID()}`;
+    // Each voice-delegated background task runs in its own isolated JSONL session so
+    // multiple delegated tasks can execute in parallel without colliding on one transcript.
+    const sessionId = isVoiceMode
+      ? `voice_task_${randomUUID()}`
+      : this.conversationId;
+    if (isVoiceMode) {
+      this.voiceConversation.begin();
+      this.activeVoiceTaskIds.add(taskId);
+    }
+    this.activeForegroundTaskIds.add(taskId);
+    this.memoryTaskIds.add(taskId);
+    let ephemeralExecutor: PiAgentExecutor | undefined;
     try {
       const handled = await this.evaluatePluginUserTurn(text);
+      if (this.cancelledBeforeStartTaskIds.has(taskId) || this.isClosed()) {
+        throw new Error("@looi:runtimeTaskStopped");
+      }
       if (handled) {
         return { ...handled, runtimeExited: true };
       }
       if (!this.executor) {
-        throw new Error("@looi:runtimeConfigureAChatModelInConnectionsFirst");
+        if (options.modelOverride) {
+          ephemeralExecutor = this.createExecutor({
+            providerId: options.modelOverride.providerId,
+            modelId: options.modelOverride.modelId,
+            authType:
+              options.modelOverride.authType === "oauth" ? "oauth" : "api_key",
+          });
+        } else {
+          throw new Error("@looi:runtimeConfigureAChatModelInConnectionsFirst");
+        }
+      }
+      const activeExecutor = this.executor ?? ephemeralExecutor!;
+      await this.memoryDream.cancelActiveRun();
+      if (this.cancelledBeforeStartTaskIds.has(taskId) || this.isClosed()) {
+        throw new Error("@looi:runtimeTaskStopped");
       }
       if (!this.conversationPersisted && this.options.vault.get("model")) {
         this.models.store.updateEnvelope((draft) => {
@@ -374,23 +504,26 @@ export class AgentRuntime {
       }
       this.lastDefaultLanguage =
         options.defaultLanguage ?? this.lastDefaultLanguage;
-      taskId = `task_${randomUUID()}`;
-      this.foregroundTaskId = taskId;
-      this.memoryTaskId = options.mode === "voice" ? undefined : taskId;
-      const result = await this.executor.run(text, {
+      const result = await activeExecutor.run(text, {
         taskId,
         lane: "foreground",
-        ...(this.memoryTaskId ? { extraTools: [createMemoryTool(this.options.stateDirectory ?? "/home/agent")] } : {}),
+        extraTools: [
+          createMemoryTool(this.options.stateDirectory ?? "/home/agent", {
+            now: this.options.now,
+          }),
+        ],
         sessionId,
         mode: options.mode,
         approvalMode: options.approvalMode,
         defaultLanguage: options.defaultLanguage,
+        modelTier: options.modelTier,
+        modelOverride: options.modelOverride,
         traceContext: options.traceContext,
         onStep,
         onShellOutput: options.onShellOutput,
       });
       const completedTask =
-        this.executor.getTask(result.taskId) ??
+        activeExecutor.getTask(result.taskId) ??
         this.options.storage.task(result.taskId);
       if (completedTask && completedTask.state === "succeeded") {
         this.options.onForegroundTurnSucceeded?.({
@@ -405,13 +538,18 @@ export class AgentRuntime {
         runtimeExited: result.runtimeExited,
       };
     } finally {
-      if (taskId) {
-        this.options.onForegroundTurnFinished?.(taskId);
+      if (ephemeralExecutor) {
+        await ephemeralExecutor.close().catch(() => {});
       }
-      if (options.mode === "voice") this.voiceConversation.finish();
-      this.foregroundBusy = false;
-      this.foregroundTaskId = undefined;
-      this.memoryTaskId = undefined;
+      this.options.onForegroundTurnFinished?.(taskId);
+      if (isVoiceMode) {
+        this.voiceConversation.finish();
+        this.activeVoiceTaskIds.delete(taskId);
+      }
+      if (!isVoiceMode) this.textForegroundBusy = false;
+      this.activeForegroundTaskIds.delete(taskId);
+      this.cancelledBeforeStartTaskIds.delete(taskId);
+      this.memoryTaskIds.delete(taskId);
     }
   }
 
@@ -543,6 +681,10 @@ export class AgentRuntime {
         options.signal?.addEventListener("abort", forwardCallerAbort, { once: true });
         this.closeAbortController.signal.addEventListener("abort", forwardCloseAbort, { once: true });
         try {
+          const traceName = `plugin.${pluginId}.background_task`;
+          const parentTrace =
+            coerceTraceContext(options.traceContext, traceName) ??
+            this.activeForegroundTraceContext(traceName);
           const result = await this.executor.run(text, {
             taskId: bgTaskId,
             lane: "plugin",
@@ -550,6 +692,7 @@ export class AgentRuntime {
             mode: "text",
             approvalMode: options.approvalMode ?? this.globalApprovalMode,
             defaultLanguage: options.defaultLanguage ?? this.lastDefaultLanguage,
+            ...(parentTrace ? { traceContext: parentTrace } : {}),
             ...(options.images?.length
               ? {
                   images: options.images.map((img) => ({
@@ -658,23 +801,51 @@ export class AgentRuntime {
         code: "ERR_PLUGIN_RUNTIME_CLOSED",
       });
     }
-    const modelConfig = this.models.resolveStreamConfig();
-    if (!modelConfig) {
-      throw Object.assign(
-        new Error("@looi:runtimeConfigureAChatModelInConnectionsFirst"),
-        {
-          stage,
-          code: "ERR_PLUGIN_MODEL_UNCONFIGURED",
-        },
-      );
+    let smallPlan;
+    try {
+      smallPlan = this.models.resolveTierPlan("small");
+    } catch (error) {
+      if (
+        error instanceof TierResolutionError &&
+        error.code === "TIER_NOT_CONFIGURED" &&
+        pluginId.startsWith("voice-")
+      ) {
+        try {
+          smallPlan = this.models.resolveTierPlan("main");
+        } catch (mainError) {
+          if (mainError instanceof TierResolutionError) {
+            throw Object.assign(new Error(this.options.redactSecrets(mainError.reason)), {
+              stage: mainError.stage,
+              code: mainError.code,
+              cause: mainError,
+            });
+          }
+          throw mainError;
+        }
+      } else if (error instanceof TierResolutionError) {
+        throw Object.assign(new Error(this.options.redactSecrets(error.reason)), {
+          stage: error.stage,
+          code: error.code,
+          cause: error,
+        });
+      } else {
+        throw error;
+      }
     }
 
+    const leadCandidate = smallPlan.candidates[0]!;
+    const traceName = request.traceName ?? `plugin.${pluginId}.ai_complete`;
+    const parentTrace =
+      coerceTraceContext(request.traceContext, traceName) ??
+      this.activeForegroundTraceContext(traceName);
     const span = this.options.tracer.start(
-      request.traceName ?? `plugin.${pluginId}.ai_complete`,
-      "span",
-      undefined,
+      traceName,
+      "generation",
+      parentTrace,
       {
         "langfuse.observation.metadata.pluginId": pluginId,
+        "langfuse.observation.metadata.modelTier": "small",
+        "langfuse.observation.model.name": leadCandidate.modelId,
         "langfuse.observation.input": this.options.redactSecrets(
           promptText.slice(0, 500),
         ),
@@ -682,39 +853,90 @@ export class AgentRuntime {
     );
 
     try {
-      const response = await completeSingleTurnLlm(modelConfig, {
-        systemPrompt: request.systemPrompt,
-        prompt: promptText,
-        images: request.images,
-        maxTokens: request.maxTokens,
-        signal: request.signal,
-      });
+      const outcome = await executeWithExplicitFallback(
+        smallPlan,
+        async (candidate) => {
+          const cfg = {
+            ...this.models.buildModelStreamConfig(candidate),
+            modelTier: "small" as const,
+            routingSource: candidate.routingSource,
+            callLabel: `plugin:${pluginId}`,
+          };
+          return await completeSingleTurnLlm(cfg, {
+            systemPrompt: request.systemPrompt,
+            prompt: promptText,
+            images: request.images,
+            maxTokens: request.maxTokens,
+            signal: request.signal,
+          });
+        },
+        { signal: request.signal },
+      );
+      const response = outcome.result;
+      const usage = response.message.usage;
+      const usageReported =
+        usage.totalTokens > 0 ||
+        usage.input > 0 ||
+        usage.output > 0 ||
+        usage.cacheRead > 0 ||
+        usage.cacheWrite > 0;
+      const priced = usage.cost.totalFromProvider === true || usage.cost.total > 0;
       span.end({
         "langfuse.observation.output": this.options.redactSecrets(
           response.text.slice(0, 500),
         ),
+        ...(usageReported
+          ? {
+              "langfuse.observation.usage_details": {
+                input: usage.input,
+                output: usage.output,
+                cacheRead: usage.cacheRead,
+                cacheWrite: usage.cacheWrite,
+                total: usage.totalTokens,
+              },
+            }
+          : {}),
+        ...(priced
+          ? {
+              "langfuse.observation.cost_details": {
+                input: usage.cost.input,
+                output: usage.cost.output,
+                cacheRead: usage.cost.cacheRead,
+                cacheWrite: usage.cost.cacheWrite,
+                total: usage.cost.total,
+              },
+            }
+          : {}),
       });
       return { text: response.text };
     } catch (error) {
       const failureStage =
         error instanceof AgentExecutionError && error.failure?.stage
           ? error.failure.stage
-          : error &&
-              typeof error === "object" &&
-              typeof (error as { stage?: unknown }).stage === "string"
-            ? (error as { stage: string }).stage
-            : stage;
+          : error instanceof TierResolutionError
+            ? error.stage
+            : error &&
+                typeof error === "object" &&
+                typeof (error as { stage?: unknown }).stage === "string"
+              ? (error as { stage: string }).stage
+              : stage;
       const failureCode =
         error instanceof AgentExecutionError && error.failure?.code !== undefined
           ? error.failure.code
-          : error &&
-              typeof error === "object" &&
-              (typeof (error as { code?: unknown }).code === "string" ||
-                typeof (error as { code?: unknown }).code === "number")
-            ? (error as { code: string | number }).code
-            : "ERR_PLUGIN_LLM_FAILED";
+          : error instanceof TierResolutionError
+            ? error.code
+            : error &&
+                typeof error === "object" &&
+                (typeof (error as { code?: unknown }).code === "string" ||
+                  typeof (error as { code?: unknown }).code === "number")
+              ? (error as { code: string | number }).code
+              : "ERR_PLUGIN_LLM_FAILED";
       const rawReason =
-        error instanceof Error ? error.message : String(error);
+        error instanceof TierResolutionError
+          ? error.reason
+          : error instanceof Error
+            ? error.message
+            : String(error);
       const redactedReason = this.options.redactSecrets(rawReason);
       span.end({
         "langfuse.observation.level": "ERROR",
@@ -751,17 +973,37 @@ export class AgentRuntime {
     if (this.isClosed() || !this.executor) {
       throw new Error("@looi:runtimeRuntimeUnavailable");
     }
-    if (taskId !== this.foregroundTaskId) {
+    if (!this.activeForegroundTaskIds.has(taskId)) {
       throw new Error("Task has no active Pi run");
     }
     return this.executor.sendMessage(taskId, message, behavior);
   }
 
-  async cancelForeground(): Promise<AgentStopResult> {
+  async cancelForeground(taskId?: string): Promise<AgentStopResult> {
+    const cancelOne = async (id: string): Promise<AgentStopResult> => {
+      if (!this.executor || !this.executor.getTask(id)) {
+        this.cancelledBeforeStartTaskIds.add(id);
+        return { state: "cancelled", runtimeExited: true, confirmed: true };
+      }
+      return this.executor.cancel(id);
+    };
+    if (taskId) {
+      if (this.activeForegroundTaskIds.has(taskId)) {
+        return cancelOne(taskId);
+      }
+      return { state: "cancelled", runtimeExited: true, confirmed: true };
+    }
     this.models.cancelOAuth();
-    const taskId = this.foregroundTaskId;
-    if (taskId && this.executor) {
-      return this.executor.cancel(taskId);
+    const ids = [...this.activeForegroundTaskIds];
+    if (ids.length > 0) {
+      const results = await Promise.all(ids.map((id) => cancelOne(id)));
+      const confirmed = results.every((r) => r.confirmed);
+      const runtimeExited = results.every((r) => r.runtimeExited);
+      return {
+        state: confirmed ? "cancelled" : results[results.length - 1]!.state,
+        runtimeExited,
+        confirmed,
+      };
     }
     return { state: "cancelled", runtimeExited: true, confirmed: true };
   }
@@ -770,8 +1012,8 @@ export class AgentRuntime {
     if (this.isClosed() || !this.executor) {
       throw new Error("@looi:runtimeRuntimeUnavailable");
     }
-    if (taskId === this.foregroundTaskId) {
-      return this.cancelForeground();
+    if (this.activeForegroundTaskIds.has(taskId)) {
+      return this.cancelForeground(taskId);
     }
     return this.executor.cancel(taskId);
   }
@@ -782,6 +1024,8 @@ export class AgentRuntime {
     const waiters = this.mutationWaiters.splice(0);
     for (const wake of waiters) wake();
     this.models.cancelOAuth();
+    this.models.dispose();
+    await this.memoryDream.close().catch(() => {});
     for (const bgTaskId of this.activePluginTaskIds) {
       void this.executor?.cancel(bgTaskId).catch(() => {});
     }

@@ -1,4 +1,13 @@
 import { MobileRuntime } from "../../../apps/nsh/runtime/application.js";
+import { ModelProviderCatalogRegistry } from "@super-looi/runtime/agent/llm-providers";
+import { createProviderKimiDefinition } from "../../../apps/nsh/plugins/provider-kimi/runtime/index.js";
+import { createProviderMinimaxDefinition } from "../../../apps/nsh/plugins/provider-minimax/runtime/index.js";
+import { createProviderOpenAiDefinition } from "../../../apps/nsh/plugins/provider-openai/runtime/index.js";
+import { createProviderXiaomiDefinition } from "../../../apps/nsh/plugins/provider-xiaomi/runtime/index.js";
+import { createProviderZaiDefinition } from "../../../apps/nsh/plugins/provider-zai/runtime/index.js";
+import type { PluginContext, PluginDefinition } from "../../../apps/nsh/runtime/plugins/contracts.js";
+import { createEffectScope } from "../../../apps/nsh/runtime/plugins/effect-scope.js";
+import { HostModelProviderBroker } from "../../../apps/nsh/runtime/plugins/model-provider-registry.js";
 import { DatabaseSync } from "node:sqlite";
 import { installFixtureHttp, sseResponse } from "./http-fixture.js";
 import { assert, equal } from "./assert.js";
@@ -9,10 +18,42 @@ const oldConfig = {
   model: "original",
   apiKey: "test-only",
 };
-let saved = JSON.stringify({
-  ...oldConfig,
-  conversationId: "session_vault_test",
-});
+function makeV3Vault(
+  config: { baseUrl: string; model: string; apiKey: string },
+  conversationId: string,
+) {
+  return JSON.stringify({
+    version: 3,
+    deviceId: "device-verify-mobile",
+    conversationId,
+    custom: {
+      api: "openai-completions",
+      baseUrl: config.baseUrl,
+      modelId: config.model,
+    },
+    tiers: {
+      main: { providerId: "custom", modelId: config.model, authType: "api_key" },
+      fallbackPolicies: {
+        subagent: { candidates: [], escalateToMain: true },
+        small: { candidates: [], escalateToMain: true },
+      },
+    },
+    credentials: {
+      custom: { type: "api_key", key: config.apiKey },
+    },
+  });
+}
+const makeTapAction = (uiSessionId: string) => {
+  const ts = Date.now();
+  return {
+    event_id: `evt_${ts}`,
+    ui_session_id: uiSessionId,
+    kind: "tap" as const,
+    captured_at: new Date(ts).toISOString(),
+    expires_at: new Date(ts + 10000).toISOString(),
+  };
+};
+let saved = makeV3Vault(oldConfig, "session_vault_test");
 let failWrite = true;
 let released = false;
 const runtime = new MobileRuntime(
@@ -30,13 +71,26 @@ const runtime = new MobileRuntime(
 );
 let rejected = false;
 try {
-  await runtime.agent.models.configureLegacy({ ...oldConfig, model: "replacement" });
+  await runtime.agent.models.saveApiKey(
+    {
+      providerId: "custom",
+      apiKey: oldConfig.apiKey,
+      modelId: "replacement",
+      custom: {
+        api: "openai-completions",
+        baseUrl: oldConfig.baseUrl,
+        modelId: "replacement",
+      },
+      setActive: true,
+    },
+    makeTapAction(runtime.uiSessionId),
+  );
 } catch {
   rejected = true;
 }
 assert(rejected, "Native vault failure must be reported");
-equal(runtime.agent.models.configuration().model, "original");
-equal(JSON.parse(saved).model, "original");
+equal(runtime.agent.models.snapshot().active?.modelId, "original");
+equal(JSON.parse(saved).tiers.main.modelId, "original");
 // Exercise the retained executor's public admission path without a network call.
 // A closed executor rejects before task creation; a usable one reaches provider setup.
 const now = Date.now();
@@ -81,9 +135,22 @@ assert(
   "Vault failure left a closed executor",
 );
 failWrite = false;
-await runtime.agent.models.configureLegacy({ ...oldConfig, model: "replacement" });
-equal(runtime.agent.models.configuration().model, "replacement");
-equal(JSON.parse(saved).model, "replacement");
+await runtime.agent.models.saveApiKey(
+  {
+    providerId: "custom",
+    apiKey: oldConfig.apiKey,
+    modelId: "replacement",
+    custom: {
+      api: "openai-completions",
+      baseUrl: oldConfig.baseUrl,
+      modelId: "replacement",
+    },
+    setActive: true,
+  },
+  makeTapAction(runtime.uiSessionId),
+);
+equal(runtime.agent.models.snapshot().active?.modelId, "replacement");
+equal(JSON.parse(saved).tiers.main.modelId, "replacement");
 await runtime.close();
 assert(released);
 console.log(
@@ -172,7 +239,20 @@ try {
     !JSON.stringify(prompts[2]).includes("ORCHID"),
     "New conversation leaked prior history",
   );
-  await mobile.agent.models.configureLegacy({ ...oldConfig, model: "new-account" });
+  await mobile.agent.models.saveApiKey(
+    {
+      providerId: "custom",
+      apiKey: oldConfig.apiKey,
+      modelId: "new-account",
+      custom: {
+        api: "openai-completions",
+        baseUrl: oldConfig.baseUrl,
+        modelId: "new-account",
+      },
+      setActive: true,
+    },
+    action(),
+  );
   assert(
     JSON.parse(saved).conversationId !== conversation,
     "Changing model configuration must rotate conversation identity",
@@ -202,7 +282,7 @@ console.log(
 
 // Actual Agent tool approval, home intent/receipt persistence, and reopen.
 const homeSlots = new Map<string, string>([
-  ["model", JSON.stringify(oldConfig)],
+  ["model", makeV3Vault(oldConfig, "session_home_test")],
 ]);
 let homeMobile = new MobileRuntime(
   {
@@ -373,7 +453,7 @@ console.log(
 );
 
 const loginSlots = new Map<string, string>([
-  ["model", JSON.stringify(oldConfig)],
+  ["model", makeV3Vault(oldConfig, "session_login_test")],
 ]);
 const loginMobile = new MobileRuntime({
   get: (key) => loginSlots.get(key) ?? "",
@@ -487,17 +567,46 @@ const llmAction = () => ({
   expires_at: new Date(Date.now() + 10000).toISOString(),
 });
 
-try {
-  // 1. llm.snapshot() has 7 brands (including zai-cn standard endpoint, zai-coding-cn, and xai)
-  const snapshot = llmMobile.agent.models.snapshot();
-  equal(snapshot.brands.length, 7);
-  const brandIds = snapshot.brands.map((b) => b.brandId);
-  equal(brandIds, ["openai", "kimi", "minimax", "xiaomi", "zai", "xai", "custom"]);
-  equal(snapshot.active, null);
+async function mountProviderDefinitions(
+  catalog: ModelProviderCatalogRegistry,
+  defs: readonly PluginDefinition[],
+) {
+  const broker = new HostModelProviderBroker(catalog);
+  for (const def of defs) {
+    const scope = createEffectScope(`test:${def.manifest.id}`, def.manifest.id);
+    const runtime = def.create({
+      pluginId: def.manifest.id,
+      manifest: def.manifest,
+      stateDirectory: "/tmp",
+      modelProviders: broker.createScopedCapability(def.manifest, scope),
+      env: async () => undefined,
+      vault: { get: () => "", set: () => {}, remove: () => {} },
+    } as unknown as PluginContext);
+    await runtime.start?.();
+  }
+}
 
-  const xaiBrand = snapshot.brands.find((b) => b.brandId === "xai");
-  assert(Boolean(xaiBrand), "xAI brand must be present");
-  equal(xaiBrand!.channels[0]?.baseUrl, "https://api.x.ai/v1");
+try {
+  // 0. Clean install exposes only the built-in compatible custom endpoint
+  const cleanSnapshot = llmMobile.agent.models.snapshot();
+  equal(cleanSnapshot.brands.length, 1);
+  equal(cleanSnapshot.brands.map((b) => b.brandId), ["custom"]);
+  equal(cleanSnapshot.active, null);
+
+  await mountProviderDefinitions(llmMobile.plugins.modelProviderCatalog, [
+    createProviderOpenAiDefinition(),
+    createProviderKimiDefinition(),
+    createProviderMinimaxDefinition(),
+    createProviderXiaomiDefinition(),
+    createProviderZaiDefinition(),
+  ]);
+
+  // 1. llm.snapshot() has 6 brands after mounting the 5 provider plugins
+  const snapshot = llmMobile.agent.models.snapshot();
+  equal(snapshot.brands.length, 6);
+  const brandIds = snapshot.brands.map((b) => b.brandId);
+  equal(brandIds, ["openai", "kimi", "minimax", "xiaomi", "zai", "custom"]);
+  equal(snapshot.active, null);
 
   const zaiBrand = snapshot.brands.find((b) => b.brandId === "zai");
   assert(Boolean(zaiBrand), "Zai brand must be present");
@@ -526,9 +635,12 @@ try {
   assert(updatedZaiBrand.configured, "Zai brand should be marked configured");
   const updatedZaiCn = updatedZaiBrand.channels.find((c) => c.providerId === "zai-cn")!;
   assert(updatedZaiCn.hasApiKey, "zai-cn channel should have apiKey");
-  equal(llmMobile.agent.models.configuration().model, "glm-5.3");
-  equal(llmMobile.agent.models.configuration().baseUrl, "https://open.bigmodel.cn/api/paas/v4");
-  equal(llmMobile.agent.models.configuration().hasKey, true);
+  equal(snapAfterSave.active?.modelId, "glm-5.3");
+  equal(
+    snapAfterSave.brands.find((b) => b.brandId === "zai")!.channels.find((c) => c.providerId === "zai-cn")!.baseUrl,
+    "https://open.bigmodel.cn/api/paas/v4",
+  );
+  equal(updatedZaiCn.hasApiKey, true);
 
   // 3. selectActive injects a custom model ID
   const snapAfterCustom = await llmMobile.agent.models.selectActive(
@@ -540,7 +652,6 @@ try {
   );
   equal(snapAfterCustom.active?.providerId, "zai-cn");
   equal(snapAfterCustom.active?.modelId, "glm-custom-pro-v1");
-  equal(llmMobile.agent.models.configuration().model, "glm-custom-pro-v1");
   const customModelItem = snapAfterCustom.brands
     .find((b) => b.brandId === "zai")!
     .channels.find((c) => c.providerId === "zai-cn")!
@@ -555,8 +666,7 @@ try {
   assert(!clearedZaiBrand.configured, "Zai brand should no longer be configured");
   const clearedZaiCn = clearedZaiBrand.channels.find((c) => c.providerId === "zai-cn")!;
   assert(!clearedZaiCn.hasApiKey, "zai-cn channel should no longer have apiKey");
-  equal(llmMobile.agent.models.configuration().model, "");
-  equal(llmMobile.agent.models.configuration().hasKey, false);
+  equal(snapAfterRemove.active, null);
 
   // 5. startOAuth("kimi-coding", ...) under mock fetch
   const oauthFetch = globalThis.fetch;
@@ -627,9 +737,9 @@ try {
       typeof kimiChannel.oauthExpiresAt === "number",
       "oauthExpiresAt should be set",
     );
-    equal(llmMobile.agent.models.configuration().model, "k3.1-pro");
-    equal(llmMobile.agent.models.configuration().baseUrl, "https://api.kimi.com/coding/v1");
-    equal(llmMobile.agent.models.configuration().hasKey, true);
+    equal(snapAfterOAuth.active?.modelId, "k3.1-pro");
+    equal(kimiChannel.baseUrl, "https://api.kimi.com/coding/v1");
+    equal(kimiChannel.hasOAuth, true);
 
     // 6. OpenAI PKCE manual callback prompt + cancelOAuth releases lock cleanly
     const openaiEvents: any[] = [];
@@ -641,9 +751,13 @@ try {
       },
     );
     await new Promise((resolve) => setTimeout(resolve, 30));
+    const authUrl = openaiEvents.find((ev) => ev.kind === "auth_url")?.url;
+    assert(authUrl, "OpenAI OAuth should emit auth_url");
+    const params = new URL(authUrl).searchParams;
+    equal(params.get("code_challenge_method"), "S256");
     assert(
-      openaiEvents.some((ev) => ev.kind === "auth_url"),
-      "OpenAI OAuth should emit auth_url",
+      /^[A-Za-z0-9_-]{43}$/.test(params.get("code_challenge") ?? ""),
+      "OpenAI PKCE challenge must encode 32 bytes as unpadded base64url",
     );
     for (const [callback, expectedError] of [
       ["copied the wrong text", "@looi:runtimePasteFullChatgptCallbackUrl"],
@@ -682,5 +796,5 @@ try {
   await llmMobile.close();
 }
 console.log(
-  "PASS mobile LLM catalog: 7 brands, zai standard/coding distinction, xai, api-key save/switch/remove, and kimi-coding OAuth flow",
+  "PASS mobile LLM catalog: 6 brands, zai standard/coding distinction, api-key save/switch/remove, and kimi-coding OAuth flow",
 );

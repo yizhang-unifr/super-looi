@@ -5,6 +5,7 @@ import {
   createMotion,
   effect,
   lifecycle,
+  List,
   openUrl,
   signal,
   Text,
@@ -16,9 +17,10 @@ import {
   windowSize,
   type GestureResponderEvent,
   type JSX,
+  type ScrollRef,
   type TouchPoint,
 } from "nsh";
-import { Button, Checkbox, Input, Dialog, Link, Select, Switch, Slider, Tooltip, type SelectItem } from "nsh/base";
+import { Button, Checkbox, Input, Dialog, Link, Select, Sheet, Switch, Slider, Tooltip, type SelectItem } from "nsh/base";
 import { ActionIcon, type ActionIconName } from "./HomeIcons";
 
 const iconButtonStyles = {
@@ -268,6 +270,7 @@ export function SelectField<T extends string = string>(props: {
   disabled?: boolean;
   testID?: string;
   compact?: boolean;
+  presentation?: "sheet";
 }) {
   const open = signal(false);
   const selectedTitle = () =>
@@ -283,6 +286,136 @@ export function SelectField<T extends string = string>(props: {
       ? "min-h-12 flex-row items-center justify-between gap-3 rounded-xl border border-ring bg-muted px-4 active:bg-muted transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:opacity-40"
       : "min-h-12 flex-row items-center justify-between gap-3 rounded-xl border border-input bg-background px-4 hover:bg-muted active:bg-muted transition-colors duration-150 focus:border-ring focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:opacity-40";
   };
+
+  const renderTrigger = () => (
+    <>
+      <Text
+        class={
+          props.compact
+            ? "flex-1 text-sm font-medium text-foreground"
+            : "flex-1 text-base font-medium text-foreground"
+        }
+        style={{ numberOfLines: 1 }}
+      >
+        {selectedTitle()}
+      </Text>
+      <Canvas
+        style={{ width: 12, height: 12, flexShrink: 0 }}
+        draw={(cx, canvasSize) => {
+          const w = canvasSize.width || 12;
+          const h = canvasSize.height || 12;
+          cx.clearRect(0, 0, w, h);
+          cx.save();
+          cx.scale(w / 12, h / 12);
+          cx.strokeStyle = token(open() ? "foreground" : "muted-foreground");
+          cx.lineWidth = 1.6;
+          cx.lineCap = "round";
+          cx.lineJoin = "round";
+          cx.beginPath();
+          if (open()) {
+            cx.moveTo(2.5, 7.5);
+            cx.lineTo(6, 4);
+            cx.lineTo(9.5, 7.5);
+          } else {
+            cx.moveTo(2.5, 4.5);
+            cx.lineTo(6, 8);
+            cx.lineTo(9.5, 4.5);
+          }
+          cx.stroke();
+          cx.restore();
+        }}
+      />
+    </>
+  );
+  const itemClass = "group my-0.5 w-full min-h-11 flex-row items-center justify-between gap-3 rounded-xl px-4 focus:bg-muted active:bg-muted selected:bg-muted disabled:opacity-40";
+  const renderOption = (title: () => string) => (
+    <View class="w-full flex-1 flex-row items-center justify-between gap-3">
+      <Text
+        class={props.compact
+          ? "flex-1 text-sm text-foreground group-selected:font-semibold"
+          : "flex-1 text-base text-foreground group-selected:font-semibold"}
+        style={{ numberOfLines: 1 }}
+      >
+        {title()}
+      </Text>
+      <Text class={props.compact
+        ? "text-sm font-semibold text-transparent group-selected:text-foreground"
+        : "text-base font-semibold text-transparent group-selected:text-foreground"}
+      >
+        ✓
+      </Text>
+    </View>
+  );
+
+  if (props.presentation === "sheet") {
+    const title = () => props.accessibilityLabel ?? props.label ?? "";
+    const close = () => open.set(false);
+
+    return (
+      <View class="gap-1.5">
+        <If when={props.label}>
+          <Text class="text-muted-foreground text-xs font-medium">{props.label}</Text>
+        </If>
+        <Button
+          testID={props.testID}
+          accessibilityLabel={[title(), selectedTitle()].filter(Boolean).join(" · ")}
+          disabled={props.disabled}
+          class={triggerClass()}
+          onPress={() => open.set(true)}
+        >
+          {renderTrigger()}
+        </Button>
+        <Sheet
+          open={open()}
+          onOpenChange={(event) => open.set(event.open)}
+          accessibilityLabel={title()}
+          detents={[{ fraction: 0.85 }]}
+          backdropClass="bg-backdrop"
+          popupClass="rounded-t-2xl border border-border bg-popover"
+          popupStyle={{
+            paddingBottom: "calc(env(safe-area-inset-bottom) + 8px)",
+            paddingLeft: "calc(env(safe-area-inset-left) + 12px)",
+            paddingRight: "calc(env(safe-area-inset-right) + 12px)",
+          }}
+        >
+          <View class="flex-1 min-h-0">
+            <View class="shrink-0 flex-row items-center justify-between gap-4 border-b border-border px-4 py-1">
+              <Text role="header" class="flex-1 text-foreground text-base font-semibold">{title()}</Text>
+              <ActionButton
+                label={t("cancel")}
+                kind="quiet"
+                compact={true}
+                testID={props.testID ? `${props.testID}-cancel` : undefined}
+                onPress={close}
+              />
+            </View>
+            <List
+              each={props.items}
+              keyExtractor={(item) => item.value}
+              class="flex-1 min-h-0"
+              contentClass="py-1"
+            >
+              {(item) => (
+                <Button
+                  accessibilityLabel={item().title}
+                  disabled={item().disabled}
+                  selected={item().value === props.value}
+                  class={itemClass}
+                  onPress={() => {
+                    const value = item().value;
+                    close();
+                    if (value !== props.value) props.onChange(value);
+                  }}
+                >
+                  {renderOption(() => item().title)}
+                </Button>
+              )}
+            </List>
+          </View>
+        </Sheet>
+      </View>
+    );
+  }
 
   return (
     <View class={props.label ? (props.compact ? "gap-1.5" : "gap-2") : ""}>
@@ -312,76 +445,15 @@ export function SelectField<T extends string = string>(props: {
           paddingLeft: "calc(env(safe-area-inset-left) + 12px)",
           paddingRight: "calc(env(safe-area-inset-right) + 12px)",
         }}
-        itemClass="group my-0.5 w-full min-h-11 flex-row items-center justify-between gap-3 rounded-xl px-4 focus:bg-muted active:bg-muted selected:bg-muted disabled:opacity-40"
+        itemClass={itemClass}
         groupClass="px-4 pt-3 pb-1"
         renderGroup={(group) => (
           <Text class="text-muted-foreground text-xs font-medium">{group.title}</Text>
         )}
-        renderItem={(entry) => (
-          <View class="w-full flex-1 flex-row items-center justify-between gap-3">
-            <Text
-              class={
-                props.compact
-                  ? "flex-1 text-sm text-foreground group-selected:font-semibold"
-                  : "flex-1 text-base text-foreground group-selected:font-semibold"
-              }
-              style={{ numberOfLines: 1 }}
-            >
-              {entry.title}
-            </Text>
-            <Text
-              class={
-                props.compact
-                  ? "text-sm font-semibold text-transparent group-selected:text-foreground"
-                  : "text-base font-semibold text-transparent group-selected:text-foreground"
-              }
-            >
-              ✓
-            </Text>
-          </View>
-        )}
+        renderItem={(entry) => renderOption(() => entry.title)}
         trigger={
-          <View
-            testID={props.testID}
-            hitSlop={props.compact ? 4 : undefined}
-            class={triggerClass()}
-          >
-            <Text
-              class={
-                props.compact
-                  ? "flex-1 text-sm font-medium text-foreground"
-                  : "flex-1 text-base font-medium text-foreground"
-              }
-              style={{ numberOfLines: 1 }}
-            >
-              {selectedTitle()}
-            </Text>
-            <Canvas
-              style={{ width: 12, height: 12, flexShrink: 0 }}
-              draw={(cx, canvasSize) => {
-                const w = canvasSize.width || 12;
-                const h = canvasSize.height || 12;
-                cx.clearRect(0, 0, w, h);
-                cx.save();
-                cx.scale(w / 12, h / 12);
-                cx.strokeStyle = token(open() ? "foreground" : "muted-foreground");
-                cx.lineWidth = 1.6;
-                cx.lineCap = "round";
-                cx.lineJoin = "round";
-                cx.beginPath();
-                if (open()) {
-                  cx.moveTo(2.5, 7.5);
-                  cx.lineTo(6, 4);
-                  cx.lineTo(9.5, 7.5);
-                } else {
-                  cx.moveTo(2.5, 4.5);
-                  cx.lineTo(6, 8);
-                  cx.lineTo(9.5, 4.5);
-                }
-                cx.stroke();
-                cx.restore();
-              }}
-            />
+          <View testID={props.testID} hitSlop={props.compact ? 4 : undefined} class={triggerClass()}>
+            {renderTrigger()}
           </View>
         }
       />
@@ -598,33 +670,75 @@ export function WakeGuideBar(props: { onPress: () => void; active: boolean }) {
   );
 }
 
-/** Glass subtitle capsule matching ConversationSubtitleOverlay. */
+/** Bounded reply preview with native vertical scrolling. */
 export function ResponsePreview(props: { text: string; onOpen: () => void }) {
+  const textHeight = signal(0);
+  const maxTextHeight = 72;
+  const overflows = () => textHeight() > maxTextHeight;
+  let scroll: ScrollRef | undefined;
+  let previousText = "";
+  effect(() => {
+    const text = props.text;
+    if (!text.startsWith(previousText)) scroll?.scrollTo({ y: 0, animated: false });
+    previousText = text;
+  });
   return (
-    <Button
+    <View
       testID="subtitle-capsule"
-      accessibilityLabel={t("viewFullReply")}
-      class="w-full rounded-full border border-stage-pill-border bg-glass-bg px-5 py-3 flex-row items-center gap-3 active:opacity-75"
+      class={`w-full border border-stage-pill-border bg-glass-bg px-5 py-3 flex-row items-center gap-3 ${overflows() ? "rounded-3xl" : "rounded-full"}`}
       style={{ maxWidth: 720, minHeight: 54 }}
-      onPress={() => props.onOpen()}
     >
-      <View class="flex-row items-center gap-0.5">
+      <View class="flex-row items-center gap-0.5" accessibilityElementsHidden={true}>
         <View class="w-1 h-2.5 rounded-full bg-eye-core" />
         <View class="w-1 h-4 rounded-full bg-eye-core" />
         <View class="w-1 h-2.5 rounded-full bg-eye-core" />
       </View>
-      <View class="flex-1 gap-0.5" style={{ minWidth: 0 }}>
-        <Text
-          class="text-stage-fg text-base font-medium"
-          style={{ numberOfLines: 2 }}
+      <View class="flex-1 min-w-0 gap-0.5">
+        <Scroll
+          testID="subtitle-scroll"
+          ref={(node) => { scroll = node; }}
+          style={{ maxHeight: maxTextHeight }}
+          bounces={false}
         >
-          {props.text}
-        </Text>
-        <If when={props.text.length > 48 || props.text.includes("\n")}>
-          <Text class="text-stage-muted text-xs">{t("tapToViewFullReply")}</Text>
+          <Button
+            testID="subtitle-text-action"
+            accessibilityLabel={t("viewFullReply")}
+            class="active:opacity-75 focus-visible:ring-2 focus-visible:ring-stage-pill-fg"
+            onPress={() => props.onOpen()}
+          >
+            <Text
+              testID="subtitle-text"
+              class="text-stage-fg text-base font-medium"
+              onLayout={(event) => textHeight.set(event.bounds.size.height)}
+            >
+              {props.text}
+            </Text>
+          </Button>
+        </Scroll>
+        <If when={overflows()}>
+          <Button
+            testID="subtitle-open-full"
+            accessibilityLabel={t("viewFullReply")}
+            accessibilityHint={t("tapToViewFullReply")}
+            hitSlop={{ bottom: 12 }}
+            class="items-start active:opacity-75 focus-visible:ring-2 focus-visible:ring-stage-pill-fg"
+            onPress={() => props.onOpen()}
+          >
+            <Text class="text-stage-muted text-xs">{t("tapToViewFullReply")}</Text>
+          </Button>
         </If>
       </View>
-    </Button>
+    </View>
+  );
+}
+
+export function ResponsePanel(props: { open: boolean; text: string; onClose: () => void }) {
+  return (
+    <Panel open={props.open} title={t("looisReply")} onClose={props.onClose} height={500}>
+      <View selectable={true}>
+        <Text testID="full-reply-text" class="text-foreground text-base">{props.text}</Text>
+      </View>
+    </Panel>
   );
 }
 

@@ -7,13 +7,15 @@ import { IconButton } from "./Controls";
 import { RetainedPage } from "./RetainedPage";
 import { TaskReceipts } from "./TaskReceipts";
 import { TaskShellOutput } from "./TaskShellOutput";
+import { TaskModelUsageCard } from "./TaskModelUsageCard";
 import { TaskTraceView } from "./TaskTraceView";
 import { traceText } from "./task-trace-model";
 
 type TaskStore = Pick<
   ReturnType<typeof createAppStore>,
   "task" | "tasks" | "inspectTask" | "closeTask" | "refreshTasks" | "shellOutput"
->;
+> &
+  Partial<Pick<ReturnType<typeof createAppStore>, "copyTaskTrace" | "exportTaskTraceFile">>;
 
 const pageSize = 10;
 const panel = "min-w-0 min-h-0 rounded-2xl border border-border bg-card overflow-hidden";
@@ -203,6 +205,8 @@ type TaskSection = "overview" | "activity" | "receipts";
 function TaskInspector(props: TaskScrollProps & {
   task: NativeTask;
   output: ReturnType<TaskStore["shellOutput"]>;
+  onCopyTrace?: TaskStore["copyTaskTrace"];
+  onExportTraceFile?: TaskStore["exportTaskTraceFile"];
   onBack?: () => void;
 }) {
   const section = signal<TaskSection>("overview");
@@ -280,6 +284,7 @@ function TaskInspector(props: TaskScrollProps & {
               <TextView class="text-foreground text-base" markdown={props.task.result?.answer} links="open" selectable={true} />
             </View>
           </If>
+          <TaskModelUsageCard usage={props.task.modelUsage} />
           <View class="gap-2 border-t border-border pt-3 min-w-0">
             <Text class="text-foreground text-sm font-semibold" role="header">{t(props.task.voiceToolCall ? "traceInput" : "taskRequest")}</Text>
             <View selectable={true}>
@@ -299,7 +304,11 @@ function TaskInspector(props: TaskScrollProps & {
       <RetainedPage active={section() === "activity"}>
         <TaskScroll onRevealBar={props.onRevealBar} onScrollDelta={props.onScrollDelta} contentClass="px-4 py-3 gap-4">
           <TaskShellOutput output={commandOutput()} taskId={props.task.id} live={active()} />
-          <TaskTraceView task={props.task} />
+          <TaskTraceView
+            task={props.task}
+            onCopyTrace={props.onCopyTrace}
+            onExportTraceFile={props.onExportTraceFile}
+          />
         </TaskScroll>
       </RetainedPage>
       <RetainedPage active={section() === "receipts"}>
@@ -342,6 +351,8 @@ export function TasksSpaceView(props: TaskScrollProps & { store: TaskStore }) {
                   onRevealBar={props.onRevealBar} onScrollDelta={props.onScrollDelta}
                   task={task()}
                   output={props.store.shellOutput()}
+                  onCopyTrace={props.store.copyTaskTrace}
+                  onExportTraceFile={props.store.exportTaskTraceFile}
                   onBack={wide() ? undefined : () => props.store.closeTask()}
                 />
               )}

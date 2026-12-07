@@ -35,6 +35,7 @@ export interface VoiceSession {
   takePendingNotices(): VoiceProactiveNotice[];
   updateContextNote(note: string, syncImmediately?: boolean): void;
   updateMarketNote(note: string, syncImmediately?: boolean): void;
+  refreshAmbientContext?(syncImmediately?: boolean): void;
   updatePluginContext(note: string, syncImmediately?: boolean): void;
   updatePluginVoiceTools(
     pluginTools: readonly PluginVoiceTool[],

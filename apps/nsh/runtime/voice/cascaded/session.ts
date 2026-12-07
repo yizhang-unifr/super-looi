@@ -1,7 +1,13 @@
 import { describeTool } from "@super-looi/runtime/agent/tool-inventory";
 import { randomUUID } from "node:crypto";
 import type { ConversationLanguage } from "@super-looi/runtime/agent/language";
-import type { VoiceConversationMessage } from "@super-looi/runtime/telemetry";
+import type { Observation, TraceContext, VoiceConversationMessage } from "@super-looi/runtime/telemetry";
+import {
+  CascadedSessionTraceTracker,
+  emitCascadedSessionFailure,
+  settleTurnTraces,
+  transcribeUtteranceWithTrace,
+} from "./trace.js";
 import type { PluginVoiceTool } from "../../plugins/contracts.js";
 import { VoiceAudioPipeline } from "../audio-pipeline.js";
 import type { CascadedVoiceConfig } from "../credentials.js";
@@ -11,18 +17,23 @@ import type { VoiceToolDefinition } from "../tools/definitions.js";
 import type { CascadedAudioEvent, VoiceProactiveNotice } from "../types.js";
 import { AsrBackend, CascadedStageError, isAbortError } from "./asr.js";
 import { BargeInController } from "./barge-in.js";
+import { prewarmCascadedLlm } from "./llm-turn.js";
 import { formatTruncatedTurnNote } from "./playback-ledger.js";
+import { PreemptiveTurnManager } from "./preemptive.js";
 import { TtsBackend } from "./tts.js";
 import {
-  buildCascadedToolDefinitions, clearTurnThinkingCue, emitCascadedSessionFailure,
+  buildCascadedToolDefinitions, clearTurnThinkingCue,
   executeLlmBackedTurn, executeVerbatimTurn,
+  launchSpeculativeUserTurn, resolveSpeculativeUserTurn,
   type ActiveTurnState, type CascadedVoiceSessionOptions, type TurnExecutionHost,
 } from "./turn-runner.js";
 
 export type { CascadedVoiceSessionOptions };
 
 const TICK_INTERVAL_MS = 20;
+const FAST_TICK_INTERVAL_MS = 4;
 const IDLE_SLEEP_MS = 12_000;
+const MAX_TASK_KEEP_ALIVE_MS = 60_000;
 const MAX_NOTICE_QUEUE = 8;
 
 /** Owns the full lifecycle, two-stage barge-in, ASR->LLM->TTS pipelining, and truncation writeback for cascaded voice. */
@@ -31,6 +42,7 @@ export class CascadedVoiceSession implements VoiceSession {
   private readonly asr: AsrBackend;
   private readonly tts: TtsBackend;
   private readonly bargeIn: BargeInController;
+  private readonly preemptive = new PreemptiveTurnManager();
   private readonly sessionId: string;
   private readonly purpose: "conversation" | "preview";
   private readonly previousHomeChoices: string;
@@ -61,6 +73,7 @@ export class CascadedVoiceSession implements VoiceSession {
   private transcriptionQueue: Promise<void> = Promise.resolve();
   private activeAsrController?: AbortController;
   private activeTurn?: ActiveTurnState;
+  private readonly traceTracker = new CascadedSessionTraceTracker();
   private tickTimer?: ReturnType<typeof setTimeout>;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private disposed = false;
@@ -80,29 +93,31 @@ export class CascadedVoiceSession implements VoiceSession {
     this.asr = new AsrBackend({ audio: options.audio, config: () => this.config, fetch: options.fetch, redactSecrets: options.redactSecrets });
     this.tts = new TtsBackend({ audio: options.audio, vault: options.vault, credentials: options.credentials, config: () => this.config, localTts: options.localTts, fetch: options.fetch, redactSecrets: options.redactSecrets });
     this.bargeIn = new BargeInController({
-      audio: options.audio,
-      isDisposed: () => this.disposed,
+      audio: options.audio, isDisposed: () => this.disposed,
       onFastInterrupt: (reason) => {
+        const wasAudible = this.isAudiblePlaybackActive();
         void this.options.stopVoiceMotion?.().catch(() => {});
         this.abortActiveTurn(reason, { flushTruncation: true });
-        this.phase = "listening"; this.turnActivity = "user_speaking";
+        this.phase = "listening";
+        this.turnActivity = "user_speaking";
+        this.options.onUserSpeechStarted?.({ interruptedSpeaking: wasAudible });
         this.publish({ phase: "listening", transcript: this.transcript });
       },
       onSystemBargeStop: () => {
+        const wasAudible = this.isAudiblePlaybackActive();
         this.tts.stopSystemTts();
         this.abortActiveTurn("barge_in_system_stop", { flushTruncation: true });
-        this.phase = "listening"; this.turnActivity = "user_speaking";
+        this.phase = "listening";
+        this.turnActivity = "user_speaking";
+        this.options.onUserSpeechStarted?.({ interruptedSpeaking: wasAudible });
         this.publish({ phase: "listening" });
       },
       onDuckError: (error) => this.failWithCause("audio.duck", error),
     });
-    this.toolDefinitions = buildCascadedToolDefinitions(options, this.sessionId, this.config, options.pluginVoiceTools);
+    this.toolDefinitions = buildCascadedToolDefinitions(options, this.sessionId, this.config, options.pluginVoiceTools, (callId) => this.traceTracker.getToolContext(callId));
   }
 
-  registeredTools() {
-    return this.toolDefinitions.map((tool) => describeTool(tool.schema));
-  }
-
+  registeredTools() { return this.toolDefinitions.map((tool) => describeTool(tool.schema)); }
   get isDisposed(): boolean { return this.disposed; }
   get sessionPurpose(): "conversation" | "preview" { return this.purpose; }
   get isMuted(): boolean { return this.muted; }
@@ -111,35 +126,34 @@ export class CascadedVoiceSession implements VoiceSession {
   private turnHost(): TurnExecutionHost {
     return {
       purpose: this.purpose, audio: this.options.audio, audioPipeline: this.audioPipeline, tts: this.tts,
-      vault: this.options.vault, llmModelManager: this.options.llmModelManager,
-      getConfig: () => this.config, getLanguage: () => this.conversationLanguage,
-      getContinuingLanguage: () => this.continuingLanguage,
+      vault: this.options.vault, llmModelManager: this.options.llmModelManager, tracer: this.options.tracer,
+      getSessionTraceContext: () => this.traceTracker.context(),
+      setToolTraceContext: (callId, ctx) => this.traceTracker.setToolContext(callId, ctx),
+      getConfig: () => this.config, getLanguage: () => this.conversationLanguage, getContinuingLanguage: () => this.continuingLanguage,
       setLanguage: (lang, continuing) => { this.conversationLanguage = lang; this.continuingLanguage = continuing; },
-      getHistory: () => this.conversationHistory,
-      getTools: () => this.toolDefinitions,
+      getHistory: () => this.conversationHistory, getTools: () => this.toolDefinitions,
+      getAmbientContext: () => this.options.ambientContext?.() ?? "",
       previousHomeChoices: this.previousHomeChoices,
       getPluginContextNote: () => this.pluginContextNote,
-      getContextNote: () => [this.contextNote, this.marketNote].filter(Boolean).join("\n\n"),
+      getContextNote: () => [(this.options.getContextNote?.() ?? this.contextNote).trim(), this.marketNote].filter(Boolean).join("\n\n"),
+      peekTruncatedTurnNote: () => this.truncatedTurnNote,
       takeTruncatedTurnNote: () => { const note = this.truncatedTurnNote; this.truncatedTurnNote = ""; return note; },
-      evaluateVoiceUserTurn: this.options.evaluateVoiceUserTurn,
-      assembleVoiceTurn: this.options.assembleVoiceTurn,
-      redactSecrets: this.options.redactSecrets,
-      isDisposed: () => this.disposed,
-      getActiveTurn: () => this.activeTurn,
-      setActiveTurn: (turn) => { this.activeTurn = turn; },
+      evaluateVoiceUserTurn: this.options.evaluateVoiceUserTurn, assembleVoiceTurn: this.options.assembleVoiceTurn, redactSecrets: this.options.redactSecrets,
+      isDisposed: () => this.disposed, getActiveTurn: () => this.activeTurn, setActiveTurn: (turn) => { this.activeTurn = turn; },
       nextTurnIds: (prefix) => ({ turnId: `turn_${++this.turnSeq}`, responseId: `resp_${prefix}_${this.turnSeq}` }),
       setPhaseSpeaking: () => { if (this.phase !== "speaking") { this.phase = "speaking"; this.publish({ phase: "speaking" }); } },
-      publish: (patch) => this.publish(patch),
-      setTranscript: (text) => { this.transcript = text; },
-      appendTranscriptDelta: (delta) => (this.transcript = (this.transcript + delta).slice(-4096)),
-      onToolStart: () => { this.toolsRunning++; },
-      onToolEnd: () => { this.toolsRunning = Math.max(0, this.toolsRunning - 1); },
+      publish: (patch) => this.publish(patch), setTranscript: (text) => { this.transcript = text; },
+      appendTranscriptDelta: (delta) => (this.transcript += delta),
+      onToolStart: () => { this.toolsRunning++; }, onToolEnd: () => { this.toolsRunning = Math.max(0, this.toolsRunning - 1); },
       onInterruptOverflow: () => { this.interrupt("manual"); this.publish({ error: "@looi:runtimePlaybackStoppedBecauseTheReplyWasTooLong" }); },
       onGuardSkipped: (reply) => {
         if (reply) this.enqueueNotice({ id: `guard_${randomUUID()}`, spokenText: reply, delivery: "interrupt", verbatim: true });
         else { this.turnActivity = "waiting_user"; this.silenceSince = Date.now(); this.resumeWaiting(); }
       },
       onTurnDrainedReady: () => { if (this.phase !== "speaking") this.finishActiveTurnPlayback(); },
+      flushAudioOutput: () => { if (!this.disposed && this.audioPipeline.hasPendingOutputFrames) this.stepAudioPipeline(); },
+      resolvePreemptiveTurn: (text, ctx) => resolveSpeculativeUserTurn(this.turnHost(), this.preemptive, text, ctx),
+      cancelPreemptiveTurn: () => this.preemptive.cancel(),
       resolveNotice: (notice, result) => this.resolveNotice(notice, result),
       failWithCause: (stage, error) => this.failWithCause(stage, error),
     };
@@ -147,8 +161,7 @@ export class CascadedVoiceSession implements VoiceSession {
 
   async open(): Promise<void> {
     if (this.disposed) return;
-    if (this.config.cloudAsrApiKey) this.options.tracer?.registerSecret(this.config.cloudAsrApiKey);
-    if (this.config.ttsCustomApiKey) this.options.tracer?.registerSecret(this.config.ttsCustomApiKey);
+    this.traceTracker.openSession(this.options.tracer, this.sessionId, this.purpose, this.config);
     this.publish({ phase: "connecting", error: "", transcript: "", ...(this.purpose === "conversation" ? { userTranscript: "" } : {}), purpose: this.purpose, activeVoiceId: this.config.ttsVoiceId });
     const audio = this.options.audio;
     try {
@@ -178,6 +191,12 @@ export class CascadedVoiceSession implements VoiceSession {
     this.phase = "listening";
     this.turnActivity = "waiting_user";
     this.silenceSince = Date.now();
+    this.asr.prewarmLocal();
+    void prewarmCascadedLlm({
+      vault: this.options.vault,
+      llmOverride: this.config.llmOverride,
+      llmModelManager: this.options.llmModelManager,
+    });
     this.publish({ phase: "listening", muted: this.muted, purpose: "conversation", activeVoiceId: this.config.ttsVoiceId });
     this.flushNoticeIfIdle();
     if (!this.activeTurn) this.startIdleTimer();
@@ -187,26 +206,25 @@ export class CascadedVoiceSession implements VoiceSession {
   dispose(_mode: "graceful" | "immediate", reason = "session_disposed"): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.activeAsrController?.abort();
-    this.activeAsrController = undefined;
+    this.activeAsrController?.abort(); this.activeAsrController = undefined;
+    this.preemptive.cancel();
     this.bargeIn.clear(false);
     this.abortActiveTurn(reason, { flushTruncation: false });
     for (const queued of this.noticeQueue.splice(0)) this.resolveNotice(queued, { completed: false, interruptedReason: reason });
     this.seenNoticeIds.clear();
     if (this.tickTimer) clearTimeout(this.tickTimer);
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.tickTimer = undefined;
-    this.idleTimer = undefined;
-    this.audioPipeline.clearCapture();
-    this.audioPipeline.clearOutput(this.options.audio);
+    this.tickTimer = undefined; this.idleTimer = undefined;
+    this.audioPipeline.clearCapture(); this.audioPipeline.clearOutput(this.options.audio);
     this.options.onAudioLevel?.(0);
+    this.traceTracker.endSession(this.sessionMessages, reason);
   }
 
   mute(value: boolean): void {
     if (this.disposed) return;
     this.muted = value;
     if (!value) this.idleHoldUntilMs = 0;
-    else this.bargeIn.restoreGain();
+    else { this.preemptive.cancel(); this.bargeIn.restoreGain(); }
     this.options.audio.setMuted(value);
     this.audioPipeline.clearCapture();
     this.publish({ muted: value });
@@ -229,29 +247,20 @@ export class CascadedVoiceSession implements VoiceSession {
       this.resolveNotice(notice, { completed: false, interruptedReason: this.disposed ? "session_disposed" : "empty_speech" });
       return;
     }
-    if (this.seenNoticeIds.has(notice.id)) {
-      this.resolveNotice(notice, { completed: false, interruptedReason: "duplicate_notice_id" });
-      return;
-    }
+    if (this.seenNoticeIds.has(notice.id)) { this.resolveNotice(notice, { completed: false, interruptedReason: "duplicate_notice_id" }); return; }
     if (notice.respectQuietHours && this.options.isQuietHoursNow?.()) {
       if (notice.contextNote) this.updateContextNote(notice.contextNote, true);
       if (this.phase !== "speaking" && !this.activeTurn) { this.audioPipeline.clearOutput(this.options.audio); this.options.onAudioLevel?.(0); }
       this.resolveNotice(notice, { completed: false, interruptedReason: "quiet_hours_suppressed" });
       return;
     }
-    if (this.seenNoticeIds.size >= 128) {
-      const oldest = this.seenNoticeIds.values().next().value;
-      if (oldest !== undefined) this.seenNoticeIds.delete(oldest);
-    }
+    if (this.seenNoticeIds.size >= 128) { const oldest = this.seenNoticeIds.values().next().value; if (oldest !== undefined) this.seenNoticeIds.delete(oldest); }
     this.seenNoticeIds.add(notice.id);
-    if (this.noticeQueue.length >= MAX_NOTICE_QUEUE) {
-      this.resolveNotice(this.noticeQueue.shift(), { completed: false, interruptedReason: "queue_overflow" });
-    }
+    if (this.noticeQueue.length >= MAX_NOTICE_QUEUE) this.resolveNotice(this.noticeQueue.shift(), { completed: false, interruptedReason: "queue_overflow" });
     if (notice.delivery === "interrupt") {
       this.noticeQueue.unshift(notice);
       if (this.isPlaybackActive() || this.activeTurn) {
-        this.bargeIn.clear(true);
-        this.abortActiveTurn("manual", { flushTruncation: true });
+        this.bargeIn.clear(true); this.abortActiveTurn("manual", { flushTruncation: true });
         if (this.phase === "speaking") { this.phase = "listening"; this.publish({ phase: "listening" }); }
       }
       if (this.turnActivity !== "user_speaking" && this.toolsRunning === 0) { this.turnActivity = "waiting_user"; this.flushNoticeIfIdle(); }
@@ -264,14 +273,15 @@ export class CascadedVoiceSession implements VoiceSession {
   cancelNotice(notice: VoiceProactiveNotice): void {
     const idx = this.noticeQueue.indexOf(notice);
     if (idx >= 0) {
-      this.noticeQueue.splice(idx, 1);
-      this.resolveNotice(notice, { completed: false, interruptedReason: "speech_cancelled" });
-      return;
+      this.noticeQueue.splice(idx, 1); this.resolveNotice(notice, { completed: false, interruptedReason: "speech_cancelled" }); return;
     }
     if (this.activeTurn?.notice === notice) {
       this.abortActiveTurn("speech_cancelled", { flushTruncation: true });
       if (this.phase === "speaking") { this.phase = "listening"; this.publish({ phase: "listening" }); }
-      if (this.turnActivity !== "user_speaking" && this.toolsRunning === 0) this.resumeWaiting();
+      if (this.turnActivity !== "user_speaking" && this.toolsRunning === 0) {
+        this.silenceSince = Date.now();
+        this.resumeWaiting();
+      }
     }
   }
 
@@ -280,25 +290,20 @@ export class CascadedVoiceSession implements VoiceSession {
   updateMarketNote(note: string, _syncImmediately?: boolean): void { if (!this.disposed) this.marketNote = note.trim(); }
   updatePluginContext(note: string, _syncImmediately?: boolean): void { if (!this.disposed) this.pluginContextNote = note.trim(); }
   updatePluginVoiceTools(pluginTools: readonly PluginVoiceTool[], _syncImmediately?: boolean): void {
-    if (!this.disposed && this.purpose !== "preview") this.toolDefinitions = buildCascadedToolDefinitions(this.options, this.sessionId, this.config, pluginTools);
+    if (!this.disposed && this.purpose !== "preview") {
+      this.preemptive.cancel();
+      this.toolDefinitions = buildCascadedToolDefinitions(this.options, this.sessionId, this.config, pluginTools, (callId) => this.traceTracker.getToolContext(callId));
+    }
   }
   updateCascadedConfig(next: CascadedVoiceConfig): void {
     if (this.disposed) return;
-    this.config = next;
-    if (next.cloudAsrApiKey) this.options.tracer?.registerSecret(next.cloudAsrApiKey);
-    if (next.ttsCustomApiKey) this.options.tracer?.registerSecret(next.ttsCustomApiKey);
-    if (this.purpose === "conversation") {
-      this.options.audio.setCascadedConfig?.(this.nativeCascadedConfigJson());
-      this.publish({ activeVoiceId: next.ttsVoiceId });
-    }
+    this.preemptive.cancel();
+    this.config = next; this.traceTracker.registerSecrets(this.options.tracer, next);
+    if (this.purpose === "conversation") { this.options.audio.setCascadedConfig?.(this.nativeCascadedConfigJson()); this.publish({ activeVoiceId: next.ttsVoiceId }); }
   }
   private nativeCascadedConfigJson(): string {
     const modelsDir = this.options.cascadedModelsDir;
-    return JSON.stringify({
-      pausePreset: this.config.pausePreset,
-      streamingEnabled: this.config.streamingSubtitleEnabled,
-      ...(modelsDir ? { senseVoiceDir: `${modelsDir}/sensevoice`, zipformerDir: `${modelsDir}/zipformer` } : {}),
-    });
+    return JSON.stringify({ pausePreset: this.config.pausePreset, streamingEnabled: this.config.streamingSubtitleEnabled, ...(modelsDir ? { senseVoiceDir: `${modelsDir}/sensevoice`, zipformerDir: `${modelsDir}/zipformer` } : {}) });
   }
   holdIdleFor(durationMs: number): void {
     if (this.disposed || durationMs <= 0) return;
@@ -306,22 +311,36 @@ export class CascadedVoiceSession implements VoiceSession {
     if (this.idleTimer) this.startIdleTimer();
   }
 
-  private tick(): void {
-    if (this.disposed) return;
+  private stepAudioPipeline(): boolean | undefined {
     try {
       const status = this.options.audio.status();
       if (status.state !== "running") throw nativeAudioFailure(status);
       const { peakLevel, drained, completedChunks } = this.audioPipeline.step(this.options.audio, this.purpose === "preview" ? true : this.muted);
       this.options.onAudioLevel?.(peakLevel);
       if (completedChunks.length > 0) this.activeTurn?.ledger.markCompleted(completedChunks);
-      for (const evt of this.options.audio.drainCascadedEvents?.() ?? []) this.handleCascadedEvent(evt);
-      if (this.activeTurn?.outputStreamDone && (this.activeTurn.canDuck ? drained : true)) this.finishActiveTurnPlayback();
-      this.tickTimer = setTimeout(() => this.tick(), TICK_INTERVAL_MS);
+      return drained;
     } catch (error) {
       const status = this.options.audio.status();
       const detail = error instanceof Error ? error.message : String(error);
       this.failWithCause("audio.pipeline", status.errorCode && status.error && detail.includes(status.error) ? nativeAudioFailure(status) : error);
+      return undefined;
     }
+  }
+
+  private tick(): void {
+    if (this.disposed) return;
+    const drained = this.stepAudioPipeline();
+    if (drained === undefined || this.disposed) return;
+    for (const evt of this.options.audio.drainCascadedEvents?.() ?? []) this.handleCascadedEvent(evt);
+    if (this.activeTurn?.outputStreamDone && (this.activeTurn.canDuck ? drained : true)) this.finishActiveTurnPlayback();
+    const nextTickMs =
+      this.turnActivity === "user_speaking" ||
+      this.activeAsrController !== undefined ||
+      this.preemptive.activeHypothesis !== undefined ||
+      this.audioPipeline.hasPendingOutputFrames
+        ? FAST_TICK_INTERVAL_MS
+        : TICK_INTERVAL_MS;
+    this.tickTimer = setTimeout(() => this.tick(), nextTickMs);
   }
 
   private handleCascadedEvent(event: CascadedAudioEvent): void {
@@ -336,13 +355,23 @@ export class CascadedVoiceSession implements VoiceSession {
           this.userTranscript = event.text.slice(-1024);
           this.publish({ userTranscript: this.userTranscript });
           this.bargeIn.onStreamingPartial(event.text);
+          if (event.isEndpoint) this.maybeLaunchPreemptive(event.text);
         }
         return;
       case "speech_start":
         if (this.purpose === "conversation" && !this.muted) {
+          this.preemptive.cancel();
           this.utteranceReceiver = this.options.transcriptReceiver?.() ?? null;
           this.pauseIdleTimer();
-          if (!this.isPlaybackActive()) { this.turnActivity = "user_speaking"; return; }
+          const playbackActive = this.isPlaybackActive();
+          if (!playbackActive) {
+            this.turnActivity = "user_speaking";
+            this.options.onUserSpeechStarted?.({ interruptedSpeaking: false });
+            return;
+          }
+          if (!this.isAudiblePlaybackActive()) {
+            this.options.onUserSpeechStarted?.({ interruptedSpeaking: false });
+          }
           this.bargeIn.onSpeechStart(this.activeTurn?.turnId ?? "", this.activeTurn ? this.activeTurn.canDuck : this.tts.canDuck);
         }
         return;
@@ -361,6 +390,7 @@ export class CascadedVoiceSession implements VoiceSession {
         }
         return;
       case "system_tts_progress":
+        this.activeTurn?.ttsTrace?.onFirstAudio();
         this.activeTurn?.ledger.updateSystemProgress(event.utteranceId, event.charOffset, event.charLength);
         return;
       case "system_tts_done":
@@ -370,68 +400,94 @@ export class CascadedVoiceSession implements VoiceSession {
     }
   }
 
+  private isAudiblePlaybackActive(): boolean {
+    return this.phase === "speaking" || this.audioPipeline.bufferedOutputBytes > 0 || this.options.audio.status().queuedPlaybackMs > 0;
+  }
+
   private isPlaybackActive(): boolean {
-    return this.phase === "speaking" || Boolean(this.activeTurn?.ttsQueue) || this.audioPipeline.bufferedOutputBytes > 0 || this.options.audio.status().queuedPlaybackMs > 0;
+    return this.isAudiblePlaybackActive() || Boolean(this.activeTurn?.ttsQueue);
+  }
+
+  private maybeLaunchPreemptive(hypothesis: string): void {
+    if (this.disposed || this.purpose !== "conversation" || this.muted) return;
+    if (this.utteranceReceiver ?? this.options.transcriptReceiver?.()) return;
+    if (this.activeTurn || this.isPlaybackActive() || this.bargeIn.isActive || this.toolsRunning > 0) return;
+    launchSpeculativeUserTurn(this.turnHost(), this.preemptive, hypothesis);
   }
 
   private async onUtteranceWav(event: CascadedAudioEvent, receiver?: (text: string) => boolean): Promise<void> {
     if (this.disposed) return;
     const { snapshot, ignoreShortNoise } = this.bargeIn.takeUtteranceSnapshot(event.durationMs);
-    if (ignoreShortNoise) return;
+    if (ignoreShortNoise) { this.preemptive.cancel(); return; }
     const seq = ++this.utteranceSeq;
     this.activeAsrController?.abort();
     const asrController = new AbortController();
     this.activeAsrController = asrController;
-    let text = "";
+    let res: Awaited<ReturnType<typeof transcribeUtteranceWithTrace>>;
     try {
-      text = await this.asr.transcribe(event.pcm, 16000, { signal: asrController.signal, language: this.conversationLanguage });
-    } catch (error) {
-      if (this.disposed || seq !== this.utteranceSeq || isAbortError(error, asrController.signal)) return;
-      this.bargeIn.restoreGainIfIdle();
-      this.failWithCause(error instanceof CascadedStageError ? error.stage : "asr.local", error);
-      return;
+      res = await transcribeUtteranceWithTrace({
+        tracer: this.options.tracer, sessionTrace: this.traceTracker.observation(), seq, durationMs: event.durationMs,
+        asrMode: this.config.asrMode, asr: this.asr, audio: this.options.audio, pcm: event.pcm,
+        language: this.conversationLanguage, signal: asrController.signal,
+        isSuperseded: () => this.disposed || seq !== this.utteranceSeq,
+      });
     } finally {
       if (this.activeAsrController === asrController) this.activeAsrController = undefined;
     }
-    if (this.disposed || seq !== this.utteranceSeq) return;
+    if (res.status === "cancelled") { if (seq === this.utteranceSeq) this.preemptive.cancel(); return; }
+    if (res.status === "error") {
+      if (seq === this.utteranceSeq) this.preemptive.cancel();
+      this.bargeIn.restoreGainIfIdle();
+      this.failWithCause(res.error instanceof CascadedStageError ? res.error.stage : "asr.local", res.error);
+      return;
+    }
+    const { text, turnSpan } = res;
+    if (this.disposed || seq !== this.utteranceSeq) {
+      turnSpan?.end({ "langfuse.observation.metadata.cancelled": true });
+      return;
+    }
     if (!text) {
+      this.preemptive.cancel();
+      turnSpan?.end({ "langfuse.observation.output": "" });
       this.bargeIn.restoreGainIfIdle();
       if (!this.isPlaybackActive() && !this.activeTurn) { this.silenceSince = Date.now(); this.resumeWaiting(); }
       return;
     }
     if (receiver?.(text)) {
-      this.userTranscript = text;
-      this.publish({ userTranscript: text });
-      this.silenceSince = Date.now();
-      this.resumeWaiting();
+      this.preemptive.cancel();
+      turnSpan?.end({ "langfuse.observation.output": text });
+      this.userTranscript = text; this.publish({ userTranscript: text });
+      this.silenceSince = Date.now(); this.resumeWaiting();
       return;
     }
     const decision = this.bargeIn.classifyTranscribedUtterance(snapshot, text, event.durationMs, Boolean(this.activeTurn));
-    if (decision.action === "resume_playback") return;
+    if (decision.action === "resume_playback") { this.preemptive.cancel(); turnSpan?.end({ "langfuse.observation.output": text }); return; }
     if (decision.action === "stop_quietly") {
+      this.preemptive.cancel();
+      turnSpan?.end({ "langfuse.observation.output": text });
       if (snapshot && !snapshot.fastInterrupted) {
+        const wasAudible = this.isAudiblePlaybackActive();
         void this.options.stopVoiceMotion?.().catch(() => {});
         this.abortActiveTurn("barge_in_stop", { flushTruncation: true });
-        this.phase = "listening";
-        this.publish({ phase: "listening", transcript: this.transcript });
+        this.phase = "listening"; this.publish({ phase: "listening", transcript: this.transcript });
+        if (wasAudible) this.options.onUserSpeechStarted?.({ interruptedSpeaking: true });
       }
-      this.turnActivity = "waiting_user";
-      this.silenceSince = Date.now();
-      this.resumeWaiting();
+      this.turnActivity = "waiting_user"; this.silenceSince = Date.now(); this.resumeWaiting();
       return;
     }
     if (this.activeTurn) {
+      const wasAudible = this.isAudiblePlaybackActive();
       void this.options.stopVoiceMotion?.().catch(() => {});
       this.abortActiveTurn("barge_in_speech", { flushTruncation: true });
-      this.phase = "listening";
-      this.publish({ phase: "listening", transcript: this.transcript });
+      this.phase = "listening"; this.publish({ phase: "listening", transcript: this.transcript });
+      if (wasAudible) this.options.onUserSpeechStarted?.({ interruptedSpeaking: true });
     }
     this.userTranscript = text.slice(-1024);
     this.publish({ userTranscript: this.userTranscript });
     this.options.onConversationActivity?.();
     this.pauseIdleTimer();
     this.turnActivity = "awaiting_reply";
-    await executeLlmBackedTurn(this.turnHost(), { kind: "user", text, labelSeed: `asr_${seq}` });
+    await executeLlmBackedTurn(this.turnHost(), { kind: "user", text, labelSeed: `asr_${seq}`, userTurnTrace: turnSpan });
   }
 
   private finishActiveTurnPlayback(): void {
@@ -439,29 +495,29 @@ export class CascadedVoiceSession implements VoiceSession {
     if (!turn) return;
     this.activeTurn = undefined;
     clearTurnThinkingCue(turn);
+    settleTurnTraces(turn, { kind: "completed", spokenText: turn.spokenText });
     if (turn.notice) this.resolveNotice(turn.notice, { completed: true });
     else if (turn.userText && this.purpose === "conversation") this.appendHistory(turn.userText, turn.spokenText);
     if (this.purpose === "preview") { this.options.onSessionComplete(); return; }
-    this.phase = "listening";
-    this.turnActivity = "waiting_user";
-    this.silenceSince = Date.now();
+    this.phase = "listening"; this.turnActivity = "waiting_user"; this.silenceSince = Date.now();
     this.publish({ phase: "listening" });
     this.resumeWaiting();
   }
 
   private abortActiveTurn(reason: string, options: { readonly flushTruncation: boolean }): void {
+    this.preemptive.cancel();
     const turn = this.activeTurn;
     if (!turn) return;
     this.activeTurn = undefined;
     clearTurnThinkingCue(turn);
+    settleTurnTraces(turn, { kind: "interrupted", reason, spokenText: turn.spokenText });
     turn.controller.abort();
     turn.ttsQueue?.abort();
     if (!turn.canDuck) this.tts.stopSystemTts();
     if (options.flushTruncation) {
       const summary = turn.ledger.resolveTruncation(this.audioPipeline.stopProgress(this.options.audio.status().queuedPlaybackMs));
       if (summary.wasTruncated || summary.heardText) {
-        this.transcript = summary.heardText.slice(-4096);
-        this.publish({ transcript: this.transcript });
+        this.transcript = summary.heardText; this.publish({ transcript: this.transcript });
         if (!turn.notice) {
           this.truncatedTurnNote = formatTruncatedTurnNote(summary);
           if (turn.userText && this.purpose === "conversation") this.appendHistory(turn.userText, summary.heardText);
@@ -487,7 +543,9 @@ export class CascadedVoiceSession implements VoiceSession {
     if (this.disposed || this.purpose === "preview" || this.activeTurn || this.phase !== "listening" || this.turnActivity !== "waiting_user" || this.toolsRunning > 0 || !this.audioPipeline.isDrained(this.options.audio)) return false;
     while (this.noticeQueue.length > 0) {
       const notice = this.noticeQueue.shift()!;
-      if (notice.contextNote) this.contextNote = notice.contextNote.trim();
+      if (notice.contextNote && !this.options.getContextNote) {
+        this.contextNote = notice.contextNote.trim();
+      }
       if (notice.respectQuietHours && this.options.isQuietHoursNow?.()) {
         this.audioPipeline.clearOutput(this.options.audio);
         this.options.onAudioLevel?.(0);
@@ -505,11 +563,26 @@ export class CascadedVoiceSession implements VoiceSession {
 
   private startIdleTimer(): void {
     this.pauseIdleTimer();
-    const waitMs = Math.max(0, IDLE_SLEEP_MS - (Date.now() - this.silenceSince), this.idleHoldUntilMs - Date.now());
+    const idleBudget = this.options.idleSleepMs ?? IDLE_SLEEP_MS;
+    const waitMs = Math.max(0, idleBudget - (Date.now() - this.silenceSince), this.idleHoldUntilMs - Date.now());
     this.idleTimer = setTimeout(() => {
       if (!this.disposed && this.turnActivity === "waiting_user" && this.toolsRunning === 0 && this.noticeQueue.length === 0 && !this.activeTurn) {
         if (this.options.transcriptReceiver?.()) {
           this.silenceSince = Date.now();
+          this.startIdleTimer();
+          return;
+        }
+        const elapsed = Date.now() - this.silenceSince;
+        const remainingKeepAlive = MAX_TASK_KEEP_ALIVE_MS - elapsed;
+        if (
+          !this.muted &&
+          this.options.taskBridge?.hasActiveTask &&
+          remainingKeepAlive > 0
+        ) {
+          this.idleHoldUntilMs = Math.max(
+            this.idleHoldUntilMs,
+            Date.now() + Math.min(8_000, remainingKeepAlive),
+          );
           this.startIdleTimer();
           return;
         }
@@ -526,5 +599,8 @@ export class CascadedVoiceSession implements VoiceSession {
     try { notice.onResult(result); } catch {}
   }
   private publish(patch: VoiceSessionStatePatch): void { if (!this.disposed) this.options.onStatePatch(patch); }
-  private failWithCause(stage: string, error: unknown): void { if (!this.disposed) emitCascadedSessionFailure(this.options, this.sessionId, this.config, stage, error); }
+  private failWithCause(stage: string, error: unknown): void {
+    if (this.disposed) return;
+    emitCascadedSessionFailure(this.options, this.sessionId, this.config, stage, error, this.traceTracker.takeFailureTarget(this.sessionMessages));
+  }
 }

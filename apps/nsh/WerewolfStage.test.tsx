@@ -315,7 +315,7 @@ async function runFullLandscapeMatch(variant: {
     await app.press("id:werewolf-start-dealing-btn");
     await app.waitFor("id:werewolf-dealing-panel");
     expect(app.shows("id:werewolf-stage-capsule")).toBe(true);
-    expect(app.shows("id:werewolf-stage-companion")).toBe(true);
+    expect(app.shows("id:werewolf-dealing-portrait-stage")).toBe(true);
 
     const wolfSeats: number[] = [];
     let witchSeat = 0;
@@ -327,7 +327,8 @@ async function runFullLandscapeMatch(variant: {
       expect(app.shows("id:werewolf-deal-role-card")).toBe(false);
       if (seat === 1 && app.shows("id:werewolf-capture-portrait-btn")) {
         await app.press("id:werewolf-capture-portrait-btn");
-        await app.wait(60);
+        await app.waitFor("id:werewolf-seat-portrait");
+        expect(app.shows("id:werewolf-seat-portrait")).toBe(true);
       }
 
       // Hold-to-reveal: press & hold shield button, inspect role while held, then release (>=220ms) for 0ms instant mask!
@@ -361,6 +362,7 @@ async function runFullLandscapeMatch(variant: {
 
     // 5. Enter Night 1 -> Werewolf attack -> Witch poison Wolf #1 -> Seer check Wolf #2!
     await app.waitFor("id:werewolf-first-night-countdown");
+    expect(app.shows("id:werewolf-stage-companion")).toBe(true);
 
     // Wait for the countdown and night intro to finish before opening the privacy gate.
     await app.waitUntil(() => app.shows("id:werewolf-night-gate-btn"), { timeout: 15000 });
@@ -648,6 +650,100 @@ test(
       await app.waitFor("id:werewolf-abort-match-btn");
       await app.press("id:werewolf-abort-match-btn");
       await app.waitFor("id:werewolf-lobby-panel");
+    } finally {
+      app.dispose();
+    }
+  },
+  120_000,
+);
+
+test(
+  "Werewolf stage resilience: mute toggle, step-back deal, double-back exit, resumable pill, and settings reset",
+  async () => {
+    const app = await open("./WerewolfStageProbe.tsx", {
+      width: 844,
+      height: 390,
+      locale: "zh-CN",
+      colorScheme: "light",
+      reducedMotion: true,
+    });
+
+    try {
+      await app.waitUntil(() => app.shows("id:connection-settings"), { timeout: 10000 });
+      await app.press("id:connection-settings");
+      await app.waitFor("id:nav-plugins");
+      await app.press("id:nav-plugins");
+      await app.waitFor("id:plugin-werewolf-judge");
+      await app.press("id:plugin-werewolf-judge");
+      await app.waitFor("id:werewolf-launch-stage-btn");
+      await app.press("id:werewolf-launch-stage-btn");
+      await app.waitFor("id:werewolf-start-dealing-btn");
+      await app.press("id:werewolf-start-dealing-btn");
+      await app.waitFor("id:werewolf-dealing-panel");
+
+      // Capsule voice controls: status + mute toggle
+      await app.waitFor("id:werewolf-capsule-voice-status");
+      await app.waitFor("id:werewolf-mute-speech-btn");
+      await app.press("id:werewolf-mute-speech-btn");
+      await app.waitFor("text:已静音");
+      await app.waitFor("取消静音");
+
+      // Deal confirmation and step_back_deal rewind
+      await app.press("id:werewolf-deal-confirm-btn");
+      await app.waitFor("id:werewolf-step-back-deal-btn");
+      await app.press("id:werewolf-step-back-deal-btn");
+      await app.waitUntil(
+        () =>
+          app.shows("text:1号玩家") &&
+          app.shows("text:你的身份已遮蔽") &&
+          app.shows("text:记住了，下一位") &&
+          !app.shows("text:上一位"),
+        { timeout: 3000 },
+      );
+
+      // Double-back exit confirmation preserves match and shows home resumable pill
+      await app.back();
+      await app.waitFor("text:再按一次返回收起舞台（对局进度已自动保存）");
+      expect(app.shows("text:记住了，下一位")).toBe(true);
+      await app.back();
+      await app.waitFor("id:stage-resumable-pill");
+      expect(app.shows("text:记住了，下一位")).toBe(false);
+
+      // One-tap resume restores active dealing stage
+      await app.press("id:stage-resumable-pill");
+      await app.waitFor("id:werewolf-dealing-panel");
+
+      // Settings resumable banner and double-tap reset confirmation
+      await app.press("id:connection-settings");
+      await app.waitFor("id:nav-plugins");
+      await app.press("id:nav-plugins");
+      await app.waitUntil(
+        () =>
+          app.shows("id:werewolf-settings-resumable-banner") ||
+          app.shows("id:plugin-werewolf-judge"),
+        { timeout: 5000 },
+      );
+      if (app.shows("id:plugin-werewolf-judge")) {
+        await app.press("id:plugin-werewolf-judge");
+      }
+      await app.waitFor("id:werewolf-settings-resumable-banner");
+      await app.waitFor("id:werewolf-exit-idle-btn");
+      await app.press("id:werewolf-exit-idle-btn");
+      await app.waitFor("text:再点确认结束对局");
+      await app.press("id:werewolf-exit-idle-btn");
+      await app.waitFor("text:登上首屏开局");
+
+      await app.press("id:werewolf-launch-stage-btn");
+      await app.waitFor("id:werewolf-start-dealing-btn");
+      await app.press("id:werewolf-start-dealing-btn");
+      for (let seat = 1; seat <= 9; seat += 1) {
+        await app.waitFor(`text:${seat}号玩家`);
+        await app.press("id:werewolf-deal-confirm-btn");
+      }
+      await app.waitFor("id:werewolf-first-night-countdown");
+      expect(app.shows("text:秒后进入首夜")).toBe(true);
+      expect(app.shows("text:说「开始游戏」可提前入夜")).toBe(true);
+      expect(app.shows("text:天黑请闭眼 · 进入首夜")).toBe(false);
     } finally {
       app.dispose();
     }

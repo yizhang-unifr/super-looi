@@ -1,7 +1,7 @@
 {
   "name": "super-looi-monorepo",
   "license": "GPL-3.0-only",
-  "version": "0.2.0",
+  "version": "0.2.4",
   "private": true,
   "description": "Super-LOOI: Clean-slate monorepo for embodied personal AI presence",
   "packageManager": "pnpm@9.15.9",
@@ -14,7 +14,9 @@
     "mobile": "pnpm --filter @super-looi/nsh ios",
     "ios": "pnpm --filter @super-looi/nsh ios",
     "prepare": "husky",
-    "lint": "oxlint apps packages"
+    "lint": "oxlint apps packages scripts integrations/orca-plugin/src",
+    "check:guards": "node --import tsx scripts/check-repo-guards.mjs",
+    "check:arch": "node docs/arch/build-sources.mjs --check"
   },
   "devDependencies": {
     "husky": "9",
@@ -25,10 +27,5 @@
   },
   "engines": {
     "node": ">=24.9.0"
-  },
-  "pnpm": {
-    "overrides": {
-      "@opentelemetry/api": "1.9.0"
-    }
   }
 }

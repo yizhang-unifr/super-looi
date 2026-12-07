@@ -35,16 +35,12 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
 
     app.press("connection-settings")?;
     for label in [
-        "OpenAI / ChatGPT",
-        "Kimi",
-        "MiniMax",
-        "小米 MiMo",
-        "智谱 / Z.AI",
-        "xAI / Grok",
-        "+ 兼容 API",
         "文本模型",
         "语音模型",
         "决策模型",
+        "主模型（Main）",
+        "子模型（Subagent）",
+        "小模型（Small）",
         "模型",
         "底座",
         "家居",
@@ -53,27 +49,22 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
     ] {
         app.wait_for(label)?;
     }
+    // Clean install shows only built-in custom compatible endpoint and install entry under Connections.
+    app.press("models-subtab-providers")?;
+    app.wait_for("brand-custom")?;
+    app.wait_for("install-provider-plugin-rail-btn")?;
+    assert!(
+        !app.shows("brand-zai"),
+        "clean install must not bundle vendor providers"
+    );
+    assert!(
+        !app.shows("brand-openai"),
+        "clean install must not bundle openai provider"
+    );
     app.wait_for("连接成功后加载可用模型")?;
     for hidden in ["gpt-5.4", "外观: 自动", "EN"] {
         assert!(!app.shows(hidden), "unexpected model-page text: {hidden}");
     }
-    app.press("brand-zai")?;
-    app.wait_for("标准 API (国内 BigModel)")?;
-    app.press("Coding Plan 专属 (国内)")?;
-    assert!(
-        app.screen()
-            .texts()
-            .iter()
-            .any(|text| text.contains("api/coding/paas/v4"))
-    );
-    app.press("brand-xai")?;
-    app.wait_for("使用 SuperGrok / X 订阅登录")?;
-    assert!(
-        app.screen()
-            .texts()
-            .iter()
-            .any(|text| text.contains("https://api.x.ai/v1"))
-    );
     app.press("brand-custom")?;
     for label in [
         "OpenAI Completions",
@@ -212,15 +203,12 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
     app.press("新加坡")?;
     app.wait_for("新加坡")?;
     app.press("nav-tasks")?;
+    app.wait_for("tasks-tab-checklist")?;
+    app.press("tasks-tab-sessions")?;
     app.wait_for("任务记录")?;
     app.press("nav-plugins")?;
-    for label in [
-        "让 LOOI 连接更多能力",
-        "全部",
-        "视觉与伴随",
-        "视觉座位追踪",
-        "硬件 ISP 零体积人脸方位检测、主目标平滑滤波与内存态座位头像抓拍服务",
-    ] {
+    for label in ["让 LOOI 连接更多能力", "全部", "视觉与伴随", "视觉座位追踪"]
+    {
         app.wait_for(label)?;
     }
     app.type_text("plugin-search", "no-such-plugin")?;
@@ -230,7 +218,10 @@ fn face_and_management_spaces_work_with_private_app_storage() -> Result<(), Stri
     app.press("plugin-category-vision_motion")?;
     app.wait_for("视觉座位追踪")?;
     app.press("plugin-vision-person-tracker")?;
-    app.wait_for("插件列表")?;
+    for label in ["插件列表", "视觉座位追踪", "内置核心", "前置相机与取景校准"]
+    {
+        app.wait_for(label)?;
+    }
     assert!(!app.shows("back-btn"));
     app.press("plugin-back-to-list")?;
     app.wait_for("让 LOOI 连接更多能力")?;
@@ -266,7 +257,7 @@ fn language_and_appearance_preferences_survive_reopening() -> Result<(), String>
     let mut app = open_app(data.path(), storage.clone(), "en-GB")?;
     app.wait_for("Standing by")?;
     app.press("connection-settings")?;
-    app.wait_for("OpenAI / ChatGPT")?;
+    app.wait_for("Role Slots")?;
     app.press("nav-settings")?;
     app.wait_for("General settings")?;
     app.press("appearance-dark")?;
@@ -284,7 +275,7 @@ fn language_and_appearance_preferences_survive_reopening() -> Result<(), String>
     let mut restored = open_app(data.path(), storage, "en-US")?;
     restored.wait_for("陪伴待机")?;
     restored.press("connection-settings")?;
-    restored.wait_for("OpenAI / ChatGPT")?;
+    restored.wait_for("角色分配")?;
     restored.press("nav-settings")?;
     restored.wait_for("当前生效：深色")?;
     restored.press("language-select")?;
@@ -302,7 +293,9 @@ fn language_and_appearance_preferences_survive_reopening() -> Result<(), String>
     restored.press("home-tab-services")?;
     restored.wait_for("Sign in to Xiaomi Home")?;
     restored.press("nav-tasks")?;
-    restored.wait_for("Tasks")?;
+    restored.wait_for("Checklist")?;
+    restored.press("tasks-tab-sessions")?;
+    restored.wait_for("Sessions")?;
     Ok(())
 }
 
@@ -314,6 +307,8 @@ fn navigation_preserves_model_draft_and_selection() -> Result<(), String> {
         app.set_viewport(size(Points(width), Points(height)))?;
         app.set_environment("reduce motion", |env| env.reduce_motion = reduced)?;
         app.press("connection-settings")?;
+        app.wait_for("models-subtab-providers")?;
+        app.press("models-subtab-providers")?;
         app.wait_for("brand-custom")?;
         app.press("brand-custom")?;
         app.wait_for("custom-model-id")?;

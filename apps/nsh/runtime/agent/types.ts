@@ -8,19 +8,20 @@ import type {
   PiExecutorConfig,
 } from "@super-looi/runtime/agent";
 import type {
+  AgentModelTier,
+  ResolvedTierSlot,
+  TieredModelBindings,
+  TierModelBinding,
+} from "@super-looi/runtime/agent/tiered-models";
+import type {
   CompatibleApiProtocol,
   CustomEndpointConfig,
   LlmBrandId,
+  ModelProviderCatalogRegistry,
 } from "@super-looi/runtime/agent/llm-providers";
 import type { SqliteRuntimeStore } from "@super-looi/runtime/storage";
-import type { LangfuseTracer, TraceContext } from "@super-looi/runtime/telemetry";
+import type { LangfuseTracer, TraceContext, TraceContextLike } from "@super-looi/runtime/telemetry";
 import type { UiActionGuard, Vault } from "../vault.js";
-
-export interface ModelConfiguration {
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-}
 
 export interface LlmModelItem {
   id: string;
@@ -37,12 +38,15 @@ export interface LlmChannelStatus {
   protocolLabel: string;
   authTypes: Array<"api_key" | "oauth">;
   defaultModelId: string;
+  recommendedModels?: Partial<Record<AgentModelTier, string[]>>;
+  onlineModelListOnly?: boolean;
   hasApiKey: boolean;
   hasOAuth: boolean;
   oauthExpiresAt: number | null;
   models: LlmModelItem[];
   modelsFetched?: boolean;
   modelsError?: string;
+  pluginId?: string;
 }
 
 export interface LlmBrandStatus {
@@ -51,6 +55,7 @@ export interface LlmBrandStatus {
   shortLabel: string;
   configured: boolean;
   channels: LlmChannelStatus[];
+  pluginId?: string;
 }
 
 export interface LlmCatalogSnapshot {
@@ -61,6 +66,8 @@ export interface LlmCatalogSnapshot {
     modelId: string;
     authType: "api_key" | "oauth";
   } | null;
+  tiers: TieredModelBindings;
+  resolvedTiers: Record<AgentModelTier, ResolvedTierSlot>;
   custom: CustomEndpointConfig;
 }
 
@@ -91,6 +98,8 @@ export interface AgentTaskToolContext {
   commandTimeoutMs: number;
   scheduleExecutionPolicy?: AgentScheduleExecutionPolicy;
   isForegroundTask: boolean;
+  traceContext?: TraceContext;
+  getToolTraceContext?: (toolCallId: string) => TraceContext | undefined;
 }
 
 export interface AgentRunInputOptions {
@@ -100,6 +109,8 @@ export interface AgentRunInputOptions {
   mode?: "text" | "voice";
   approvalMode?: "ask" | "local_auto" | "yolo";
   traceContext?: TraceContext;
+  modelTier?: AgentModelTier;
+  modelOverride?: TierModelBinding;
 }
 
 export type AgentUserTurnGuardResult =
@@ -129,6 +140,7 @@ export interface PluginBackgroundTaskOptions {
     readonly mimeType: string;
   }>;
   readonly signal?: AbortSignal;
+  readonly traceContext?: TraceContextLike;
 }
 
 export interface PluginBackgroundTaskResult {
@@ -151,10 +163,13 @@ export interface PluginLlmCompleteRequest {
   readonly maxTokens?: number;
   readonly signal?: AbortSignal;
   readonly traceName?: string;
+  readonly traceContext?: TraceContextLike;
 }
 
 export interface AgentRuntimeOptions {
   vault: Vault;
+  catalog?: ModelProviderCatalogRegistry;
+  onCatalogChanged?: (snapshot: LlmCatalogSnapshot) => void;
   database: DatabaseSync;
   storage: SqliteRuntimeStore;
   tracer: LangfuseTracer;
@@ -162,13 +177,16 @@ export interface AgentRuntimeOptions {
   assertUiAction: UiActionGuard;
   redactSecrets: (text: string) => string;
   isClosed?: () => boolean;
+  now?: () => Date;
   stateDirectory?: string;
   workspaceRoot?: string;
+  customPrompt?: string;
   systemPrompt?: string;
   additionalTools?: AgentTool<any>[];
   resolveTaskTools?: (context: AgentTaskToolContext) => {
     tools: AgentTool<any>[];
     skillPaths?: readonly string[];
+    guestClis?: readonly string[];
   };
   approvalRequiredTools?: readonly string[];
   evaluateUserTurn?: (text: string) => Promise<AgentUserTurnGuardResult | undefined>;

@@ -3,6 +3,7 @@ import type { PluginVoiceTool, ToolCallBailResult } from "../../plugins/contract
 import type { OpenUrlResult } from "../../tools/deezer-open.js";
 import type { YahooStreamController } from "../../yahoo-stream.js";
 import type { VoiceTaskBridge } from "../types.js";
+import type { VoiceExpressionHandler, VoiceExpressionResolver } from "./expression.js";
 import type { VoiceHome, VoiceHomeReferences } from "./home.js";
 import type { VoiceSchedule } from "./schedule.js";
 
@@ -35,6 +36,8 @@ export interface VoiceToolHost {
   schedule?: VoiceSchedule;
   openUrl?: (url: string) => Promise<OpenUrlResult>;
   yahooStream?: YahooStreamController;
+  setExpression?: VoiceExpressionHandler;
+  expressionResolver?: VoiceExpressionResolver;
   controlBody?(
     action: string,
     durationMs?: number,

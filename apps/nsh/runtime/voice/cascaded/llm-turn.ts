@@ -2,8 +2,10 @@ import type { ConversationLanguage } from "@super-looi/runtime/agent/language";
 import {
   VaultCredentialStore,
   createLooiModelsRegistry,
+  type ModelProviderCatalogRegistry,
 } from "@super-looi/runtime/agent/llm-providers";
-import type { VoiceConversationMessage } from "@super-looi/runtime/telemetry";
+import type { LangfuseTracer, TraceContext, VoiceConversationMessage } from "@super-looi/runtime/telemetry";
+import { cascadedLlmGenerationAttributes } from "./trace.js";
 import type { LlmModelManager } from "../../agent/models.js";
 import type { Vault } from "../../vault.js";
 import type { CascadedLlmOverride } from "../credentials.js";
@@ -28,6 +30,7 @@ export interface RunCascadedLlmTurnOptions {
   readonly language: ConversationLanguage;
   readonly continuingLanguage?: boolean;
   readonly history?: readonly VoiceConversationMessage[];
+  readonly ambientContext?: string;
   readonly previousHomeChoices?: string;
   readonly pluginContextNote?: string;
   readonly turnWaterfallNote?: string;
@@ -35,12 +38,16 @@ export interface RunCascadedLlmTurnOptions {
   readonly truncatedTurnNote?: string;
   readonly llmOverride: CascadedLlmOverride | null;
   readonly llmModelManager?: LlmModelManager;
+  readonly providerCatalog?: ModelProviderCatalogRegistry;
   readonly vault: Vault;
   readonly modelsRegistry?: ModelsRegistry;
   readonly tools?: readonly VoiceToolDefinition[];
   readonly signal: AbortSignal;
   readonly deferToolCallsUntil?: Promise<"proceed" | "abort">;
   readonly maxTokens?: number;
+  readonly tracer?: LangfuseTracer;
+  readonly traceContext?: TraceContext;
+  readonly onToolTraceContext?: (callId: string, context: TraceContext | undefined) => void;
   readonly redactSecrets?: (text: string) => string;
   readonly onTextDelta: (delta: string) => void;
   readonly onToolStart?: (toolName: string) => void;
@@ -52,6 +59,7 @@ export interface CascadedLlmTurnResult {
   readonly toolCallsExecuted: number;
   readonly providerId: string;
   readonly modelId: string;
+  readonly stopReason?: PiAssistantMessage["stopReason"];
 }
 
 const abortedLlmError = (cause?: unknown) =>
@@ -69,13 +77,12 @@ export function trimCascadedHistory(
   maxChars = 12_000,
 ): VoiceConversationMessage[] {
   if (!history?.length || maxMessages <= 0) return [];
-  const nonEmpty = history.filter((m) => m.content.trim().length > 0);
-  if (nonEmpty.length === 0) return [];
-  const capped = nonEmpty.slice(-maxMessages);
   const kept: VoiceConversationMessage[] = [];
   let totalChars = 0;
-  for (let i = capped.length - 1; i >= 0; i--) {
-    const msg = capped[i]!;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const msg = history[i]!;
+    if (msg.content.trim().length === 0) continue;
+    if (kept.length >= maxMessages) break;
     if (kept.length > 0 && totalChars + msg.content.length > maxChars) break;
     kept.push(msg);
     totalChars += msg.content.length;
@@ -108,19 +115,34 @@ function buildHistoryMessages(
   });
 }
 
+const BASE_INSTRUCTIONS_CACHE = new Map<string, string>();
+
+function cachedVoiceInstructions(language: ConversationLanguage, continuingLanguage?: boolean): string {
+  const key = `${language}:${continuingLanguage ? "1" : "0"}`;
+  let cached = BASE_INSTRUCTIONS_CACHE.get(key);
+  if (cached === undefined) {
+    cached = voiceInstructions(language, continuingLanguage);
+    BASE_INSTRUCTIONS_CACHE.set(key, cached);
+  }
+  return cached;
+}
+
 function buildSystemPrompt(options: RunCascadedLlmTurnOptions): string {
-  const base = voiceInstructions(options.language, options.continuingLanguage);
-  return [
-    base,
+  const parts: string[] = [
+    cachedVoiceInstructions(options.language, options.continuingLanguage),
     CASCADED_SPOKEN_ADDENDUM,
-    options.previousHomeChoices?.trim(),
-    options.pluginContextNote?.trim(),
-    options.turnWaterfallNote?.trim(),
-    options.contextNote?.trim(),
-    options.truncatedTurnNote?.trim(),
-  ]
-    .filter((part): part is string => Boolean(part))
-    .join("\n\n");
+  ];
+  const pushTrimmed = (value: string | undefined) => {
+    const trimmed = value?.trim();
+    if (trimmed) parts.push(trimmed);
+  };
+  pushTrimmed(options.ambientContext);
+  pushTrimmed(options.previousHomeChoices);
+  pushTrimmed(options.pluginContextNote);
+  pushTrimmed(options.turnWaterfallNote);
+  pushTrimmed(options.contextNote);
+  pushTrimmed(options.truncatedTurnNote);
+  return parts.join("\n\n");
 }
 
 function resolveLowTtftReasoning(model: PiModel): PiSimpleStreamOptions["reasoning"] {
@@ -132,68 +154,141 @@ function resolveLowTtftReasoning(model: PiModel): PiSimpleStreamOptions["reasoni
   return "minimal";
 }
 
+interface CachedResolution {
+  readonly rawModelSlot: string;
+  readonly manager: LlmModelManager | undefined;
+  readonly catalog: ModelProviderCatalogRegistry | undefined;
+  readonly explicitRegistry: ModelsRegistry | undefined;
+  readonly overrideProviderId: string;
+  readonly overrideModelId: string;
+  readonly selectionProviderId: string;
+  readonly selectionModelId: string;
+  readonly registry: ModelsRegistry;
+  readonly model: PiModel;
+  readonly secrets: readonly string[];
+}
+
+const resolutionCache = new WeakMap<Vault, CachedResolution>();
+
+interface CachedPiTools {
+  readonly length: number;
+  readonly first?: VoiceToolDefinition;
+  readonly last?: VoiceToolDefinition;
+  readonly toolByName: ReadonlyMap<string, VoiceToolDefinition>;
+  readonly piTools: PiTool[];
+}
+
+const piToolsCache = new WeakMap<readonly VoiceToolDefinition[], CachedPiTools>();
+
+function resolveToolMappings(toolDefs: readonly VoiceToolDefinition[]): {
+  toolByName: ReadonlyMap<string, VoiceToolDefinition>;
+  piTools: PiTool[];
+} {
+  if (toolDefs.length === 0) {
+    return { toolByName: new Map(), piTools: [] };
+  }
+  const first = toolDefs[0];
+  const last = toolDefs[toolDefs.length - 1];
+  const cached = piToolsCache.get(toolDefs);
+  if (cached && cached.length === toolDefs.length && cached.first === first && cached.last === last) {
+    return { toolByName: cached.toolByName, piTools: cached.piTools };
+  }
+  const toolByName = new Map<string, VoiceToolDefinition>();
+  const piTools: PiTool[] = new Array(toolDefs.length);
+  for (let i = 0; i < toolDefs.length; i++) {
+    const def = toolDefs[i]!;
+    toolByName.set(def.schema.name, def);
+    piTools[i] = {
+      name: def.schema.name,
+      description: def.schema.description,
+      parameters: def.schema.parameters,
+    };
+  }
+  piToolsCache.set(toolDefs, { length: toolDefs.length, first, last, toolByName, piTools });
+  return { toolByName, piTools };
+}
+
 function resolveRegistryAndModel(options: RunCascadedLlmTurnOptions): {
   registry: ModelsRegistry;
   model: PiModel;
-  secrets: string[];
+  secrets: readonly string[];
 } {
   const manager = options.llmModelManager;
+  const catalog = options.providerCatalog ?? manager?.catalog;
+  const explicitRegistry = options.modelsRegistry;
+  const rawModelSlot = options.vault.get("model");
+  const overrideProviderId = options.llmOverride?.providerId ?? "";
+  const overrideModelId = options.llmOverride?.modelId ?? "";
+
+  const cached = resolutionCache.get(options.vault);
+  if (
+    cached &&
+    cached.rawModelSlot === rawModelSlot &&
+    cached.manager === manager &&
+    cached.catalog === catalog &&
+    cached.explicitRegistry === explicitRegistry &&
+    cached.overrideProviderId === overrideProviderId &&
+    cached.overrideModelId === overrideModelId
+  ) {
+    const liveModel =
+      manager || explicitRegistry
+        ? cached.registry.getModel(cached.selectionProviderId, cached.selectionModelId) ?? cached.model
+        : cached.model;
+    return { registry: cached.registry, model: liveModel, secrets: cached.secrets };
+  }
+
   const store = manager?.store ?? new VaultCredentialStore(options.vault);
   const registry =
-    options.modelsRegistry ??
+    explicitRegistry ??
     manager?.registry ??
-    createLooiModelsRegistry(store);
+    createLooiModelsRegistry(store, { catalog });
   const envelope = store.readEnvelope();
-  const selection = options.llmOverride ?? envelope.active;
+  const selection = options.llmOverride ?? envelope.tiers?.main;
 
   if (!selection?.providerId || !selection?.modelId) {
-    throw new CascadedStageError(
-      "llm.stream",
-      "No active LLM model or cascaded LLM override is configured",
-      { code: "ERR_LLM_UNCONFIGURED" },
-    );
+    throw new CascadedStageError("llm.stream", "No active LLM model or cascaded LLM override is configured", { code: "ERR_LLM_UNCONFIGURED" });
   }
 
   let model = registry.getModel(selection.providerId, selection.modelId);
   if (!model) {
     const provider = registry.getProvider(selection.providerId);
     if (!provider) {
-      throw new CascadedStageError(
-        "llm.stream",
-        `LLM provider "${selection.providerId}" is not registered`,
-        { code: "ERR_LLM_PROVIDER_NOT_FOUND" },
-      );
+      throw new CascadedStageError("llm.stream", `LLM provider "${selection.providerId}" is not registered`, { code: "ERR_LLM_PROVIDER_NOT_FOUND" });
     }
     const template = provider.getModels()[0];
     model = template
-      ? {
-          ...template,
-          id: selection.modelId,
-          name: selection.modelId,
-          reasoning: false,
-        }
+      ? { ...template, id: selection.modelId, name: selection.modelId, reasoning: false }
       : {
-          id: selection.modelId,
-          name: selection.modelId,
-          api: "openai-completions",
-          provider: provider.id,
-          baseUrl: provider.baseUrl ?? "",
-          reasoning: false,
-          input: ["text"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 32_768,
-          maxTokens: 4_096,
+          id: selection.modelId, name: selection.modelId, api: "openai-completions",
+          provider: provider.id, baseUrl: provider.baseUrl ?? "", reasoning: false,
+          input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32_768, maxTokens: 4_096,
         };
   }
 
-  const secrets = manager?.secretValues() ?? [];
+  const rawSecrets = manager?.secretValues() ?? [];
   const cred = envelope.credentials[selection.providerId];
-  if (cred?.type === "api_key" && cred.key) secrets.push(cred.key);
+  if (cred?.type === "api_key" && cred.key) rawSecrets.push(cred.key);
   if (cred?.type === "oauth") {
     const oauth = cred as unknown as { access?: string; refresh?: string };
-    if (oauth.access) secrets.push(oauth.access);
-    if (oauth.refresh) secrets.push(oauth.refresh);
+    if (oauth.access) rawSecrets.push(oauth.access);
+    if (oauth.refresh) rawSecrets.push(oauth.refresh);
   }
+  const secrets = rawSecrets.filter((s) => s.length >= 4);
+
+  resolutionCache.set(options.vault, {
+    rawModelSlot,
+    manager,
+    catalog,
+    explicitRegistry,
+    overrideProviderId,
+    overrideModelId,
+    selectionProviderId: selection.providerId,
+    selectionModelId: selection.modelId,
+    registry,
+    model,
+    secrets,
+  });
 
   return { registry, model, secrets };
 }
@@ -302,17 +397,25 @@ async function awaitToolCallGate(
 async function executeToolCallsParallel(
   toolCalls: readonly ToolCallBlock[],
   toolByName: ReadonlyMap<string, VoiceToolDefinition>,
-  options: Pick<RunCascadedLlmTurnOptions, "signal" | "onToolStart" | "onToolEnd">,
+  options: Pick<RunCascadedLlmTurnOptions, "signal" | "onToolStart" | "onToolEnd" | "tracer" | "onToolTraceContext">,
+  parentContext: TraceContext | undefined,
   redact: (s: string) => string,
 ): Promise<Array<{ readonly executed: boolean; readonly message: PiMessage }>> {
   return Promise.all(
     toolCalls.map(async (call) => {
       const def = toolByName.get(call.name);
       const startedAt = Date.now();
+      const toolSpan = options.tracer?.start("realtime.tool_call", "tool", parentContext, {
+        "langfuse.observation.input": { name: call.name, arguments: call.arguments },
+        "langfuse.observation.metadata.providerId": "cascaded",
+        "langfuse.observation.metadata.callId": call.id,
+      }, startedAt);
+      options.onToolTraceContext?.(call.id, toolSpan?.context);
       options.onToolStart?.(call.name);
       let resultText = "";
       let isError = false;
       let executed = false;
+      let rawOutput: unknown;
       try {
         if (!def) {
           isError = true;
@@ -321,13 +424,19 @@ async function executeToolCallsParallel(
           isError = true;
           resultText = def.formatError(Object.assign(new Error(call.argumentsError), { code: "ERR_INVALID_TOOL_ARGUMENTS" }));
         } else {
-          resultText = serializeToolResult(await def.execute(call.arguments as Record<string, unknown>, call.id, options.signal));
+          rawOutput = await def.execute(call.arguments as Record<string, unknown>, call.id, options.signal);
+          resultText = serializeToolResult(rawOutput);
           executed = true;
         }
       } catch (error) {
         isError = true;
         resultText = def ? def.formatError(error) : redact(error instanceof Error ? error.message : String(error));
       } finally {
+        options.onToolTraceContext?.(call.id, undefined);
+        toolSpan?.end({
+          "langfuse.observation.output": rawOutput ?? resultText,
+          ...(isError ? { "langfuse.observation.level": "ERROR", "langfuse.observation.status_message": resultText } : {}),
+        });
         options.onToolEnd?.(call.name);
       }
       return {
@@ -338,6 +447,57 @@ async function executeToolCallsParallel(
   );
 }
 
+const warmedApis = new Set<string>();
+
+/**
+ * Warms the `Vault` resolution cache and dynamically loads `pi-ai`'s lazy provider
+ * adapter during `CascadedVoiceSession.open()` with zero network requests or billing.
+ */
+export async function prewarmCascadedLlm(options: {
+  readonly vault: Vault;
+  readonly llmOverride: CascadedLlmOverride | null;
+  readonly llmModelManager?: LlmModelManager;
+  readonly providerCatalog?: ModelProviderCatalogRegistry;
+}): Promise<void> {
+  try {
+    const { registry, model } = resolveRegistryAndModel({
+      userText: "",
+      language: "zh-CN",
+      llmOverride: options.llmOverride,
+      llmModelManager: options.llmModelManager,
+      providerCatalog: options.providerCatalog,
+      vault: options.vault,
+      signal: new AbortController().signal,
+      onTextDelta: () => {},
+    });
+    if (warmedApis.has(model.api)) return;
+    const provider = registry.getProvider(model.provider) as
+      | { streamSimple?: (m: PiModel, c: PiContext, o: Record<string, unknown>) => { result?: () => Promise<unknown> } }
+      | undefined;
+    if (!provider?.streamSimple) return;
+    warmedApis.add(model.api);
+    const ac = new AbortController();
+    const stream = provider.streamSimple(
+      model,
+      { systemPrompt: "", messages: [] },
+      {
+        apiKey: "prewarm",
+        signal: ac.signal,
+        onPayload: () => {
+          ac.abort();
+          throw new Error("prewarm");
+        },
+        fetch: () => {
+          throw new Error("prewarm");
+        },
+      },
+    );
+    await stream.result?.().catch(() => {});
+  } catch {
+    // Unconfigured models are reported only when an actual turn runs.
+  }
+}
+
 /**
  * Streams a cascaded foreground voice LLM turn via `LlmModelManager` / `@earendil-works/pi-ai`,
  * suppressing reasoning for low TTFT and executing multi-round voice tool calls.
@@ -346,13 +506,14 @@ export async function runCascadedLlmTurn(
   options: RunCascadedLlmTurnOptions,
 ): Promise<CascadedLlmTurnResult> {
   const { registry, model, secrets } = resolveRegistryAndModel(options);
-  const redact = (raw: string): string => {
-    let out = options.redactSecrets ? options.redactSecrets(raw) : raw;
-    for (const s of secrets) {
-      if (s.length >= 4) out = out.replaceAll(s, "[redacted]");
-    }
-    return out;
-  };
+  const redact =
+    !options.redactSecrets && secrets.length === 0
+      ? (raw: string): string => raw
+      : (raw: string): string => {
+          let out = options.redactSecrets ? options.redactSecrets(raw) : raw;
+          for (const s of secrets) out = out.replaceAll(s, "[redacted]");
+          return out;
+        };
 
   if (options.signal.aborted) throw abortedLlmError();
 
@@ -366,15 +527,7 @@ export async function runCascadedLlmTurn(
     throw extractStreamError(error, undefined, redact);
   }
 
-  const toolDefs = options.tools ?? [];
-  const toolByName = new Map<string, VoiceToolDefinition>(
-    toolDefs.map((def) => [def.schema.name, def]),
-  );
-  const piTools: PiTool[] = toolDefs.map((def) => ({
-    name: def.schema.name,
-    description: def.schema.description,
-    parameters: def.schema.parameters,
-  }));
+  const { toolByName, piTools } = resolveToolMappings(options.tools ?? []);
 
   const messages: PiMessage[] = [
     ...buildHistoryMessages(options.history, model),
@@ -385,6 +538,7 @@ export async function runCascadedLlmTurn(
 
   let fullText = "";
   let toolCallsExecuted = 0;
+  let lastStopReason: PiAssistantMessage["stopReason"] | undefined;
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
     if (options.signal.aborted) throw abortedLlmError();
@@ -403,6 +557,12 @@ export async function runCascadedLlmTurn(
     let finalMessage: PiAssistantMessage | undefined;
     let streamErrorMessage: PiAssistantMessage | undefined;
     let lastHttpStatus: number | undefined;
+    let firstDeltaMs: number | undefined;
+    const llmSpan = options.tracer?.start("cascaded.llm", "generation", options.traceContext, {
+      "langfuse.observation.metadata.step": round + 1,
+      "langfuse.observation.model.name": model.id,
+      "langfuse.observation.input": { systemPrompt, messages, tools: piTools },
+    });
 
     try {
       const eventStream = registry.streamSimple(model, context, {
@@ -413,6 +573,9 @@ export async function runCascadedLlmTurn(
       });
       for await (const event of eventStream) {
         if (options.signal.aborted) throw abortedLlmError();
+        if (!firstDeltaMs && (event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta")) {
+          firstDeltaMs = Date.now();
+        }
         if (event.type === "text_delta" && event.delta) {
           fullText += event.delta;
           options.onTextDelta(event.delta);
@@ -426,17 +589,27 @@ export async function runCascadedLlmTurn(
         finalMessage = await eventStream.result();
       }
     } catch (error) {
-      if (isAbortError(error, options.signal)) throw abortedLlmError(error);
-      throw wrapStreamFailure(error, streamErrorMessage, lastHttpStatus, redact);
+      const aborted = isAbortError(error, options.signal);
+      const failure = aborted ? abortedLlmError(error) : wrapStreamFailure(error, streamErrorMessage, lastHttpStatus, redact);
+      llmSpan?.end({ "langfuse.observation.metadata.stopReason": aborted ? "aborted" : "error", ...(aborted ? { "langfuse.observation.metadata.cancelled": true } : {}), "langfuse.observation.level": "ERROR", "langfuse.observation.status_message": failure.message });
+      throw failure;
     }
 
     if (streamErrorMessage || finalMessage?.stopReason === "error") {
-      throw wrapStreamFailure(undefined, streamErrorMessage ?? finalMessage, lastHttpStatus, redact);
+      const failure = wrapStreamFailure(undefined, streamErrorMessage ?? finalMessage, lastHttpStatus, redact);
+      llmSpan?.end({ "langfuse.observation.metadata.stopReason": "error", "langfuse.observation.level": "ERROR", "langfuse.observation.status_message": failure.message });
+      throw failure;
     }
-    if (finalMessage?.stopReason === "aborted" || options.signal.aborted) throw abortedLlmError();
+    if (finalMessage?.stopReason === "aborted" || options.signal.aborted) {
+      llmSpan?.end({ "langfuse.observation.metadata.stopReason": "aborted", "langfuse.observation.metadata.cancelled": true });
+      throw abortedLlmError();
+    }
     if (!finalMessage) {
+      llmSpan?.end({ "langfuse.observation.level": "ERROR", "langfuse.observation.status_message": "LLM stream ended without a final message" });
       throw new CascadedStageError("llm.stream", "LLM stream ended without a final message", { code: "ERR_LLM_EMPTY_STREAM" });
     }
+    lastStopReason = finalMessage.stopReason;
+    llmSpan?.end(cascadedLlmGenerationAttributes(model, finalMessage, firstDeltaMs));
 
     messages.push(finalMessage);
     const toolCalls = finalMessage.content.filter((block): block is ToolCallBlock => block.type === "toolCall");
@@ -448,7 +621,7 @@ export async function runCascadedLlmTurn(
         const gate = await awaitToolCallGate(options.deferToolCallsUntil, options.signal);
         if (gate === "abort" || options.signal.aborted) throw abortedLlmError();
       }
-      const results = await executeToolCallsParallel(toolCalls, toolByName, options, redact);
+      const results = await executeToolCallsParallel(toolCalls, toolByName, options, llmSpan?.context ?? options.traceContext, redact);
       if (options.signal.aborted) throw abortedLlmError();
       for (const entry of results) {
         if (entry.executed) toolCallsExecuted++;
@@ -462,5 +635,6 @@ export async function runCascadedLlmTurn(
     toolCallsExecuted,
     providerId: model.provider,
     modelId: model.id,
+    ...(lastStopReason ? { stopReason: lastStopReason } : {}),
   };
 }

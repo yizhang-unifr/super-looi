@@ -301,6 +301,7 @@ export class WerewolfJudgePluginRuntime
 
   private nightScope: EffectScope | null = null;
   private nightTaskAbort: AbortController | null = null;
+  private nightSweepAbort: AbortController | null = null;
 
   private dayContext: { scope: EffectScope; slice: PluginContextSlice } | null = null;
 
@@ -403,13 +404,17 @@ export class WerewolfJudgePluginRuntime
     this.ctx.stage?.onHostExit(() => {
       this.hostPaused = true;
       this.speechCoordinator.bumpEpoch();
+      this.cancelActiveNightTask();
       void this.enqueueOperation(() => this.handleHostStageExited());
     }, this.ctx.scope);
 
     // 3. Foreground/background synchronization for leases, checkpoint & LAN recovery
     this.ctx.onAppForegroundChange?.((active) => {
       this.appForegroundActive = active;
-      if (!active) this.speechCoordinator.bumpEpoch();
+      if (!active) {
+        this.speechCoordinator.bumpEpoch();
+        this.cancelActiveNightTask();
+      }
       void this.enqueueOperation(() => this.handleForegroundChanged(active));
     }, this.ctx.scope);
 
@@ -480,6 +485,7 @@ export class WerewolfJudgePluginRuntime
   async stop(): Promise<void> {
     this.hostPaused = true;
     this.stopFirstNightCountdown();
+    this.cancelActiveNightTask();
     this.stopSpeakerClock();
     this.speechCoordinator.bumpEpoch();
     await this.opQueue;
@@ -520,6 +526,7 @@ export class WerewolfJudgePluginRuntime
     } else if (command.type === "exit_to_idle" || command.type === "abort_match_to_lobby") {
       this.hostPaused = true;
       this.speechCoordinator.bumpEpoch();
+      this.cancelActiveNightTask();
     }
     return this.enqueueOperation(async () => {
       try {
@@ -550,24 +557,40 @@ export class WerewolfJudgePluginRuntime
   // Command Dispatch
   // ===========================================================================
 
+  private async openLobbyFlow(
+    presetId?: WerewolfPresetId,
+    options?: { readonly announce?: boolean },
+  ): Promise<void> {
+    this.clearCheckpoint();
+    this.stopFirstNightCountdown();
+    this.hostPaused = false;
+    this.speechCoordinator.bumpEpoch();
+    this.cancelActiveNightTask();
+    this.lanCompanion.clearAllClaims();
+    const outcome = this.engine.openLobby(presetId);
+    this.persistRules();
+    this.lanCompanion.pruneOutOfRangeClaims(this.engine.getPlayerCount());
+    this.syncResumableSession();
+    await this.ensureMatchStageMounted();
+    if (this.engine.getRules().surfaceMode === "lan_companion") {
+      await this.ensureLanRoomOpen();
+    } else if (this.lanSession) {
+      await this.closeLanRoom({ clearTokens: true });
+    }
+    if (options?.announce === false) {
+      if (outcome.announcement) {
+        this.speechCoordinator.seedSubtitle(outcome.announcement);
+      }
+      await this.applyPostTransitionEffects({ ...outcome, announcement: undefined });
+      return;
+    }
+    await this.applyPostTransitionEffects(outcome);
+  }
+
   private async dispatchCommand(command: MatchCommand): Promise<void> {
     switch (command.type) {
       case "open_lobby": {
-        this.clearCheckpoint();
-        this.stopFirstNightCountdown();
-        this.hostPaused = false;
-        this.speechCoordinator.bumpEpoch();
-        this.cancelActiveNightTask();
-        this.lanCompanion.clearAllClaims();
-        const outcome = this.engine.openLobby(command.presetId);
-        this.persistRules();
-        this.lanCompanion.pruneOutOfRangeClaims(this.engine.getPlayerCount());
-        this.syncResumableSession();
-        await this.ensureMatchStageMounted();
-        if (this.engine.getRules().surfaceMode === "lan_companion") {
-          await this.ensureLanRoomOpen();
-        }
-        await this.applyPostTransitionEffects(outcome);
+        await this.openLobbyFlow(command.presetId, { announce: true });
         return;
       }
 
@@ -636,6 +659,12 @@ export class WerewolfJudgePluginRuntime
           this.engine.getPhase() !== "idle"
         ) {
           await this.ensureLanRoomOpen();
+        } else if (
+          command.patch.surfaceMode === "on_device" &&
+          this.lanSession &&
+          (this.engine.getPhase() === "idle" || this.engine.getPhase() === "lobby")
+        ) {
+          await this.closeLanRoom({ clearTokens: true });
         }
         this.syncPublicState();
         this.syncStagePresentation();
@@ -726,20 +755,34 @@ export class WerewolfJudgePluginRuntime
 
       case "set_deal_reveal": {
         this.engine.setDealReveal(command.seat, command.revealing);
+        if (command.revealing) {
+          void this.choreographer.stopWheelPivot().catch(() => {});
+        }
         this.syncPublicState();
         return;
       }
 
       case "confirm_seat_dealt": {
-        // Opportunistically capture seat portrait if tracker is streaming and portrait is empty
         const stateBefore = this.ctx.getState();
         const seatView = stateBefore.seats[command.seat - 1];
-        if (this.personTracker && seatView && !seatView.portraitDataUri) {
-          await this.capturePortraitForSeat(command.seat).catch(() => {});
-        }
-        if (this.engine.getDealingCurrentSeat() === command.seat) await this.speechCoordinator.finishDealingPrompt();
+        const shouldAutoCapture = Boolean(
+          this.personTracker && seatView && !seatView.portraitDataUri,
+        );
         const outcome = this.engine.confirmSeatDealt(command.seat);
         this.dealingFaceAligned = false;
+        if (shouldAutoCapture) {
+          void this.capturePortraitForSeat(
+            command.seat,
+            () => this.engine.getPhase() === "dealing",
+          )
+            .then((applied) => {
+              if (applied) {
+                this.persistCheckpoint();
+                this.syncPublicState();
+              }
+            })
+            .catch(() => {});
+        }
         if (this.engine.getDealingCurrentSeat() !== null) {
           void this.choreographer
             .pivotClockwiseToNextSeat(
@@ -753,7 +796,6 @@ export class WerewolfJudgePluginRuntime
       }
 
       case "step_back_deal": {
-        await this.speechCoordinator.finishDealingPrompt();
         const outcome = this.engine.stepBackDeal();
         this.dealingFaceAligned = false;
         this.syncDealingCameraSubscription();
@@ -788,6 +830,14 @@ export class WerewolfJudgePluginRuntime
 
       case "set_judge_voice_muted": {
         this.speechCoordinator.setMutedByHost(command.muted);
+        if (
+          !command.muted &&
+          !this.hostPaused &&
+          this.appForegroundActive &&
+          this.engine.getPhase() !== "idle"
+        ) {
+          void this.speechCoordinator.warmConnection({ force: true, reportError: false });
+        }
         this.persistCheckpoint();
         this.syncPublicState();
         return;
@@ -811,6 +861,9 @@ export class WerewolfJudgePluginRuntime
 
       case "set_night_gate": {
         this.engine.setNightGate(command.unlocked);
+        if (command.unlocked && !this.hostPaused && this.appForegroundActive) {
+          void this.speechCoordinator.warmConnection({ force: false, reportError: false });
+        }
         this.syncPublicState();
         return;
       }
@@ -891,6 +944,14 @@ export class WerewolfJudgePluginRuntime
 
       case "toggle_timer_pause": {
         this.engine.toggleTimerPause();
+        this.persistCheckpoint();
+        this.syncSpeakerClockForCurrentPhase();
+        this.syncPublicState();
+        return;
+      }
+
+      case "extend_speaker_timer": {
+        this.engine.extendSpeakerTimer(command.deltaSeconds ?? 30);
         this.persistCheckpoint();
         this.syncSpeakerClockForCurrentPhase();
         this.syncPublicState();
@@ -1009,7 +1070,6 @@ export class WerewolfJudgePluginRuntime
     switch (payload.action) {
       case "confirm_deal": {
         const previousSeat = this.engine.getDealingCurrentSeat();
-        if (previousSeat === seat) await this.speechCoordinator.finishDealingPrompt();
         const outcome = this.engine.confirmSeatDealt(seat);
         const seatChanged = previousSeat !== this.engine.getDealingCurrentSeat();
         await this.applyPostTransitionEffects(seatChanged ? outcome : { ...outcome, announcement: undefined }, {
@@ -1120,10 +1180,16 @@ export class WerewolfJudgePluginRuntime
   ): Promise<void> {
     if (!nextOutcome.gameEnded) {
       this.persistCheckpoint();
+      const sweepAc = this.beginNightSweepAbort();
       this.closingNightRole = Promise.resolve().then(async () => {
         await this.speakJudgeLine(closeEyesSpeech);
-        if (!this.hostPaused && this.appForegroundActive) {
-          await this.choreographer.performAcousticDecoySweep(this.engine.getRules().motionMode);
+        if (!sweepAc.signal.aborted && !this.hostPaused && this.appForegroundActive) {
+          await this.choreographer
+            .performAcousticDecoySweep(
+              this.engine.getRules().motionMode,
+              sweepAc.signal,
+            )
+            .catch(() => {});
         }
       });
       try {
@@ -1131,6 +1197,9 @@ export class WerewolfJudgePluginRuntime
         await this.closingNightRole;
       } finally {
         this.closingNightRole = null;
+        if (this.nightSweepAbort === sweepAc) {
+          this.nightSweepAbort = null;
+        }
       }
     }
     await this.applyPostTransitionEffects(nextOutcome);
@@ -1164,29 +1233,47 @@ export class WerewolfJudgePluginRuntime
     this.syncLifecycleScopesForCurrentPhase();
     this.syncDealingCameraSubscription();
     this.syncStagePresentation();
-    this.choreographer.applyPhaseAtmosphere(this.engine.getPhase());
+    const stageInteractive = !this.hostPaused && this.appForegroundActive;
+    if (stageInteractive) {
+      this.choreographer.applyPhaseAtmosphere(this.engine.getPhase(), {
+        winner: this.ctx.getState().winner,
+      });
+    }
     this.syncSpeakerClockForCurrentPhase();
 
-    if (outcome.announcement && !startedFirstNightCountdown) {
+    if (outcome.announcement && !startedFirstNightCountdown && stageInteractive) {
       void this.speakJudgeLine(outcome.announcement, options?.dealingSeatPrompt);
+    } else if (
+      stageInteractive &&
+      this.engine.getPhase() !== "idle" &&
+      this.engine.getPhase() !== "game_over"
+    ) {
+      void this.speechCoordinator.warmConnection({ force: false, reportError: false });
     }
 
-    if (outcome.enteredNightIntro && this.options.autoAdvanceNightIntro !== false) {
+    if (stageInteractive && outcome.enteredNightIntro && this.options.autoAdvanceNightIntro !== false) {
       this.scheduleNightIntroAdvance();
       return;
     }
 
-    if (outcome.enteredNightRole) {
+    if (stageInteractive && outcome.enteredNightRole) {
       const role = outcome.enteredNightRole;
       if (outcome.isDeadRoleDecoy && role !== "werewolf") {
         this.scheduleDeadRoleDecoyMask(role);
       } else {
+        const entrySweep = this.beginNightSweepAbort();
         void this.choreographer
           .performNightEntrySweep(
             this.engine.getRules().motionMode,
             this.engine.getRules().surfaceMode,
+            entrySweep.signal,
           )
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            if (this.nightSweepAbort === entrySweep) {
+              this.nightSweepAbort = null;
+            }
+          });
       }
       return;
     }
@@ -1279,21 +1366,44 @@ export class WerewolfJudgePluginRuntime
     });
   }
 
+  private beginNightSweepAbort(): AbortController {
+    if (this.nightSweepAbort) {
+      this.nightSweepAbort.abort();
+    }
+    const ac = new AbortController();
+    this.nightSweepAbort = ac;
+    return ac;
+  }
+
   private cancelActiveNightTask(): void {
     if (this.nightTaskAbort) {
       this.nightTaskAbort.abort();
       this.nightTaskAbort = null;
+    }
+    if (this.nightSweepAbort) {
+      this.nightSweepAbort.abort();
+      this.nightSweepAbort = null;
     }
   }
 
   private async ensureMatchStageMounted(): Promise<void> {
     if (!this.matchStageScope || !this.matchStageScope.active) {
       this.matchStageScope = this.ctx.forkScope("werewolf-match-stage");
-      this.matchStageScope.onDispose(() => this.ctx.ai?.releaseBroadcast?.());
+      this.matchStageScope.onDispose(() => {
+        this.speechCoordinator.markReleased();
+        this.ctx.ai?.releaseBroadcast?.();
+      });
     }
-    if (this.engine.getPhase() === "lobby" && this.appForegroundActive && !this.speechCoordinator.isMutedByHost()) {
-      void this.ctx.ai?.prepareBroadcast?.().catch((error) => {
-        this.ctx.setLastError(toPluginFailure(error, "judge_voice_prepare"));
+    const phase = this.engine.getPhase();
+    if (
+      phase !== "idle" &&
+      this.appForegroundActive &&
+      !this.hostPaused &&
+      !this.speechCoordinator.isMutedByHost()
+    ) {
+      void this.speechCoordinator.warmConnection({
+        force: true,
+        reportError: phase === "lobby",
       });
     }
     await this.choreographer.ensureMatchLeases(this.matchStageScope);
@@ -1306,7 +1416,9 @@ export class WerewolfJudgePluginRuntime
     this.syncPublicState();
     this.syncLifecycleScopesForCurrentPhase();
     this.syncDealingCameraSubscription();
-    this.choreographer.applyPhaseAtmosphere(this.engine.getPhase());
+    this.choreographer.applyPhaseAtmosphere(this.engine.getPhase(), {
+      winner: this.ctx.getState().winner,
+    });
     this.syncSpeakerClockForCurrentPhase();
 
     const phase = this.engine.getPhase();
@@ -1340,22 +1452,45 @@ export class WerewolfJudgePluginRuntime
   private async handleForegroundChanged(active: boolean): Promise<void> {
     if (!active) {
       this.ctx.ai?.releaseBroadcast?.();
-      this.speechCoordinator.cancelDealingSpeech();
+      this.speechCoordinator.markReleased();
+      this.cancelActiveNightTask();
       this.stopFirstNightCountdown();
       this.stopSpeakerClock();
+      void this.choreographer.stopWheelPivot().catch(() => {});
       this.persistCheckpoint();
       this.syncPublicState();
       return;
     }
-    if (this.hostPaused || this.engine.getPhase() === "idle") {
+    if (!this.appForegroundActive || this.hostPaused || this.engine.getPhase() === "idle") {
       return;
+    }
+    if (!this.speechCoordinator.isMutedByHost()) {
+      void this.speechCoordinator.warmConnection({ force: true, reportError: false });
     }
     if (this.matchStageScope?.active) {
       await this.choreographer.ensureMatchLeases(this.matchStageScope);
-      this.choreographer.applyPhaseAtmosphere(this.engine.getPhase());
+      this.choreographer.applyPhaseAtmosphere(this.engine.getPhase(), {
+        winner: this.ctx.getState().winner,
+      });
     }
     this.syncFirstNightCountdown();
     this.syncSpeakerClockForCurrentPhase();
+    const phase = this.engine.getPhase();
+    if (
+      phase === "night_intro" &&
+      this.options.autoAdvanceNightIntro !== false &&
+      !this.nightTaskAbort
+    ) {
+      this.scheduleNightIntroAdvance();
+    } else if (
+      (phase === "night_guard" || phase === "night_witch" || phase === "night_seer") &&
+      this.engine.isCurrentNightStepDecoy() &&
+      !this.nightTaskAbort
+    ) {
+      const decoyRole =
+        phase === "night_guard" ? "guard" : phase === "night_witch" ? "witch" : "seer";
+      this.scheduleDeadRoleDecoyMask(decoyRole);
+    }
     if (this.engine.getRules().surfaceMode === "lan_companion") {
       if (this.lanSession) {
         try {
@@ -1401,6 +1536,7 @@ export class WerewolfJudgePluginRuntime
       phase: this.engine.getPhase(),
       sheriffSubphase: this.ctx.getState().sheriffSubphase,
       surfaceMode: this.engine.getRules().surfaceMode,
+      dealingCurrentSeat: this.engine.getDealingCurrentSeat(),
     });
     const serialized = JSON.stringify(desired);
     const currentHostJson = JSON.stringify(this.ctx.stage.currentPresentation());
@@ -1533,12 +1669,13 @@ export class WerewolfJudgePluginRuntime
               }
               return;
             }
+            const allowWheelAlign = !this.engine.isDealingRevealing();
             void this.choreographer
               .applyVisualTrackingFrame(
                 target.offsetX,
                 target.offsetY,
                 this.engine.getRules().motionMode,
-                true,
+                allowWheelAlign,
               )
               .then(({ aligned }) => {
                 if (this.dealingFaceAligned !== aligned) {
@@ -1573,7 +1710,10 @@ export class WerewolfJudgePluginRuntime
     await this.choreographer.stopWheelPivot();
   }
 
-  private async capturePortraitForSeat(seat: number): Promise<void> {
+  private async capturePortraitForSeat(
+    seat: number,
+    shouldApply: () => boolean = () => true,
+  ): Promise<boolean> {
     if (!this.personTracker) {
       throw new WerewolfRuleError(
         "capture_seat_portrait",
@@ -1582,7 +1722,9 @@ export class WerewolfJudgePluginRuntime
       );
     }
     const portrait = await this.personTracker.capturePortrait({ maxDimension: 320 });
+    if (!shouldApply()) return false;
     this.engine.setSeatPortrait(seat, portrait.dataUri);
+    return true;
   }
 
   // ===========================================================================
@@ -1803,23 +1945,32 @@ export class WerewolfJudgePluginRuntime
             resumedExistingMatch: true,
             phase: resumed.phase,
             playerCount: resumed.rules.playerCount,
+            surfaceMode: resumed.rules.surfaceMode,
             lanUrl: resumed.lan.baseUrl,
           };
         }
-        if (params.surfaceMode) {
-          await this.handleCommand({
-            type: "update_rules",
-            patch: { surfaceMode: params.surfaceMode },
-          });
-        }
-        const next = await this.handleCommand({
-          type: "open_lobby",
-          presetId: params.presetId,
+        const next = await this.enqueueOperation(async () => {
+          this.ctx.setLastError(undefined);
+          try {
+            if (params.surfaceMode) {
+              await this.dispatchCommand({
+                type: "update_rules",
+                patch: { surfaceMode: params.surfaceMode },
+              });
+            }
+            await this.openLobbyFlow(params.presetId, { announce: false });
+            return this.ctx.getState();
+          } catch (error) {
+            const failure = toPluginFailure(error, "voice:werewolf_open_lobby");
+            this.ctx.setLastError(failure);
+            return rethrowWithStage(error, failure.stage);
+          }
         });
         return {
           ok: true,
           phase: next.phase,
           playerCount: next.rules.playerCount,
+          surfaceMode: next.rules.surfaceMode,
           lanUrl: next.lan.baseUrl,
         };
       },
@@ -2094,7 +2245,12 @@ export class WerewolfJudgePluginRuntime
     if (this.closingNightRole) {
       // The rule engine has accepted the action. Keep the outgoing role on
       // screen with its private panel hidden until the closing line drains.
-      this.ctx.setState({ ...this.ctx.getState(), nightPrompt: null, voiceStatus: this.speechCoordinator.status() });
+      this.ctx.setState({
+        ...this.ctx.getState(),
+        nightPrompt: null,
+        closingNightRole: true,
+        voiceStatus: this.speechCoordinator.status(),
+      });
       return;
     }
     if (this.lanSession) {
@@ -2133,7 +2289,13 @@ export class WerewolfJudgePluginRuntime
 
     if (!nextState.completedMatchId) this.terminalMatch = null;
     if (!deferPlayerSpeech) this.syncPlayerSpeech(nextState);
-    this.ctx.setState({ ...nextState, playerTranscript: this.playerSpeech?.latest, ...this.history.state, matchHistoryVersion: this.matchHistoryVersion });
+    this.ctx.setState({
+      ...nextState,
+      closingNightRole: false,
+      playerTranscript: this.playerSpeech?.latest,
+      ...this.history.state,
+      matchHistoryVersion: this.matchHistoryVersion,
+    });
     this.syncResumableSession();
     this.lanSession?.notifyRevision(nextState.revision);
 

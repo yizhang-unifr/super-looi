@@ -128,11 +128,7 @@ function loadRealHomeSnapshotRecords(): RawHomeEntityRecord[] {
 describe("@super-looi/home-devices: Real Home Snapshot ('源心锁的家') & Bento Layout", () => {
   it(
     "aggregates 600+ raw entities from '源心锁的家' into 45 clean physical appliances across 4 normalized rooms",
-    {
-      skip: hasRealHomeSnapshot
-        ? false
-        : "local Home Assistant snapshot (data/home-assistant/.storage) is not present",
-    },
+    { skip: !hasRealHomeSnapshot ? "local data/home-assistant/.storage snapshot not present" : false },
     () => {
     const rawRecords = loadRealHomeSnapshotRecords();
     assert.ok(rawRecords.length > 350, `Expected >350 active entities, got ${rawRecords.length}`);
@@ -802,7 +798,7 @@ describe("@super-looi/home-devices: Real Home Snapshot ('源心锁的家') & Ben
     assert.equal(acView1x1.header.subtitle, "制冷 · 22.5°C");
     assert.equal(acView1x1.climateBody, undefined);
 
-    // 5. Global Invariant Check across real-home (when present locally) + simulation appliances across all 4 spans
+    // 5. Global Invariant Check across all 45 real-home appliances (when present) + simulation appliances across all 4 spans
     const allDashboards = [
       ...(hasRealHomeSnapshot ? [buildHomeDashboardModel(loadRealHomeSnapshotRecords())] : []),
       buildHomeDashboardModel(createSimulationRawRecords()),
