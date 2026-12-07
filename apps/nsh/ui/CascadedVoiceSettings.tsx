@@ -2,15 +2,48 @@ import { t, translateMessage } from "../i18n";
 import { nativeErrorReason, uiMessage } from "../runtime/messages";
 import { Clipboard, signal, Text, View } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
-import type {
-  CascadedModelId,
-  CascadedPausePreset,
-  CascadedVoiceConfig,
+import {
+  isDefaultOpenAiAsrBaseUrl,
+  type CascadedModelId,
+  type CascadedPausePreset,
+  type CascadedVoiceConfig,
 } from "../generated/looi-runtime.js";
 import type { createAppStore } from "../store";
 import { CascadedModelCard } from "./CascadedModelCard";
 import { CascadedTtsSlot } from "./CascadedTtsSlot";
 import { ActionButton, SelectField } from "./Controls";
+
+const CLOUD_ASR_PRESETS = [
+  {
+    id: "openai-4o-mini",
+    label: "OpenAI 4o-mini",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini-transcribe",
+  },
+  {
+    id: "openai-whisper",
+    label: "OpenAI Whisper",
+    baseUrl: "https://api.openai.com/v1",
+    model: "whisper-1",
+  },
+  {
+    id: "groq-whisper",
+    label: "Groq Turbo",
+    baseUrl: "https://api.groq.com/openai/v1",
+    model: "whisper-large-v3-turbo",
+  },
+] as const;
+
+const CLOUD_ASR_LANGUAGE_OPTIONS = [
+  { value: "", labelKey: "cascadedAsrCloudLanguageAuto" as const },
+  { value: "de", title: "Deutsch (de)" },
+  { value: "zh", title: "中文 (zh)" },
+  { value: "en", title: "English (en)" },
+  { value: "fr", title: "Français (fr)" },
+  { value: "ja", title: "日本語 (ja)" },
+  { value: "it", title: "Italiano (it)" },
+  { value: "ko", title: "한국어 (ko)" },
+] as const;
 
 const PAUSE_PRESETS: ReadonlyArray<{
   id: CascadedPausePreset;
@@ -115,14 +148,17 @@ export function CascadedVoiceSettings(props: {
   const saveCloudAsr = () => {
     asrError.set("");
     const key = cloudAsrKeyDraft().trim();
-    if (!key && !cfg().hasCloudAsrApiKey) {
+    const url = cloudAsrUrlDraft().trim();
+    const canReuseOpenAiKey = isDefaultOpenAiAsrBaseUrl(url) && props.store.isVoiceProviderConfigured("openai");
+    const hasExplicitOrReusedKey = Boolean(key) || (cfg().hasCloudAsrApiKey && !cfg().cloudAsrUsesOpenAiKey) || canReuseOpenAiKey;
+    if (!hasExplicitOrReusedKey) {
       asrError.set("@looi:cascadedAsrCloudMissingHint");
       return;
     }
     try {
       props.store.updateCascadedConfig({
         asrMode: "cloud",
-        cloudAsrBaseUrl: cloudAsrUrlDraft().trim(),
+        cloudAsrBaseUrl: url,
         cloudAsrModel: cloudAsrModelDraft().trim(),
         ...(key ? { cloudAsrApiKey: key } : {}),
       });
@@ -197,6 +233,10 @@ export function CascadedVoiceSettings(props: {
           </Button>
         </View>
 
+        <If when={cfg().asrMode === "local"}>
+          <Text class="text-muted-foreground text-xs">{t("cascadedAsrLocalGermanHint")}</Text>
+        </If>
+
         <If when={cfg().asrMode === "local" && models()?.sensevoice.state !== "ready" && !cfg().hasCloudAsrApiKey}>
           <View class="flex-row items-center justify-between gap-2">
             <Text class="text-muted-foreground text-xs flex-1 min-w-0">{t("cascadedAsrNeedModelOrCloudPrompt")}</Text>
@@ -213,8 +253,43 @@ export function CascadedVoiceSettings(props: {
         <If when={cfg().asrMode === "cloud"}>
           <View class="gap-2 pt-1 border-t border-border">
             <Text class={cfg().hasCloudAsrApiKey ? "text-verified text-xs" : "text-warning text-xs"}>
-              {cfg().hasCloudAsrApiKey ? t("cascadedAsrCloudSavedHint") : t("cascadedAsrCloudMissingHint")}
+              {cfg().cloudAsrUsesOpenAiKey
+                ? t("cascadedAsrCloudOpenAiReusedHint")
+                : cfg().hasCloudAsrApiKey
+                  ? t("cascadedAsrCloudSavedHint")
+                  : t("cascadedAsrCloudMissingHint")}
             </Text>
+            <View class="flex-row items-center gap-1.5 flex-wrap">
+              <Text class="text-muted-foreground text-xs">{t("cascadedAsrCloudPresetHint")}</Text>
+              {CLOUD_ASR_PRESETS.map((preset) => (
+                <Button
+                  testID={`cascaded-cloud-asr-preset-${preset.id}`}
+                  hitSlop={4}
+                  onPress={() => {
+                    cloudAsrUrlDraft.set(preset.baseUrl);
+                    cloudAsrModelDraft.set(preset.model);
+                    asrError.set("");
+                  }}
+                  class="min-h-7 px-2 rounded-lg border border-border bg-card items-center justify-center active:bg-muted"
+                >
+                  <Text class="text-foreground text-xs">{preset.label}</Text>
+                </Button>
+              ))}
+            </View>
+            <SelectField
+              testID="cascaded-cloud-asr-language"
+              accessibilityLabel={t("cascadedAsrCloudLanguageLabel")}
+              compact={true}
+              disabled={!props.store.ready()}
+              items={CLOUD_ASR_LANGUAGE_OPTIONS.map((opt) => ({
+                value: opt.value,
+                title: "labelKey" in opt ? t(opt.labelKey) : opt.title,
+              }))}
+              value={cfg().cloudAsrLanguage}
+              onChange={(value) => {
+                patchConfig({ cloudAsrLanguage: value });
+              }}
+            />
             <View class="flex-row gap-2">
               <View class="flex-1 min-w-0 gap-1">
                 <Text class="text-muted-foreground text-xs">{t("cascadedAsrCloudUrlLabel")}</Text>
@@ -269,7 +344,7 @@ export function CascadedVoiceSettings(props: {
               <Text role="alert" class="text-destructive text-xs">{translateMessage(asrError())}</Text>
             </If>
             <View class="flex-row items-center justify-end gap-2">
-              <If when={cfg().hasCloudAsrApiKey}>
+              <If when={cfg().hasCloudAsrApiKey && !cfg().cloudAsrUsesOpenAiKey}>
                 <ActionButton
                   label={t("voiceClearKey")}
                   testID="cascaded-cloud-asr-clear"

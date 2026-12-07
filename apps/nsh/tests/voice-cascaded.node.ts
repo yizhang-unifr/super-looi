@@ -684,3 +684,66 @@ test("TtsBackend local offline TTS channel supports auto fallback, PCM24k stream
   assert.equal(cancelCount, 0);
   localRuntime.dispose();
 });
+
+test("Cloud ASR auto-detects multilingual/German speech by omitting language field and reuses OpenAI key on default endpoint", async () => {
+  const vault = makeVault({
+    model: JSON.stringify({
+      version: 3,
+      tiers: { main: { providerId: "openai", modelId: "gpt-4o-mini", authType: "api_key" } },
+      credentials: { openai: { type: "api_key", key: "sk-openai-shared-key" } },
+    }),
+    voice: JSON.stringify({
+      providerId: "cascaded",
+      cascaded: { asrMode: "cloud", cloudAsrBaseUrl: "", cloudAsrModel: "gpt-4o-mini-transcribe", cloudAsrLanguage: "" },
+    }),
+  });
+  const credentials = new VoiceCredentialStore(vault);
+
+  // Default OpenAI endpoint reuses model vault OpenAI key and marks cascaded ready without duplicating key.
+  assert.equal(credentials.resolveCloudAsrApiKey(), "sk-openai-shared-key");
+  assert.equal(credentials.cascadedSnapshot().hasCloudAsrApiKey, true);
+  assert.equal(credentials.cascadedSnapshot().cloudAsrUsesOpenAiKey, true);
+  assert.equal(credentials.isProviderReady("cascaded"), true);
+
+  // Non-OpenAI endpoint (e.g. Groq) or insecure/non-standard HTTP/port OpenAI URL must NOT reuse the OpenAI key.
+  for (const unsafeUrl of [
+    "https://api.groq.com/openai/v1",
+    "http://api.openai.com/v1",
+    "https://api.openai.com:8443/v1",
+  ]) {
+    credentials.setCascadedConfig({ cloudAsrBaseUrl: unsafeUrl });
+    assert.equal(credentials.resolveCloudAsrApiKey(), "", `should not reuse OpenAI key for ${unsafeUrl}`);
+    assert.equal(credentials.cascadedSnapshot().hasCloudAsrApiKey, false);
+    assert.equal(credentials.cascadedSnapshot().cloudAsrUsesOpenAiKey, false);
+    assert.equal(credentials.isProviderReady("cascaded"), false);
+  }
+
+  // Reset to OpenAI endpoint and verify multipart payload omits `language` in auto-detect mode, then includes `de` when pinned.
+  credentials.setCascadedConfig({ cloudAsrBaseUrl: "https://api.openai.com/v1", cloudAsrLanguage: "" });
+  const capturedBodies: string[] = [];
+  const capturedAuth: string[] = [];
+  const asr = new AsrBackend({
+    audio: makeAudioHarness().audio,
+    config: () => credentials.cascadedConfig,
+    resolveFallbackApiKey: () => credentials.resolveCloudAsrApiKey(),
+    fetch: async (_url, init) => {
+      capturedAuth.push(new Headers(init?.headers).get("Authorization") ?? "");
+      const form = init?.body as FormData;
+      const entries: string[] = [];
+      for (const [k, v] of form.entries()) {
+        entries.push(`${k}=${typeof v === "string" ? v : "<file>"}`);
+      }
+      capturedBodies.push(entries.join("&"));
+      return Response.json({ text: "Guten Morgen, wie geht es dir?" });
+    },
+  });
+
+  const autoText = await asr.transcribe(new Uint8Array(640), 16000);
+  assert.equal(autoText, "Guten Morgen, wie geht es dir?");
+  assert.equal(capturedAuth[0], "Bearer sk-openai-shared-key");
+  assert.ok(!capturedBodies[0]!.includes("language="), `auto-detect should omit language field, got: ${capturedBodies[0]}`);
+
+  credentials.setCascadedConfig({ cloudAsrLanguage: "de" });
+  await asr.transcribe(new Uint8Array(640), 16000);
+  assert.ok(capturedBodies[1]!.includes("language=de"), `pinned language=de expected, got: ${capturedBodies[1]}`);
+});

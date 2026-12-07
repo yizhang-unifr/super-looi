@@ -161,6 +161,28 @@ export function LocalTtsSection(props: {
         />
       </View>
 
+      {/* Auto-Switch Language by Text Toggle */}
+      <View class="min-h-9 rounded-xl border border-border bg-muted px-3 py-1 flex-row items-center justify-between gap-3">
+        <Text
+          class="text-foreground text-xs font-semibold flex-1"
+          style={{ numberOfLines: 1 }}
+        >
+          {t("localTtsAutoLanguageToggle")}
+        </Text>
+        <Switch
+          testID="local-tts-auto-language-toggle"
+          accessibilityLabel={t("localTtsAutoLanguageToggle")}
+          checked={prefs().autoLanguage}
+          hitSlop={10}
+          onChange={(ev) =>
+            props.store.configureLocalTts({ autoLanguage: ev.checked })
+          }
+          class="flex-row items-center justify-center rounded-full focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-muted disabled:opacity-40"
+          trackClass="w-11 h-6 rounded-full bg-border border border-border p-0.5 justify-center transition-colors duration-150 motion-reduce:transition-none checked:bg-verified checked:border-verified"
+          thumbClass="w-5 h-5 rounded-full bg-card transition-transform duration-150 motion-reduce:transition-none checked:translate-x-5"
+        />
+      </View>
+
       {/* Language & Voice Selectors */}
       <View class="flex-row items-center gap-2">
         <View class="flex-1 min-w-0">

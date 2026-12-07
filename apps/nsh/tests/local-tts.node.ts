@@ -5,6 +5,7 @@ import {
   LOCAL_TTS_PACKS,
   LOCAL_TTS_SAMPLE_RATE,
   LocalTtsRuntime,
+  detectLocalTtsLanguage,
   localTtsVoicesForLanguage,
   splitTtsSentences,
   type LocalTtsAudioPort,
@@ -703,4 +704,97 @@ test("installPack polling survives concurrent busy call, configure validates lan
   runtime2.dispose();
   const afterDispose = await runtime2.speak("不会执行");
   assert.equal(afterDispose.failure?.code, "ERR_LOCAL_TTS_DISPOSED");
+});
+
+test("detectLocalTtsLanguage identifies German, Chinese, English, French, Japanese, Korean, and Italian accurately", () => {
+  assert.equal(detectLocalTtsLanguage("Hallo, wie geht es dir heute?"), "de");
+  assert.equal(detectLocalTtsLanguage("Ich möchte gerne eine Tasse Kaffee, bitte schön!"), "de");
+  assert.equal(detectLocalTtsLanguage("Schließen Sie bitte die Tür."), "de");
+  assert.equal(detectLocalTtsLanguage("你好，今天天气怎么样？"), "zh");
+  assert.equal(detectLocalTtsLanguage("Hello, how are you doing today?"), "en");
+  assert.equal(detectLocalTtsLanguage("Bonjour, comment allez-vous aujourd'hui ?"), "fr");
+  assert.equal(detectLocalTtsLanguage("こんにちは、元気ですか？"), "ja");
+  assert.equal(detectLocalTtsLanguage("안녕하세요, 오늘 날씨가 좋네요."), "ko");
+  assert.equal(detectLocalTtsLanguage("Ciao, grazie mille, come stai oggi?"), "it");
+  assert.equal(detectLocalTtsLanguage("Perché è così più bello?"), "it");
+  // Short abbreviations or shared prepositions should not misroute to French/Italian.
+  assert.equal(detectLocalTtsLanguage("20°C", "de"), "de");
+  assert.equal(detectLocalTtsLanguage("In Berlin", "de"), "de");
+  // Pure digits/symbols fall back to configured default language.
+  assert.equal(detectLocalTtsLanguage("12345!", "de"), "de");
+  assert.equal(detectLocalTtsLanguage("12345!", "zh"), "zh");
+});
+
+test("LocalTtsRuntime autoLanguage routes German/English/Chinese across installed packs without manual switching", async () => {
+  const host = createFakeHost({
+    installedPacks: ["zh-vits-theresa", "supertonic-3-int8"],
+  });
+  const audio = createFakeAudio();
+  const runtime = new LocalTtsRuntime({
+    host: host.port,
+    audio: audio.port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+
+  // Default preferences start on zh-f1 with autoLanguage=true.
+  assert.equal(runtime.snapshot().preferences.autoLanguage, true);
+  assert.equal(runtime.snapshot().preferences.language, "zh");
+  assert.equal(runtime.isReadyForSynthesis(), true);
+
+  // German text automatically routes to supertonic-3-int8 with lang="de".
+  const deRes = await runtime.synthesizePcm24k("Hallo, ich bin LOOI. Wie geht es dir heute?");
+  assert.equal(deRes.ok, true);
+  assert.equal(host.calls.filter((c) => c.startsWith("load:")).at(-1), "load:supertonic-3-int8");
+  assert.equal(host.synthCalls.at(-1)?.lang, "de");
+  assert.equal(host.synthCalls.at(-1)?.sid, 0);
+
+  // Chinese text automatically routes back to zh-vits-theresa.
+  const zhRes = await runtime.synthesizePcm24k("你好，今天的日程已经帮你整理好了。");
+  assert.equal(zhRes.ok, true);
+  assert.equal(host.calls.filter((c) => c.startsWith("load:")).at(-1), "load:zh-vits-theresa");
+  assert.equal(host.synthCalls.at(-1)?.lang, undefined);
+
+  // English text routes to supertonic-3-int8 with lang="en".
+  const enRes = await runtime.synthesizePcm24k("Hello, how can I help you today?");
+  assert.equal(enRes.ok, true);
+  assert.equal(host.calls.filter((c) => c.startsWith("load:")).at(-1), "load:supertonic-3-int8");
+  assert.equal(host.synthCalls.at(-1)?.lang, "en");
+
+  // Disabling autoLanguage forces the manually selected language pack (zh-vits-theresa).
+  runtime.configure({ autoLanguage: false, language: "zh", voiceId: "zh-f1" });
+  const manualRes = await runtime.synthesizePcm24k("Hallo, wie geht es dir?");
+  assert.equal(manualRes.ok, true);
+  assert.equal(host.calls.filter((c) => c.startsWith("load:")).at(-1), "load:zh-vits-theresa");
+  runtime.dispose();
+
+  // Single-pack fallback: when only supertonic-3-int8 is installed, autoLanguage stays ready even if default language is zh.
+  const multiOnlyHost = createFakeHost({ installedPacks: ["supertonic-3-int8"] });
+  const multiOnly = new LocalTtsRuntime({
+    host: multiOnlyHost.port,
+    audio: createFakeAudio().port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  assert.equal(multiOnly.isReadyForSynthesis(), true);
+  const deOnlyRes = await multiOnly.synthesizePcm24k("Guten Tag, wie spät ist es?");
+  assert.equal(deOnlyRes.ok, true);
+  assert.equal(multiOnlyHost.calls.filter((c) => c.startsWith("load:")).at(-1), "load:supertonic-3-int8");
+  assert.equal(multiOnlyHost.synthCalls.at(-1)?.lang, "de");
+  multiOnly.dispose();
+
+  // Student-slot-only fallback: when only looi-vits-zh is installed, autoLanguage routes to looi-vits-zh instead of uninstalled zh-vits-theresa.
+  const studentOnlyHost = createFakeHost({ installedPacks: ["looi-vits-zh"], studentManifestSid: 7 });
+  const studentOnly = new LocalTtsRuntime({
+    host: studentOnlyHost.port,
+    audio: createFakeAudio().port,
+    storage: createMemoryStorage(),
+    pollIntervalMs: 5,
+  });
+  assert.equal(studentOnly.isReadyForSynthesis(), true);
+  const studentRes = await studentOnly.synthesizePcm24k("你好，我是露伊。");
+  assert.equal(studentRes.ok, true);
+  assert.equal(studentOnlyHost.calls.filter((c) => c.startsWith("load:")).at(-1), "load:looi-vits-zh");
+  assert.equal(studentOnlyHost.synthCalls.at(-1)?.sid, 7);
+  studentOnly.dispose();
 });

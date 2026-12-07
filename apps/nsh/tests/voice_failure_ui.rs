@@ -17,11 +17,11 @@ function Probe() {{
   const state = signal({{ phase: "standby", muted: false, wakeEnabled: true,
     transcript: "", error: "moss websocket.connect: HTTP_403 permission denied" }});
   const localTts = signal({{ supported: false, storageDir: "", phase: "idle", speakingText: "",
-    preferences: {{ readRepliesAloud: false, language: "zh", voiceId: "zh-f1", customZhSid: null, speed: 1.0 }},
+    preferences: {{ readRepliesAloud: false, autoLanguage: true, language: "zh", voiceId: "zh-f1", customZhSid: null, speed: 1.0 }},
     packs: [], download: {{ active: false, packId: "", stage: "idle", downloadedBytes: 0, totalBytes: 0, errorCode: "", errorReason: "" }},
     model: {{ loaded: false, packId: "", family: "", sampleRate: 0, numSpeakers: 0, speaking: false }},
     lastFirstChunkMs: null, lastSynthMs: null, lastRtf: null, error: null }});
-  const cascadedConfig = signal({{ asrMode: "local", cloudAsrBaseUrl: "", hasCloudAsrApiKey: false, cloudAsrModel: "",
+  const cascadedConfig = signal({{ asrMode: "local", cloudAsrBaseUrl: "", hasCloudAsrApiKey: false, cloudAsrUsesOpenAiKey: false, cloudAsrModel: "", cloudAsrLanguage: "",
     llmOverride: null, ttsSource: "auto", ttsVoiceId: "", ttsCustomBaseUrl: "", hasTtsCustomApiKey: false,
     ttsCustomModel: "", pausePreset: "balanced", streamingSubtitleEnabled: false }});
   const cascadedModels = signal(null);

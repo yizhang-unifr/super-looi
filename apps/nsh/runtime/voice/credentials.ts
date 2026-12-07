@@ -16,6 +16,7 @@ export interface CascadedVoiceConfig {
   cloudAsrBaseUrl: string;
   cloudAsrApiKey: string;
   cloudAsrModel: string;
+  cloudAsrLanguage: string;
   llmOverride: CascadedLlmOverride | null;
   ttsSource: CascadedTtsSource;
   ttsVoiceId: string;
@@ -30,8 +31,10 @@ export interface CascadedVoiceConfigurationSnapshot {
   asrMode: CascadedAsrMode;
   cloudAsrBaseUrl: string;
   hasCloudAsrApiKey: boolean;
+  cloudAsrUsesOpenAiKey: boolean;
   cloudAsrKeyHint?: string;
   cloudAsrModel: string;
+  cloudAsrLanguage: string;
   llmOverride: CascadedLlmOverride | null;
   ttsSource: CascadedTtsSource;
   ttsVoiceId: string;
@@ -69,6 +72,7 @@ function defaultCascadedConfig(): CascadedVoiceConfig {
     cloudAsrBaseUrl: "",
     cloudAsrApiKey: "",
     cloudAsrModel: "",
+    cloudAsrLanguage: "",
     llmOverride: null,
     ttsSource: "auto",
     ttsVoiceId: "",
@@ -78,6 +82,23 @@ function defaultCascadedConfig(): CascadedVoiceConfig {
     pausePreset: "balanced",
     streamingSubtitleEnabled: false,
   };
+}
+
+export function isDefaultOpenAiAsrBaseUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.toLowerCase() === "api.openai.com" &&
+      !parsed.port &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
 }
 
 const trimString = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
@@ -141,6 +162,7 @@ function normalizePersistedCascadedConfig(raw: unknown): CascadedVoiceConfig {
     cloudAsrBaseUrl: trimString(r.cloudAsrBaseUrl),
     cloudAsrApiKey: trimString(r.cloudAsrApiKey),
     cloudAsrModel: trimString(r.cloudAsrModel),
+    cloudAsrLanguage: trimString(r.cloudAsrLanguage).toLowerCase(),
     llmOverride,
     ttsSource: VALID_TTS_SOURCES.has(r.ttsSource as CascadedTtsSource) ? (r.ttsSource as CascadedTtsSource) : defaults.ttsSource,
     ttsVoiceId: trimString(r.ttsVoiceId),
@@ -247,15 +269,29 @@ export class VoiceCredentialStore {
       : Boolean(this.resolveApiKey(providerId));
   }
 
+  resolveCloudAsrApiKey(cfg: CascadedVoiceConfig = this.cascadedState): string {
+    const explicit = cfg.cloudAsrApiKey.trim();
+    if (explicit) return explicit;
+    if (isDefaultOpenAiAsrBaseUrl(cfg.cloudAsrBaseUrl)) {
+      return this.resolveApiKey("openai").trim();
+    }
+    return "";
+  }
+
   cascadedSnapshot(): CascadedVoiceConfigurationSnapshot {
-    const cloudHint = keyHintFor(this.cascadedState.cloudAsrApiKey);
+    const explicitKey = this.cascadedState.cloudAsrApiKey.trim();
+    const effectiveKey = this.resolveCloudAsrApiKey(this.cascadedState);
+    const cloudAsrUsesOpenAiKey = !explicitKey && Boolean(effectiveKey);
+    const cloudHint = keyHintFor(effectiveKey);
     const ttsCustomHint = keyHintFor(this.cascadedState.ttsCustomApiKey);
     return {
       asrMode: this.cascadedState.asrMode,
       cloudAsrBaseUrl: this.cascadedState.cloudAsrBaseUrl,
-      hasCloudAsrApiKey: Boolean(this.cascadedState.cloudAsrApiKey),
+      hasCloudAsrApiKey: Boolean(effectiveKey),
+      cloudAsrUsesOpenAiKey,
       ...(cloudHint ? { cloudAsrKeyHint: cloudHint } : {}),
       cloudAsrModel: this.cascadedState.cloudAsrModel,
+      cloudAsrLanguage: this.cascadedState.cloudAsrLanguage,
       llmOverride: this.cascadedState.llmOverride ? { ...this.cascadedState.llmOverride } : null,
       ttsSource: this.cascadedState.ttsSource,
       ttsVoiceId: this.cascadedState.ttsVoiceId,
@@ -349,6 +385,13 @@ export class VoiceCredentialStore {
     if (patch.cloudAsrBaseUrl !== undefined) next.cloudAsrBaseUrl = validateOptionalUrl(patch.cloudAsrBaseUrl, "cloudAsrBaseUrl");
     if (patch.cloudAsrApiKey !== undefined) next.cloudAsrApiKey = validateOptionalSecret(patch.cloudAsrApiKey, "cloudAsrApiKey");
     if (patch.cloudAsrModel !== undefined) next.cloudAsrModel = validateOptionalLine(patch.cloudAsrModel, "cloudAsrModel");
+    if (patch.cloudAsrLanguage !== undefined) {
+      const lang = validateOptionalLine(patch.cloudAsrLanguage, "cloudAsrLanguage", 16).toLowerCase();
+      if (lang && !/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/.test(lang)) {
+        throw new Error(`Invalid cloudAsrLanguage: ${lang}`);
+      }
+      next.cloudAsrLanguage = lang;
+    }
     if (patch.llmOverride !== undefined) {
       if (patch.llmOverride === null) {
         next.llmOverride = null;
@@ -398,7 +441,7 @@ export class VoiceCredentialStore {
     const asrReady =
       this.cascadedState.asrMode === "local"
         ? isLocalAsrReady
-        : Boolean(this.cascadedState.cloudAsrApiKey);
+        : Boolean(this.resolveCloudAsrApiKey(this.cascadedState));
     if (!asrReady) return false;
     switch (this.cascadedState.ttsSource) {
       case "auto":
