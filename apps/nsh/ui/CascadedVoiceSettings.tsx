@@ -19,8 +19,8 @@ const LOCAL_ASR_MODEL_OPTIONS: ReadonlyArray<{
   title: string;
 }> = [
   { value: "sensevoice", title: "SenseVoiceSmall INT8 (ZH/EN/JA/KO · 241 MB)" },
-  { value: "whisper-small", title: "Whisper Small INT8 (DE/ZH/EN · 358 MB)" },
-  { value: "whisper-turbo", title: "Whisper Large-v3-Turbo INT8 (DE/ZH/EN · 989 MB)" },
+  { value: "whisper-small", title: "Whisper Small INT8 (DE/ZH/EN · 375 MB)" },
+  { value: "whisper-turbo", title: "Whisper Large-v3-Turbo INT8 (DE/ZH/EN · 1.04 GB)" },
 ];
 
 const ALL_CASCADED_MODEL_IDS: readonly CascadedModelId[] = [
