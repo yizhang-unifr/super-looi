@@ -118,7 +118,8 @@ export function VoiceStagePane(props: {
     if (!cfg) return true;
     if (cfg.asrMode === "cloud") return cfg.hasCloudAsrApiKey;
     const models = cascadedModels();
-    if (!models || models.sensevoice.state !== "ready") return false;
+    const activeLocalModel = cfg.localAsrModel || "sensevoice";
+    if (!models || models[activeLocalModel]?.state !== "ready") return false;
     return true;
   };
 

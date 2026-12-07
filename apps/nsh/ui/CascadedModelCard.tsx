@@ -7,7 +7,7 @@ function formatDecimalMB(bytes: number): string {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
-/** Independent on-demand download card for a local cascaded ASR model (SenseVoice or Zipformer). */
+/** Independent on-demand download card for a local cascaded ASR model (SenseVoice, Whisper Small/Turbo, or Zipformer). */
 export function CascadedModelCard(props: {
   modelId: CascadedModelId;
   card: CascadedModelCardSnapshot | undefined;
@@ -18,11 +18,30 @@ export function CascadedModelCard(props: {
   onCancel: () => void;
   onDelete: () => void;
 }) {
-  const defaultTotal = () => (props.modelId === "sensevoice" ? 241_357_257 : 198_270_793);
-  const title = () =>
-    props.modelId === "sensevoice" ? "SenseVoiceSmall INT8" : "Streaming Zipformer Bilingual";
-  const description = () =>
-    props.modelId === "sensevoice" ? t("cascadedModelSensevoiceDesc") : t("cascadedModelZipformerDesc");
+  const defaultTotal = () => {
+    switch (props.modelId) {
+      case "sensevoice": return 241_357_257;
+      case "whisper-small": return 375_485_327;
+      case "whisper-turbo": return 1_036_613_791;
+      case "zipformer": return 198_270_793;
+    }
+  };
+  const title = () => {
+    switch (props.modelId) {
+      case "sensevoice": return "SenseVoiceSmall INT8";
+      case "whisper-small": return "Whisper Small INT8";
+      case "whisper-turbo": return "Whisper Large-v3-Turbo INT8";
+      case "zipformer": return "Streaming Zipformer Bilingual";
+    }
+  };
+  const description = () => {
+    switch (props.modelId) {
+      case "sensevoice": return t("cascadedModelSensevoiceDesc");
+      case "whisper-small": return t("cascadedModelWhisperSmallDesc");
+      case "whisper-turbo": return t("cascadedModelWhisperTurboDesc");
+      case "zipformer": return t("cascadedModelZipformerDesc");
+    }
+  };
 
   const state = () => props.card?.state ?? "not_installed";
   const installedBytes = () => props.card?.installedBytes ?? 0;
@@ -76,7 +95,7 @@ export function CascadedModelCard(props: {
 
   const lastError = () => props.card?.lastError;
   const showNeedsSensevoicePrompt = () =>
-    props.modelId === "sensevoice" &&
+    props.modelId !== "zipformer" &&
     props.requiredForLocalAsr &&
     state() !== "ready" &&
     !props.hasCloudAsrKey;
@@ -93,7 +112,7 @@ export function CascadedModelCard(props: {
             <Text class="text-foreground text-xs font-bold">{title()}</Text>
             <View class="px-1.5 py-0.5 rounded bg-muted border border-border">
               <Text class="text-muted-foreground text-xs">
-                {props.modelId === "sensevoice"
+                {props.requiredForLocalAsr
                   ? t("cascadedModelRequiredBadge")
                   : t("cascadedModelOptionalBadge")}
               </Text>

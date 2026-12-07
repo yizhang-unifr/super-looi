@@ -4,6 +4,7 @@ import { Clipboard, signal, Text, View } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
 import {
   isDefaultOpenAiAsrBaseUrl,
+  type CascadedLocalAsrModelId,
   type CascadedModelId,
   type CascadedPausePreset,
   type CascadedVoiceConfig,
@@ -12,6 +13,22 @@ import type { createAppStore } from "../store";
 import { CascadedModelCard } from "./CascadedModelCard";
 import { CascadedTtsSlot } from "./CascadedTtsSlot";
 import { ActionButton, SelectField } from "./Controls";
+
+const LOCAL_ASR_MODEL_OPTIONS: ReadonlyArray<{
+  value: CascadedLocalAsrModelId;
+  title: string;
+}> = [
+  { value: "sensevoice", title: "SenseVoiceSmall INT8 (ZH/EN/JA/KO · 241 MB)" },
+  { value: "whisper-small", title: "Whisper Small INT8 (DE/ZH/EN · 358 MB)" },
+  { value: "whisper-turbo", title: "Whisper Large-v3-Turbo INT8 (DE/ZH/EN · 989 MB)" },
+];
+
+const ALL_CASCADED_MODEL_IDS: readonly CascadedModelId[] = [
+  "sensevoice",
+  "whisper-small",
+  "whisper-turbo",
+  "zipformer",
+];
 
 const CLOUD_ASR_PRESETS = [
   {
@@ -234,10 +251,26 @@ export function CascadedVoiceSettings(props: {
         </View>
 
         <If when={cfg().asrMode === "local"}>
-          <Text class="text-muted-foreground text-xs">{t("cascadedAsrLocalGermanHint")}</Text>
+          <View class="gap-1.5">
+            <SelectField
+              testID="cascaded-local-asr-model"
+              accessibilityLabel={t("cascadedAsrLocalModelLabel")}
+              compact={true}
+              disabled={!props.store.ready()}
+              items={LOCAL_ASR_MODEL_OPTIONS.map((opt) => ({
+                value: opt.value,
+                title: opt.title,
+              }))}
+              value={cfg().localAsrModel}
+              onChange={(value) => {
+                patchConfig({ localAsrModel: value as CascadedLocalAsrModelId });
+              }}
+            />
+            <Text class="text-muted-foreground text-xs">{t("cascadedAsrLocalGermanHint")}</Text>
+          </View>
         </If>
 
-        <If when={cfg().asrMode === "local" && models()?.sensevoice.state !== "ready" && !cfg().hasCloudAsrApiKey}>
+        <If when={cfg().asrMode === "local" && models()?.[cfg().localAsrModel]?.state !== "ready" && !cfg().hasCloudAsrApiKey}>
           <View class="flex-row items-center justify-between gap-2">
             <Text class="text-muted-foreground text-xs flex-1 min-w-0">{t("cascadedAsrNeedModelOrCloudPrompt")}</Text>
             <Button
@@ -474,29 +507,21 @@ export function CascadedVoiceSettings(props: {
         </View>
       </View>
 
-      {/* Two Independent On-Demand Local Model Cards */}
+      {/* Independent On-Demand Local Model Cards */}
       <View class="gap-2">
         <Text role="header" class="text-foreground text-xs font-bold">{t("cascadedModelsSection")}</Text>
-        <CascadedModelCard
-          modelId="sensevoice"
-          card={models()?.sensevoice}
-          requiredForLocalAsr={cfg().asrMode === "local"}
-          hasCloudAsrKey={cfg().hasCloudAsrApiKey}
-          busyAction={modelActionBusy() === "sensevoice"}
-          onDownload={() => void runModelOp("sensevoice", "download")}
-          onCancel={() => void runModelOp("sensevoice", "cancel")}
-          onDelete={() => void runModelOp("sensevoice", "delete")}
-        />
-        <CascadedModelCard
-          modelId="zipformer"
-          card={models()?.zipformer}
-          requiredForLocalAsr={false}
-          hasCloudAsrKey={cfg().hasCloudAsrApiKey}
-          busyAction={modelActionBusy() === "zipformer"}
-          onDownload={() => void runModelOp("zipformer", "download")}
-          onCancel={() => void runModelOp("zipformer", "cancel")}
-          onDelete={() => void runModelOp("zipformer", "delete")}
-        />
+        {ALL_CASCADED_MODEL_IDS.map((modelId) => (
+          <CascadedModelCard
+            modelId={modelId}
+            card={models()?.[modelId]}
+            requiredForLocalAsr={cfg().asrMode === "local" && cfg().localAsrModel === modelId}
+            hasCloudAsrKey={cfg().hasCloudAsrApiKey}
+            busyAction={modelActionBusy() === modelId}
+            onDownload={() => void runModelOp(modelId, "download")}
+            onCancel={() => void runModelOp(modelId, "cancel")}
+            onDelete={() => void runModelOp(modelId, "delete")}
+          />
+        ))}
       </View>
     </View>
   );

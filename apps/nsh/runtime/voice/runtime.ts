@@ -169,7 +169,8 @@ export class VoiceRuntime {
 
   private isLocalAsrReady(): boolean {
     if (!this.modelManager) return true;
-    return this.cascadedModelsCache?.sensevoice.state === "ready";
+    const activeModel = this.credentials.cascadedConfig.localAsrModel;
+    return this.cascadedModelsCache?.[activeModel]?.state === "ready";
   }
 
   private isLocalTtsReady(): boolean {
@@ -487,7 +488,7 @@ export class VoiceRuntime {
           JSON.stringify({
             pausePreset: cfg.pausePreset,
             streamingEnabled: cfg.streamingSubtitleEnabled,
-            senseVoiceDir: `${modelsDir}/sensevoice`,
+            senseVoiceDir: `${modelsDir}/${cfg.localAsrModel}`,
             zipformerDir: `${modelsDir}/zipformer`,
           }),
         );
@@ -1439,6 +1440,8 @@ export class VoiceRuntime {
     this.socketPrewarmer.close();
     this.stop();
     void this.modelManager?.cancel("sensevoice").catch(() => {});
+    void this.modelManager?.cancel("whisper-small").catch(() => {});
+    void this.modelManager?.cancel("whisper-turbo").catch(() => {});
     void this.modelManager?.cancel("zipformer").catch(() => {});
     this.modelSubscribers.clear();
     this.stageSubscribers.clear();
@@ -1628,7 +1631,8 @@ export class VoiceRuntime {
   private updateCascadedModelsSnapshot(
     raw: Record<CascadedModelId, ModelCardStatus>,
   ): CascadedModelsSnapshot {
-    const prevReady = this.cascadedModelsCache?.sensevoice.state === "ready";
+    const activeModel = this.credentials.cascadedConfig.localAsrModel;
+    const prevReady = this.cascadedModelsCache?.[activeModel]?.state === "ready";
     const mergeCard = (id: CascadedModelId): CascadedModelCardSnapshot => {
       const card = raw[id];
       const progress = this.modelProgress[id];
@@ -1643,13 +1647,15 @@ export class VoiceRuntime {
     };
     const next: CascadedModelsSnapshot = {
       sensevoice: mergeCard("sensevoice"),
+      "whisper-small": mergeCard("whisper-small"),
+      "whisper-turbo": mergeCard("whisper-turbo"),
       zipformer: mergeCard("zipformer"),
     };
     this.cascadedModelsCache = next;
     for (const listener of this.modelSubscribers) {
       try { listener(next); } catch {}
     }
-    const nextReady = next.sensevoice.state === "ready";
+    const nextReady = next[activeModel]?.state === "ready";
     if (prevReady !== nextReady && !this.closed) {
       this.refreshCredentials(this.state.wakeEnabled);
     }

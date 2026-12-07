@@ -21,7 +21,7 @@ function Probe() {{
     packs: [], download: {{ active: false, packId: "", stage: "idle", downloadedBytes: 0, totalBytes: 0, errorCode: "", errorReason: "" }},
     model: {{ loaded: false, packId: "", family: "", sampleRate: 0, numSpeakers: 0, speaking: false }},
     lastFirstChunkMs: null, lastSynthMs: null, lastRtf: null, error: null }});
-  const cascadedConfig = signal({{ asrMode: "local", cloudAsrBaseUrl: "", hasCloudAsrApiKey: false, cloudAsrUsesOpenAiKey: false, cloudAsrModel: "", cloudAsrLanguage: "",
+  const cascadedConfig = signal({{ asrMode: "local", localAsrModel: "sensevoice", cloudAsrBaseUrl: "", hasCloudAsrApiKey: false, cloudAsrUsesOpenAiKey: false, cloudAsrModel: "", cloudAsrLanguage: "",
     llmOverride: null, ttsSource: "auto", ttsVoiceId: "", ttsCustomBaseUrl: "", hasTtsCustomApiKey: false,
     ttsCustomModel: "", pausePreset: "balanced", streamingSubtitleEnabled: false }});
   const cascadedModels = signal(null);

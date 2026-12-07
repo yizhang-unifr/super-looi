@@ -239,6 +239,7 @@ const INITIAL_LOCAL_TTS_SNAPSHOT: LocalTtsSnapshot = {
 };
 const DEFAULT_CASCADED_CONFIG_SNAPSHOT: CascadedVoiceConfigurationSnapshot = {
   asrMode: "local",
+  localAsrModel: "sensevoice",
   cloudAsrBaseUrl: "",
   hasCloudAsrApiKey: false,
   cloudAsrUsesOpenAiKey: false,
