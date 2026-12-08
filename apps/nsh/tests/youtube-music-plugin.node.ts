@@ -171,7 +171,7 @@ test("youtube-music plugin plays tracks, requests voice standby, ducks on wake, 
     assert.ok(playTool, "play_youtube_music voice tool should be registered");
     assert.ok(controlTool, "control_youtube_music voice tool should be registered");
 
-    // 1. Play first track
+    // 1. Play first track (initial load embeds videoId directly in HTML and starts in "buffering")
     const playResult = (await playTool.execute(
       { query: "周杰伦 晴天" },
       { sessionId: "s1", signal: new AbortController().signal },
@@ -179,10 +179,15 @@ test("youtube-music plugin plays tracks, requests voice standby, ducks on wake, 
     assert.equal(playResult.ok, true);
     assert.equal(playResult.track?.videoId, "vid_qingtian");
     assert.equal(fake.htmlLoads.length, 1);
-    assert.ok(fake.evals.some((s) => s.includes("vid_qingtian") && s.includes("85")));
+    assert.ok(fake.htmlLoads[0]!.html.includes("vid_qingtian"));
     assert.equal(standbyRequests, 1);
-    assert.equal(presences.at(-1)?.status, "playing");
+    assert.equal(presences.at(-1)?.status, "buffering");
     assert.equal(presences.at(-1)?.title, "晴天");
+
+    // Simulate IFrame reporting playing (stateCode 1)
+    fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 1 } });
+    broker.pumpEvents();
+    assert.equal(presences.at(-1)?.status, "playing");
 
     // 2. Wake LOOI -> audioFocus becomes "ducked" -> music volume lowers to 15
     broker.setAudioFocus("ducked");

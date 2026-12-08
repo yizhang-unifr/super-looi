@@ -189,6 +189,9 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
         config.allowsInlineMediaPlayback = YES;
         config.allowsPictureInPictureMediaPlayback = NO;
         config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+        if (@available(iOS 14.0, *)) {
+            config.defaultWebpagePreferences.allowsContentJavaScript = YES;
+        }
 
         WKUserContentController *ucc = [[WKUserContentController alloc] init];
         LooiWeakScriptMessageHandler *weakHandler =
@@ -196,9 +199,12 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
         [ucc addScriptMessageHandler:weakHandler name:kLooiMediaHandlerName];
         config.userContentController = ucc;
 
-        WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)
+        // YouTube IFrame Player requires >= 200x200 viewport and non-hidden opacity.
+        // Placing at index 0 behind rootViewController.view keeps it invisible to users
+        // while remaining fully active in WebKit's media pipeline.
+        WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 200)
                                                 configuration:config];
-        webView.alpha = 0.01;
+        webView.alpha = 1.0;
         webView.opaque = NO;
         webView.backgroundColor = [UIColor clearColor];
         webView.userInteractionEnabled = NO;
@@ -209,7 +215,7 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 
     if (window && self.playerWebView.superview != window) {
         [self.playerWebView removeFromSuperview];
-        self.playerWebView.frame = CGRectMake(0, 0, 1, 1);
+        self.playerWebView.frame = CGRectMake(0, 0, 320, 200);
         [window insertSubview:self.playerWebView atIndex:0];
     }
 }
@@ -241,8 +247,31 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 
 - (void)stopPlayer {
     dispatch_async(dispatch_get_main_queue(), ^{
+        [self setAudioDucked:NO];
         if (!self.playerWebView) return;
         [self.playerWebView loadHTMLString:@"<html><body></body></html>" baseURL:nil];
+    });
+}
+
+- (void)setAudioDucked:(BOOL)ducked {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        AVAudioSessionCategory category = session.category;
+        if (!category || [category isEqualToString:AVAudioSessionCategorySoloAmbient] ||
+            [category isEqualToString:AVAudioSessionCategoryAmbient]) {
+            category = AVAudioSessionCategoryPlayback;
+        }
+        AVAudioSessionMode mode = session.mode ?: AVAudioSessionModeDefault;
+        AVAudioSessionCategoryOptions opts =
+            session.categoryOptions | AVAudioSessionCategoryOptionMixWithOthers;
+        if (ducked) {
+            opts |= AVAudioSessionCategoryOptionDuckOthers;
+        } else {
+            opts &= ~AVAudioSessionCategoryOptionDuckOthers;
+        }
+        NSError *error = nil;
+        [session setCategory:category mode:mode options:opts error:&error];
+        [session setActive:YES error:&error];
     });
 }
 
@@ -395,6 +424,12 @@ void looi_media_web_player_eval_js(const char *script_utf8) {
 void looi_media_web_player_stop(void) {
     @autoreleasepool {
         [[LooiMediaWebPlayerManager shared] stopPlayer];
+    }
+}
+
+void looi_media_web_player_set_ducked(int32_t ducked) {
+    @autoreleasepool {
+        [[LooiMediaWebPlayerManager shared] setAudioDucked:(ducked != 0)];
     }
 }
 

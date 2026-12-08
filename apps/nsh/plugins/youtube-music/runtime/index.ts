@@ -30,6 +30,7 @@ const IFRAME_ERROR_REASONS: Readonly<Record<number, string>> = {
   100: "Video not found or removed",
   101: "Video owner disabled embedded playback",
   150: "Video owner disabled embedded playback",
+  153: "YouTube embed referrer/origin configuration rejected (Error 153)",
 };
 
 function clampVolume(value: number): number {
@@ -98,7 +99,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
     return state.ducked ? Math.min(state.volume, DUCKED_VOLUME) : state.volume;
   }
 
-  private async ensurePlayerLoaded(): Promise<void> {
+  private async ensurePlayerLoaded(initialVideoId?: string, initialVolume?: number): Promise<boolean> {
     const media = this.ctx.mediaWebPlayer;
     if (!media || !media.supported()) {
       throw Object.assign(
@@ -106,9 +107,13 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
         { stage: "media.host", code: "ERR_MEDIA_WEB_PLAYER_UNSUPPORTED_HOST" },
       );
     }
-    if (this.playerLoaded) return;
-    await media.loadHtml(buildYouTubeIframePlayerHtml(), YOUTUBE_PLAYER_BASE_URL);
+    if (this.playerLoaded) return false;
+    await media.loadHtml(
+      buildYouTubeIframePlayerHtml(initialVideoId, initialVolume ?? this.effectiveVolume()),
+      YOUTUBE_PLAYER_BASE_URL,
+    );
     this.playerLoaded = true;
+    return true;
   }
 
   private async evalPlayer(script: string): Promise<void> {
@@ -269,7 +274,6 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
     pushPreviousToHistory: boolean,
     requestStandby: boolean,
   ): Promise<void> {
-    await this.ensurePlayerLoaded();
     this.triedVideoIds.add(track.videoId);
     const prev = this.ctx.getState();
     const nextHistory =
@@ -279,15 +283,18 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
     this.ctx.setLastError(undefined);
     this.ctx.setState((s) => ({
       ...s,
-      status: "playing",
+      status: "loading",
       currentTrack: track,
       history: nextHistory,
       lastError: undefined,
     }));
     const vol = this.effectiveVolume();
-    await this.evalPlayer(
-      `window.__looiYt && window.__looiYt.play(${JSON.stringify(track.videoId)}, ${vol});`,
-    );
+    const freshlyLoaded = await this.ensurePlayerLoaded(track.videoId, vol);
+    if (!freshlyLoaded) {
+      await this.evalPlayer(
+        `window.__looiYt && window.__looiYt.play(${JSON.stringify(track.videoId)}, ${vol});`,
+      );
+    }
     this.syncPresence();
     this.syncAmbientContext();
     if (requestStandby) {
