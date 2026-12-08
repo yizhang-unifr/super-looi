@@ -3,6 +3,15 @@
 //! load their own player HTML/JS and login URLs through `media.web_player`.
 
 use nsh_core::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static AUDIO_DUCKED: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether native background media ducking (`AVAudioSessionCategoryOptionDuckOthers`) is active.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn is_audio_ducked() -> bool {
+    AUDIO_DUCKED.load(Ordering::Relaxed)
+}
 
 #[cfg(target_os = "ios")]
 mod ios_ffi {
@@ -13,6 +22,7 @@ mod ios_ffi {
         fn looi_media_web_player_load_html(html_utf8: *const c_char, base_url_utf8: *const c_char);
         fn looi_media_web_player_eval_js(script_utf8: *const c_char);
         fn looi_media_web_player_stop();
+        fn looi_media_web_player_set_ducked(ducked: i32);
         fn looi_media_web_player_open_login(url_utf8: *const c_char, title_utf8: *const c_char);
         fn looi_media_web_player_close_login();
         fn looi_media_web_player_is_login_open() -> i32;
@@ -38,6 +48,10 @@ mod ios_ffi {
 
     pub fn stop() {
         unsafe { looi_media_web_player_stop() };
+    }
+
+    pub fn set_ducked(ducked: bool) {
+        unsafe { looi_media_web_player_set_ducked(if ducked { 1 } else { 0 }) };
     }
 
     pub fn open_login(url: &str, title: &str) -> Result<(), String> {
@@ -115,6 +129,7 @@ impl MediaWebPlayerHost {
     }
 
     pub fn stop(&self) -> bool {
+        AUDIO_DUCKED.store(false, Ordering::Relaxed);
         #[cfg(target_os = "ios")]
         {
             ios_ffi::stop();
@@ -122,6 +137,20 @@ impl MediaWebPlayerHost {
         }
         #[cfg(not(target_os = "ios"))]
         {
+            false
+        }
+    }
+
+    pub fn set_ducked(&self, ducked: bool) -> bool {
+        AUDIO_DUCKED.store(ducked, Ordering::Relaxed);
+        #[cfg(target_os = "ios")]
+        {
+            ios_ffi::set_ducked(ducked);
+            true
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = ducked;
             false
         }
     }

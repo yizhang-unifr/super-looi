@@ -1,19 +1,27 @@
 /**
  * Builds the self-contained HTML page loaded into the hidden persistent WKWebView.
- * Uses the official YouTube IFrame Player API and posts structured events to
- * `window.webkit.messageHandlers.looiMediaPlayer`.
+ * Uses the official YouTube IFrame Player API with a >= 200x200 viewport and a valid
+ * HTTPS app origin + strict-origin-when-cross-origin referrer policy (required by
+ * YouTube to avoid Error 153 in iOS WKWebView).
  */
-export const YOUTUBE_PLAYER_BASE_URL = "https://www.youtube.com/";
+export const YOUTUBE_PLAYER_BASE_URL = "https://com.yizhang.superlooi/";
 
-export function buildYouTubeIframePlayerHtml(): string {
+export function buildYouTubeIframePlayerHtml(
+  initialVideoId?: string,
+  initialVolume = 85,
+): string {
+  const safeInitialVideoId = JSON.stringify(initialVideoId ?? "");
+  const safeInitialVolume = Math.max(0, Math.min(100, Math.round(initialVolume)));
+
   return `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
   <style>
-    html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
-    #player { width: 1px; height: 1px; }
+    html, body { margin: 0; padding: 0; width: 320px; height: 200px; background: #000; overflow: hidden; }
+    #player { width: 320px; height: 200px; }
   </style>
 </head>
 <body>
@@ -22,7 +30,9 @@ export function buildYouTubeIframePlayerHtml(): string {
     (function() {
       var player = null;
       var ready = false;
-      var pending = null;
+      var initialVideoId = ${safeInitialVideoId};
+      var initialVolume = ${safeInitialVolume};
+      var pending = initialVideoId ? { videoId: initialVideoId, volume: initialVolume } : null;
 
       function post(payload) {
         try {
@@ -38,6 +48,9 @@ export function buildYouTubeIframePlayerHtml(): string {
           return;
         }
         try {
+          if (typeof player.unMute === 'function') {
+            player.unMute();
+          }
           if (typeof volume === 'number') {
             player.setVolume(Math.max(0, Math.min(100, Math.round(volume))));
           }
@@ -59,7 +72,10 @@ export function buildYouTubeIframePlayerHtml(): string {
         },
         resume: function() {
           if (player && ready) {
-            try { player.playVideo(); } catch (_) {}
+            try {
+              if (typeof player.unMute === 'function') player.unMute();
+              player.playVideo();
+            } catch (_) {}
           }
         },
         stop: function() {
@@ -71,6 +87,7 @@ export function buildYouTubeIframePlayerHtml(): string {
         setVolume: function(volume) {
           if (player && ready) {
             try {
+              if (typeof player.unMute === 'function' && Number(volume) > 0) player.unMute();
               player.setVolume(Math.max(0, Math.min(100, Math.round(Number(volume) || 0))));
             } catch (_) {}
           }
@@ -79,18 +96,19 @@ export function buildYouTubeIframePlayerHtml(): string {
 
       window.onYouTubeIframeAPIReady = function() {
         try {
-          player = new YT.Player('player', {
-            height: '1',
-            width: '1',
+          var cfg = {
+            height: '200',
+            width: '320',
             playerVars: {
               autoplay: 1,
               controls: 0,
               disablekb: 1,
+              enablejsapi: 1,
               fs: 0,
               modestbranding: 1,
               playsinline: 1,
               rel: 0,
-              origin: 'https://www.youtube.com'
+              origin: window.location.origin
             },
             events: {
               onReady: function() {
@@ -100,7 +118,15 @@ export function buildYouTubeIframePlayerHtml(): string {
                 if (pending) {
                   var next = pending;
                   pending = null;
-                  applyPlay(next.videoId, next.volume);
+                  if (typeof player.unMute === 'function') player.unMute();
+                  if (typeof next.volume === 'number') {
+                    player.setVolume(Math.max(0, Math.min(100, Math.round(next.volume))));
+                  }
+                  if (next.videoId === initialVideoId && initialVideoId) {
+                    player.playVideo();
+                  } else {
+                    applyPlay(next.videoId, next.volume);
+                  }
                 }
               },
               onStateChange: function(ev) {
@@ -115,7 +141,11 @@ export function buildYouTubeIframePlayerHtml(): string {
                 post({ type: 'player_error', errorCode: errCode });
               }
             }
-          });
+          };
+          if (initialVideoId) {
+            cfg.videoId = initialVideoId;
+          }
+          player = new YT.Player('player', cfg);
         } catch (err) {
           post({ type: 'player_error', errorCode: -2, message: String(err && err.message || err) });
         }
