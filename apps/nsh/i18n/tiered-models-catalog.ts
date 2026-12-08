@@ -15,6 +15,7 @@ export const tieredModelsZh = {
   providerMinimaxSummary: "提供 MiniMax 国内/国际官方 Anthropic Messages 兼容接入通道与预设模型。",
   providerXiaomiSummary: "提供小米 MiMo 按量 API 与中国/新加坡/欧洲 Token Plan 接入通道。",
   providerZaiSummary: "提供智谱 GLM 国内/国际标准 API 与 Coding Plan 接入通道及模型目录。",
+  providerXaiSummary: "提供 xAI 官方 API Key 与 SuperGrok / X Premium 订阅（Device Code OAuth）接入通道及 Grok 模型目录。",
 
   // Models sub-tabs
   modelSubTabTiers: "角色分配",
@@ -114,6 +115,7 @@ export const tieredModelsEn: Record<keyof typeof tieredModelsZh, string> = {
   providerMinimaxSummary: "Provides MiniMax China/Global Anthropic Messages compatible channels and models.",
   providerXiaomiSummary: "Provides Xiaomi MiMo Pay-as-you-go API and CN/SGP/EU Token Plan channels.",
   providerZaiSummary: "Provides Zhipu GLM China/Global standard API and Coding Plan endpoints.",
+  providerXaiSummary: "Provides xAI API key and SuperGrok / X Premium subscription (Device Code OAuth) with Grok models.",
 
   modelSubTabTiers: "Role Slots",
   modelSubTabProviders: "Connections",
