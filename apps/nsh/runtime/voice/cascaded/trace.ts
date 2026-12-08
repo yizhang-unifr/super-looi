@@ -359,15 +359,22 @@ export function emitCascadedSessionFailure(
         "langfuse.observation.metadata.providerId": "cascaded",
       });
   }
-  options.onSessionError(
-    `@looi:runtimeVoiceStageFailed|${JSON.stringify({
-      provider: "cascaded",
-      stage: failure.stage,
-      ...(failure.code ? { code: failure.code } : {}),
-      detail: failure.message,
-    })}`,
-    failure,
-  );
+  const uiError =
+    failure.code === "ERR_LLM_UNCONFIGURED"
+      ? `@looi:runtimeCascadedLlmUnconfigured|${JSON.stringify({ stage: failure.stage, code: failure.code })}`
+      : failure.code === "ERR_LLM_PROVIDER_NOT_FOUND"
+        ? `@looi:runtimeCascadedLlmProviderMissing|${JSON.stringify({
+            stage: failure.stage,
+            code: failure.code,
+            detail: failure.message,
+          })}`
+        : `@looi:runtimeVoiceStageFailed|${JSON.stringify({
+            provider: "cascaded",
+            stage: failure.stage,
+            ...(failure.code ? { code: failure.code } : {}),
+            detail: failure.message,
+          })}`;
+  options.onSessionError(uiError, failure);
 }
 
 /** Encapsulates cascaded voice session root trace lifecycle and per-call tool trace mapping. */
