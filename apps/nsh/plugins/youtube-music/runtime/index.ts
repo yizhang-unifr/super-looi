@@ -1,0 +1,674 @@
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type {
+  MediaAudioFocus,
+  MediaWebPlayerEvent,
+  PluginContext,
+  PluginContextSlice,
+  PluginDefinition,
+  PluginRuntime,
+  PluginStorage,
+  PluginVoiceTool,
+} from "../../../runtime/plugins/contracts.js";
+import type {
+  YouTubeMusicCommand,
+  YouTubeMusicState,
+  YouTubeTrack,
+} from "../contracts.js";
+import { YOUTUBE_MUSIC_PLUGIN_ID, youtubeMusicManifest } from "../manifest.js";
+import { buildYouTubeIframePlayerHtml, YOUTUBE_PLAYER_BASE_URL } from "./iframe-html.js";
+import { searchYouTubeTracks, type YouTubeFetchLike } from "./search.js";
+
+const STORAGE_VOLUME_KEY = "volume";
+const STORAGE_PREMIUM_LOGIN_KEY = "premiumLoginCompleted";
+const DEFAULT_VOLUME = 85;
+const DUCKED_VOLUME = 15;
+const YOUTUBE_LOGIN_URL = "https://music.youtube.com/";
+
+const IFRAME_ERROR_REASONS: Readonly<Record<number, string>> = {
+  2: "Invalid YouTube video ID parameter",
+  5: "HTML5 player playback error",
+  100: "Video not found or removed",
+  101: "Video owner disabled embedded playback",
+  150: "Video owner disabled embedded playback",
+};
+
+function clampVolume(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_VOLUME;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function initialStateFromStorage(storage: PluginStorage): YouTubeMusicState {
+  const savedVol = storage.get<number>(STORAGE_VOLUME_KEY);
+  const savedLogin = storage.get<boolean>(STORAGE_PREMIUM_LOGIN_KEY);
+  return {
+    supported: false,
+    status: "idle",
+    currentTrack: null,
+    queue: [],
+    history: [],
+    volume: typeof savedVol === "number" ? clampVolume(savedVol) : DEFAULT_VOLUME,
+    ducked: false,
+    premiumLoginCompleted: Boolean(savedLogin),
+    loginSheetOpen: false,
+    lastQuery: "",
+  };
+}
+
+export interface YouTubeMusicRuntimeOptions {
+  readonly fetchImpl?: YouTubeFetchLike;
+}
+
+class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
+  private playerLoaded = false;
+  private contextSlice?: PluginContextSlice;
+  private fallbackCandidates: YouTubeTrack[] = [];
+  private triedVideoIds = new Set<string>();
+
+  constructor(
+    private readonly ctx: PluginContext<YouTubeMusicState>,
+    private readonly options?: YouTubeMusicRuntimeOptions,
+  ) {}
+
+  async start(): Promise<void> {
+    const media = this.ctx.mediaWebPlayer;
+    const supported = Boolean(media?.supported());
+    const initialFocus = media?.audioFocus() ?? "full";
+    this.ctx.setState((prev) => ({
+      ...prev,
+      supported,
+      ducked: initialFocus === "ducked",
+    }));
+
+    if (media) {
+      media.onEvent((event) => this.handleNativeEvent(event), this.ctx.scope);
+      media.onAudioFocusChange((focus) => this.handleAudioFocus(focus), this.ctx.scope);
+    }
+
+    this.registerAiTools();
+    this.syncAmbientContext();
+  }
+
+  async stop(): Promise<void> {
+    await this.stopPlayback(false);
+    this.contextSlice?.();
+    this.contextSlice = undefined;
+  }
+
+  private effectiveVolume(state = this.ctx.getState()): number {
+    return state.ducked ? Math.min(state.volume, DUCKED_VOLUME) : state.volume;
+  }
+
+  private async ensurePlayerLoaded(): Promise<void> {
+    const media = this.ctx.mediaWebPlayer;
+    if (!media || !media.supported()) {
+      throw Object.assign(
+        new Error("ERR_MEDIA_WEB_PLAYER_UNSUPPORTED_HOST: In-app YouTube playback is only supported on iOS"),
+        { stage: "media.host", code: "ERR_MEDIA_WEB_PLAYER_UNSUPPORTED_HOST" },
+      );
+    }
+    if (this.playerLoaded) return;
+    await media.loadHtml(buildYouTubeIframePlayerHtml(), YOUTUBE_PLAYER_BASE_URL);
+    this.playerLoaded = true;
+  }
+
+  private async evalPlayer(script: string): Promise<void> {
+    const media = this.ctx.mediaWebPlayer;
+    if (!media || !media.supported()) return;
+    await media.evalJs(script);
+  }
+
+  private handleAudioFocus(focus: MediaAudioFocus): void {
+    const ducked = focus === "ducked";
+    const prev = this.ctx.getState();
+    if (prev.ducked === ducked) return;
+    this.ctx.setState((s) => ({ ...s, ducked }));
+    const nextState = this.ctx.getState();
+    if (this.playerLoaded && nextState.currentTrack) {
+      const vol = this.effectiveVolume(nextState);
+      void this.evalPlayer(`window.__looiYt && window.__looiYt.setVolume(${vol});`).catch(() => {});
+    }
+    this.syncPresence();
+  }
+
+  private handleNativeEvent(event: MediaWebPlayerEvent): void {
+    if (event.kind === "login_opened") {
+      this.ctx.setState((prev) => ({ ...prev, loginSheetOpen: true }));
+      return;
+    }
+    if (event.kind === "login_closed") {
+      this.ctx.storage.set(STORAGE_PREMIUM_LOGIN_KEY, true);
+      this.ctx.setState((prev) => ({
+        ...prev,
+        loginSheetOpen: false,
+        premiumLoginCompleted: true,
+        lastError: undefined,
+      }));
+      return;
+    }
+    if (event.kind === "error") {
+      const reason = event.message || event.code || "WebView player error";
+      this.recordError("youtube.player", event.code || "ERR_YOUTUBE_WEBVIEW", reason);
+      return;
+    }
+    if (event.kind !== "message" || !event.payload) return;
+
+    const type = event.payload.type;
+    if (type === "ready") {
+      if (event.payload.startedPending === true) {
+        return;
+      }
+      const st = this.ctx.getState();
+      if (st.currentTrack && (st.status === "loading" || st.status === "playing")) {
+        const vol = this.effectiveVolume(st);
+        void this.evalPlayer(
+          `window.__looiYt && window.__looiYt.play(${JSON.stringify(st.currentTrack.videoId)}, ${vol});`,
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (type === "state") {
+      const stateCode = typeof event.payload.stateCode === "number" ? event.payload.stateCode : -99;
+      // YouTube IFrame states: -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
+      if (stateCode === 1) {
+        this.ctx.setState((prev) => ({
+          ...prev,
+          status: "playing",
+          lastError: undefined,
+        }));
+        this.syncPresence();
+        this.syncAmbientContext();
+      } else if (stateCode === 2) {
+        this.ctx.setState((prev) => ({
+          ...prev,
+          status: prev.currentTrack ? "paused" : "idle",
+        }));
+        this.syncPresence();
+        this.syncAmbientContext();
+      } else if (stateCode === 3) {
+        this.ctx.setState((prev) => ({
+          ...prev,
+          status: prev.currentTrack ? "loading" : "idle",
+        }));
+        this.syncPresence();
+      } else if (stateCode === 0) {
+        void this.playNextTrack(false);
+      }
+      return;
+    }
+
+    if (type === "player_error") {
+      const errorCode =
+        typeof event.payload.errorCode === "number" ? event.payload.errorCode : -1;
+      const customMessage =
+        typeof event.payload.message === "string" ? event.payload.message : undefined;
+      // If video owner disabled embed (101/150) or video unavailable (100), try next search candidate once.
+      if ((errorCode === 100 || errorCode === 101 || errorCode === 150) && this.fallbackCandidates.length > 0) {
+        const nextCandidate = this.fallbackCandidates.find((t) => !this.triedVideoIds.has(t.videoId));
+        if (nextCandidate) {
+          this.fallbackCandidates = this.fallbackCandidates.filter(
+            (t) => t.videoId !== nextCandidate.videoId,
+          );
+          void this.startTrack(nextCandidate, false, false);
+          return;
+        }
+      }
+      const reason =
+        customMessage ||
+        IFRAME_ERROR_REASONS[errorCode] ||
+        `YouTube IFrame player error code ${errorCode}`;
+      this.recordError("youtube.player", `ERR_YOUTUBE_IFRAME_${errorCode}`, reason);
+    }
+  }
+
+  private recordError(stage: string, code: string, reason: string): void {
+    this.ctx.setLastError({ stage, code, reason });
+    this.ctx.setState((prev) => ({
+      ...prev,
+      status: "error",
+      lastError: `[${code}] ${reason}`,
+    }));
+    this.ctx.mediaWebPlayer?.setPlaybackPresence(null);
+    this.syncAmbientContext();
+  }
+
+  private syncPresence(): void {
+    const media = this.ctx.mediaWebPlayer;
+    if (!media) return;
+    const st = this.ctx.getState();
+    if (!st.currentTrack || st.status === "idle" || st.status === "error") {
+      media.setPlaybackPresence(null);
+      return;
+    }
+    media.setPlaybackPresence({
+      status: st.status === "paused" ? "paused" : st.status === "loading" ? "buffering" : "playing",
+      title: st.currentTrack.title,
+      artist: st.currentTrack.artist,
+      ducked: st.ducked,
+      sourceLabel: "YouTube Music",
+    });
+  }
+
+  private syncAmbientContext(): void {
+    const st = this.ctx.getState();
+    if (!st.currentTrack || st.status === "idle" || st.status === "error") {
+      this.contextSlice?.();
+      this.contextSlice = undefined;
+      return;
+    }
+    const summary = `YouTube Music is currently ${st.status}: "${st.currentTrack.title}" by ${st.currentTrack.artist} (volume ${st.volume}%, ${st.ducked ? "ducked for voice" : "normal"}, ${st.queue.length} queued). Use control_youtube_music to pause, resume, skip, stop, or adjust volume.`;
+    if (this.contextSlice) {
+      this.contextSlice.updateSummary(summary);
+    } else if (this.ctx.ai) {
+      this.contextSlice = this.ctx.ai.useContextSlice({ summary, priority: 25 }, this.ctx.scope);
+    }
+  }
+
+  private async startTrack(
+    track: YouTubeTrack,
+    pushPreviousToHistory: boolean,
+    requestStandby: boolean,
+  ): Promise<void> {
+    await this.ensurePlayerLoaded();
+    this.triedVideoIds.add(track.videoId);
+    const prev = this.ctx.getState();
+    const nextHistory =
+      pushPreviousToHistory && prev.currentTrack
+        ? [...prev.history.slice(-19), prev.currentTrack]
+        : prev.history;
+    this.ctx.setLastError(undefined);
+    this.ctx.setState((s) => ({
+      ...s,
+      status: "playing",
+      currentTrack: track,
+      history: nextHistory,
+      lastError: undefined,
+    }));
+    const vol = this.effectiveVolume();
+    await this.evalPlayer(
+      `window.__looiYt && window.__looiYt.play(${JSON.stringify(track.videoId)}, ${vol});`,
+    );
+    this.syncPresence();
+    this.syncAmbientContext();
+    if (requestStandby) {
+      this.ctx.mediaWebPlayer?.requestVoiceStandby();
+    }
+  }
+
+  async playQuery(
+    query: string,
+    options?: { readonly enqueue?: boolean; readonly volume?: number; readonly requestStandby?: boolean },
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly action: "playing" | "enqueued";
+        readonly track: YouTubeTrack;
+        readonly queueLength: number;
+      }
+    | { readonly ok: false; readonly stage: string; readonly code: string; readonly reason: string }
+  > {
+    const trimmed = query.trim();
+    this.ctx.setState((prev) => ({ ...prev, lastQuery: trimmed }));
+    if (typeof options?.volume === "number") {
+      await this.setVolume(options.volume);
+    }
+
+    const search = await searchYouTubeTracks(trimmed, {
+      limit: 6,
+      fetchImpl: this.options?.fetchImpl,
+    });
+    if (!search.ok) {
+      this.recordError(search.failure.stage, search.failure.code, search.failure.reason);
+      return { ok: false, ...search.failure };
+    }
+
+    const [primary, ...alternates] = search.tracks;
+    if (!primary) {
+      const failure = {
+        stage: "youtube.search",
+        code: "ERR_YOUTUBE_NO_RESULTS",
+        reason: `No YouTube tracks found for "${trimmed}"`,
+      };
+      this.recordError(failure.stage, failure.code, failure.reason);
+      return { ok: false, ...failure };
+    }
+
+    const current = this.ctx.getState();
+    if (options?.enqueue && current.currentTrack) {
+      const alreadyQueued = current.queue.some((t) => t.videoId === primary.videoId);
+      const nextQueue = alreadyQueued ? current.queue : [...current.queue, primary];
+      this.ctx.setState((prev) => ({ ...prev, queue: nextQueue }));
+      this.syncAmbientContext();
+      return {
+        ok: true,
+        action: "enqueued",
+        track: primary,
+        queueLength: nextQueue.length,
+      };
+    }
+
+    this.triedVideoIds.clear();
+    this.fallbackCandidates = [...alternates];
+    try {
+      await this.startTrack(primary, true, options?.requestStandby ?? true);
+      return {
+        ok: true,
+        action: "playing",
+        track: primary,
+        queueLength: this.ctx.getState().queue.length,
+      };
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+          ? (error as { code: string }).code
+          : "ERR_YOUTUBE_PLAY_FAILED";
+      const stage =
+        error && typeof error === "object" && "stage" in error && typeof (error as { stage?: unknown }).stage === "string"
+          ? (error as { stage: string }).stage
+          : "youtube.player";
+      const reason = error instanceof Error ? error.message : String(error);
+      this.recordError(stage, code, reason);
+      return { ok: false, stage, code, reason };
+    }
+  }
+
+  async pausePlayback(): Promise<void> {
+    if (this.playerLoaded) {
+      await this.evalPlayer("window.__looiYt && window.__looiYt.pause();");
+    }
+    this.ctx.setState((prev) => ({
+      ...prev,
+      status: prev.currentTrack ? "paused" : "idle",
+    }));
+    this.syncPresence();
+    this.syncAmbientContext();
+  }
+
+  async resumePlayback(requestStandby = true): Promise<void> {
+    const st = this.ctx.getState();
+    if (!st.currentTrack) return;
+    await this.ensurePlayerLoaded();
+    const vol = this.effectiveVolume(st);
+    await this.evalPlayer(
+      `window.__looiYt && window.__looiYt.setVolume(${vol}); window.__looiYt && window.__looiYt.resume();`,
+    );
+    this.ctx.setState((prev) => ({ ...prev, status: "playing", lastError: undefined }));
+    this.syncPresence();
+    this.syncAmbientContext();
+    if (requestStandby) {
+      this.ctx.mediaWebPlayer?.requestVoiceStandby();
+    }
+  }
+
+  async playNextTrack(requestStandby = true): Promise<YouTubeTrack | null> {
+    const st = this.ctx.getState();
+    if (st.queue.length === 0) {
+      await this.stopPlayback(false);
+      return null;
+    }
+    const [next, ...rest] = st.queue;
+    this.ctx.setState((prev) => ({ ...prev, queue: rest }));
+    if (!next) return null;
+    this.triedVideoIds.clear();
+    this.fallbackCandidates = [];
+    await this.startTrack(next, true, requestStandby);
+    return next;
+  }
+
+  async playPreviousTrack(requestStandby = true): Promise<YouTubeTrack | null> {
+    const st = this.ctx.getState();
+    if (st.history.length === 0) return null;
+    const prevTrack = st.history[st.history.length - 1]!;
+    const nextHistory = st.history.slice(0, -1);
+    const nextQueue = st.currentTrack ? [st.currentTrack, ...st.queue] : st.queue;
+    this.ctx.setState((s) => ({ ...s, history: nextHistory, queue: nextQueue }));
+    this.triedVideoIds.clear();
+    this.fallbackCandidates = [];
+    await this.startTrack(prevTrack, false, requestStandby);
+    return prevTrack;
+  }
+
+  async stopPlayback(clearQueue = false): Promise<void> {
+    if (this.playerLoaded) {
+      await this.evalPlayer("window.__looiYt && window.__looiYt.stop();").catch(() => {});
+    }
+    this.playerLoaded = false;
+    await this.ctx.mediaWebPlayer?.stop().catch(() => {});
+    this.ctx.setState((prev) => ({
+      ...prev,
+      status: "idle",
+      currentTrack: null,
+      ...(clearQueue ? { queue: [] } : {}),
+      lastError: undefined,
+    }));
+    this.ctx.mediaWebPlayer?.setPlaybackPresence(null);
+    this.syncAmbientContext();
+  }
+
+  async setVolume(volume: number): Promise<number> {
+    const clamped = clampVolume(volume);
+    this.ctx.storage.set(STORAGE_VOLUME_KEY, clamped);
+    this.ctx.setState((prev) => ({ ...prev, volume: clamped }));
+    if (this.playerLoaded) {
+      const vol = this.effectiveVolume();
+      await this.evalPlayer(`window.__looiYt && window.__looiYt.setVolume(${vol});`).catch(() => {});
+    }
+    this.syncAmbientContext();
+    return clamped;
+  }
+
+  async handleCommand(command: YouTubeMusicCommand): Promise<unknown> {
+    switch (command.type) {
+      case "open_login":
+        await this.ctx.mediaWebPlayer?.openLogin(YOUTUBE_LOGIN_URL, "YouTube Premium");
+        return { ok: true };
+      case "close_login":
+        await this.ctx.mediaWebPlayer?.closeLogin();
+        return { ok: true };
+      case "play_query":
+        return await this.playQuery(command.query, {
+          enqueue: command.enqueue,
+          requestStandby: !command.enqueue,
+        });
+      case "toggle_play_pause": {
+        const st = this.ctx.getState();
+        if (st.status === "playing") {
+          await this.pausePlayback();
+        } else if (st.currentTrack) {
+          await this.resumePlayback(true);
+        }
+        return { ok: true, status: this.ctx.getState().status };
+      }
+      case "pause":
+        await this.pausePlayback();
+        return { ok: true };
+      case "resume":
+        await this.resumePlayback(true);
+        return { ok: true };
+      case "next": {
+        const track = await this.playNextTrack(true);
+        return { ok: true, track };
+      }
+      case "previous": {
+        const track = await this.playPreviousTrack(true);
+        return { ok: true, track };
+      }
+      case "stop":
+        await this.stopPlayback(false);
+        return { ok: true };
+      case "set_volume": {
+        const volume = await this.setVolume(command.volume);
+        return { ok: true, volume };
+      }
+      case "play_queue_index": {
+        const st = this.ctx.getState();
+        const idx = command.index;
+        if (idx < 0 || idx >= st.queue.length) return { ok: false };
+        const target = st.queue[idx]!;
+        const rest = st.queue.filter((_, i) => i !== idx);
+        this.ctx.setState((prev) => ({ ...prev, queue: rest }));
+        await this.startTrack(target, true, true);
+        return { ok: true, track: target };
+      }
+      case "clear_queue":
+        this.ctx.setState((prev) => ({ ...prev, queue: [] }));
+        this.syncAmbientContext();
+        return { ok: true };
+      default:
+        return { ok: false };
+    }
+  }
+
+  private async executeControl(params: {
+    action?: string;
+    volume?: number;
+  }): Promise<Record<string, unknown>> {
+    const action = String(params.action ?? "status").trim().toLowerCase();
+    switch (action) {
+      case "pause":
+        await this.pausePlayback();
+        return { ok: true, status: this.ctx.getState().status, currentTrack: this.ctx.getState().currentTrack };
+      case "resume":
+        await this.resumePlayback(true);
+        return { ok: true, status: this.ctx.getState().status, currentTrack: this.ctx.getState().currentTrack };
+      case "next": {
+        const track = await this.playNextTrack(true);
+        return { ok: true, status: this.ctx.getState().status, currentTrack: track };
+      }
+      case "previous": {
+        const track = await this.playPreviousTrack(true);
+        return { ok: true, status: this.ctx.getState().status, currentTrack: track };
+      }
+      case "stop":
+        await this.stopPlayback(false);
+        return { ok: true, status: "idle" };
+      case "set_volume": {
+        const vol = await this.setVolume(typeof params.volume === "number" ? params.volume : DEFAULT_VOLUME);
+        return { ok: true, volume: vol, ducked: this.ctx.getState().ducked };
+      }
+      case "status":
+      default: {
+        const st = this.ctx.getState();
+        return {
+          ok: true,
+          supported: st.supported,
+          status: st.status,
+          currentTrack: st.currentTrack,
+          queueLength: st.queue.length,
+          volume: st.volume,
+          ducked: st.ducked,
+        };
+      }
+    }
+  }
+
+  private registerAiTools(): void {
+    if (!this.ctx.ai) return;
+
+    const voiceTools: PluginVoiceTool[] = [
+      {
+        name: "play_youtube_music",
+        description:
+          "Search and play a song, artist, or playlist in the background inside Super LOOI using YouTube Music (never switches apps). After playback begins, LOOI automatically enters standby so song audio does not interrupt.",
+        parametersJsonSchema: {
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description: "Song title, artist, or mood to search on YouTube Music (e.g. '周杰伦 晴天' or 'lofi beats').",
+            },
+            action: {
+              type: "string",
+              enum: ["play_now", "enqueue"],
+              description: "Whether to play immediately (default) or add to the Up Next queue.",
+            },
+            volume: {
+              type: "number",
+              description: "Optional playback volume from 0 to 100.",
+            },
+          },
+          required: ["query"],
+        },
+        execute: async (params) => {
+          const query = typeof params.query === "string" ? params.query : "";
+          const enqueue = params.action === "enqueue";
+          const volume = typeof params.volume === "number" ? params.volume : undefined;
+          return await this.playQuery(query, { enqueue, volume, requestStandby: !enqueue });
+        },
+      },
+      {
+        name: "control_youtube_music",
+        description:
+          "Control the in-app background YouTube Music player: pause, resume, next, previous, stop, set_volume, or check status.",
+        parametersJsonSchema: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: ["pause", "resume", "next", "previous", "stop", "set_volume", "status"],
+              description: "Playback control action.",
+            },
+            volume: {
+              type: "number",
+              description: "Target volume (0-100), used when action is set_volume.",
+            },
+          },
+          required: ["action"],
+        },
+        execute: async (params) =>
+          await this.executeControl({
+            action: typeof params.action === "string" ? params.action : "status",
+            volume: typeof params.volume === "number" ? params.volume : undefined,
+          }),
+      },
+    ];
+
+    const taskTools = (): readonly AgentTool<any>[] => [
+      {
+        name: "play_youtube_music",
+        label: "Play YouTube Music",
+        description: voiceTools[0]!.description,
+        parameters: voiceTools[0]!.parametersJsonSchema as any,
+        execute: async (_id, params: { query: string; action?: "play_now" | "enqueue"; volume?: number }) => {
+          const result = await this.playQuery(params.query, {
+            enqueue: params.action === "enqueue",
+            volume: params.volume,
+            requestStandby: params.action !== "enqueue",
+          });
+          return {
+            content: [{ type: "text", text: JSON.stringify(result) }],
+            details: result,
+          };
+        },
+      },
+      {
+        name: "control_youtube_music",
+        label: "Control YouTube Music",
+        description: voiceTools[1]!.description,
+        parameters: voiceTools[1]!.parametersJsonSchema as any,
+        execute: async (_id, params: { action: string; volume?: number }) => {
+          const result = await this.executeControl(params);
+          return {
+            content: [{ type: "text", text: JSON.stringify(result) }],
+            details: result,
+          };
+        },
+      },
+    ];
+
+    this.ctx.ai.useContribution({ voiceTools, taskTools }, this.ctx.scope);
+  }
+}
+
+export function youtubeMusicDefinition(
+  options?: YouTubeMusicRuntimeOptions,
+): PluginDefinition<YouTubeMusicState, YouTubeMusicCommand> {
+  return {
+    manifest: youtubeMusicManifest,
+    initialState: initialStateFromStorage,
+    create: (ctx) => new YouTubeMusicRuntime(ctx, options),
+  };
+}
+
+export { YOUTUBE_MUSIC_PLUGIN_ID, youtubeMusicManifest };
+export default youtubeMusicDefinition;

@@ -31,11 +31,19 @@ function App() {
   const questionAnswers = signal<Record<string, string>>({});
   const responseOpen = signal(false);
 
-  const responseText = () =>
-    ["listening", "speaking"].includes(store.voiceState().phase) &&
-    store.voiceState().transcript
-      ? store.voiceState().transcript
-      : store.message();
+  const responseText = () => {
+    if (
+      ["listening", "speaking"].includes(store.voiceState().phase) &&
+      store.voiceState().transcript
+    ) {
+      return store.voiceState().transcript;
+    }
+    const media = store.mediaPlayback();
+    if (media && (media.status === "playing" || media.status === "buffering")) {
+      return t("mediaNowPlayingSubtitle", { title: media.title });
+    }
+    return store.message();
+  };
 
   const approvalLabel = () => {
     const details = store.interaction()?.details;
@@ -141,6 +149,7 @@ function App() {
           voiceState={store.voiceState()}
           voiceAudioLevel={store.voiceAudioLevel()}
           voiceProviderLabel={store.voiceProviderLabel()}
+          mediaPlayback={store.mediaPlayback()}
           wakeGuideDismissed={store.wakeGuideDismissed()}
           responseText={responseText()}
           composeOpen={compose()}

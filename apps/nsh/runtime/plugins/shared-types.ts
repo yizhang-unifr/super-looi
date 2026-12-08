@@ -40,6 +40,7 @@ export const PLUGIN_PERMISSIONS = [
   "network.https",
   "network.websocket",
   "network.lan_room",
+  "media.web_player",
   "host.management",
 ] as const;
 

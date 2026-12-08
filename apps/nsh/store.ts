@@ -14,6 +14,7 @@ import { clearDynamicFaceRecipe, registerDynamicFaceRecipe } from "./ui/face-rec
 import { decisionProviders } from "./runtime/decision-catalog";
 import { redactSecret } from "./runtime/openai-setup";
 import type { PluginViewContext } from "./ui/plugins/ui-contracts";
+import type { MediaPlaybackPresence } from "./runtime/plugins/contracts";
 import {
   Clipboard,
   cleanup,
@@ -38,6 +39,7 @@ import {
   DeviceMotionHost,
   LanRoomHost,
   LocalTtsHost,
+  MediaWebPlayerHost,
   NodeCompat,
   ScheduleHost,
   UrlOpener,
@@ -354,6 +356,8 @@ export function createAppStore() {
     error: "",
   });
   const voiceAudioLevel = signal(0);
+  const mediaPlayback = signal<MediaPlaybackPresence | null>(null);
+  let unsubscribeMediaPresence: (() => void) | undefined;
   const voiceConfigured = signal(false);
   const voiceConfiguredProviders = signal<Record<string, boolean>>({});
   const voiceKeyHint = signal("");
@@ -1526,6 +1530,18 @@ export function createAppStore() {
         opened.plugins.attachNativeSystemCalendarHost(calHost);
       } catch {}
       try {
+        const mediaHost = new MediaWebPlayerHost();
+        opened.plugins.attachNativeMediaWebPlayerHost(mediaHost);
+      } catch {}
+      unsubscribeMediaPresence?.();
+      mediaPlayback.set(opened.plugins.mediaPlaybackPresence());
+      unsubscribeMediaPresence = opened.plugins.onMediaPlaybackPresenceChange((presence) => {
+        if (alive) mediaPlayback.set(presence);
+      });
+      opened.plugins.setMediaVoiceStandbyHandler(() => {
+        voice?.yieldToMediaPlayback();
+      });
+      try {
         const updateHost = new AppUpdateHost();
         opened.updates.attachNativeInstaller({
           appInfo: () => {
@@ -1911,6 +1927,11 @@ export function createAppStore() {
           if (!alive) return;
           const previousError = voiceState().error;
           voiceState.set(state);
+          const voiceNeedsDucking =
+            state.phase === "connecting" ||
+            state.phase === "listening" ||
+            state.phase === "speaking";
+          opened.plugins.setMediaAudioFocus(voiceNeedsDucking ? "ducked" : "full");
           if (state.phase !== "listening" && state.phase !== "speaking") {
             voiceAudioLevel.set(0);
             driver.updateAudioLevel(0);
@@ -2178,6 +2199,7 @@ export function createAppStore() {
     unsubscribeScheduleInteractions?.();
     stopDevelopmentPoll();
     unsubscribePlugins?.();
+    unsubscribeMediaPresence?.();
     unsubscribeAppUpdate?.();
     if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
     unsubscribeCascadedModels?.();
@@ -2211,6 +2233,7 @@ export function createAppStore() {
     },
     activeStage: () => activeStage(),
     resumableStage: () => resumableStage(),
+    mediaPlayback: () => mediaPlayback(),
     registerStageBackInterceptor(fn: (() => boolean) | null) {
       stageBackInterceptor = fn;
     },

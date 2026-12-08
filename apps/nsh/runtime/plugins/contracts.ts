@@ -352,6 +352,37 @@ export interface PluginMotionCapability {
   ): Promise<{ readonly sessionId: string; close(): void }>;
 }
 
+export interface MediaPlaybackPresence {
+  readonly status: "playing" | "paused" | "buffering";
+  readonly title: string;
+  readonly artist?: string;
+  readonly ducked?: boolean;
+  readonly sourceLabel?: string;
+}
+
+export type MediaAudioFocus = "full" | "ducked";
+
+export interface MediaWebPlayerEvent {
+  readonly kind: "message" | "login_opened" | "login_closed" | "error";
+  readonly payload?: Record<string, unknown>;
+  readonly message?: string;
+  readonly code?: string;
+}
+
+export interface PluginMediaWebPlayerCapability {
+  supported(): boolean;
+  loadHtml(html: string, baseUrl: string): Promise<void>;
+  evalJs(script: string): Promise<void>;
+  stop(): Promise<void>;
+  openLogin(url: string, title?: string): Promise<void>;
+  closeLogin(): Promise<void>;
+  onEvent(listener: (event: MediaWebPlayerEvent) => void, scope?: EffectScope): Dispose;
+  audioFocus(): MediaAudioFocus;
+  onAudioFocusChange(listener: (focus: MediaAudioFocus) => void, scope?: EffectScope): Dispose;
+  setPlaybackPresence(presence: MediaPlaybackPresence | null): void;
+  requestVoiceStandby(): void;
+}
+
 export interface PluginSystemCalendarCapability {
   permissionStatus(): SystemCalendarPermissionStatus;
   requestPermission(): Promise<SystemCalendarPermissionStatus>;
@@ -463,6 +494,7 @@ export interface PluginContext<TState = Record<string, unknown>> {
   readonly vision?: PluginVisionCapability;
   readonly motion?: PluginMotionCapability;
   readonly calendar?: PluginSystemCalendarCapability;
+  readonly mediaWebPlayer?: PluginMediaWebPlayerCapability;
   readonly lan?: PluginLanRoomCapability;
   readonly secrets?: PluginSecretCapability;
   readonly network?: PluginNetworkCapability;
