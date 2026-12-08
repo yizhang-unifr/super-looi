@@ -195,7 +195,9 @@ impl Audio {
                 },
             );
             let mut error: *mut AnyObject = ptr::null_mut();
-            let configured: bool = msg_send![&audio.session, setCategory: &*category, mode: &*session_mode, options: if capture { 12usize } else { 0usize }, error: &mut error];
+            // Include AVAudioSessionCategoryOptionMixWithOthers (1) so in-app WKWebView
+            // media playback coexists with PlayAndRecord (KWS standby & voice sessions).
+            let configured: bool = msg_send![&audio.session, setCategory: &*category, mode: &*session_mode, options: if capture { 13usize } else { 1usize }, error: &mut error];
             if !configured {
                 return Err(audio_failure("set_category", error.as_ref()));
             }

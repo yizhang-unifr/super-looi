@@ -19,6 +19,7 @@ import {
 import { Button, Input, Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { t } from "../../i18n";
 import type { TierModelBinding, VoiceState } from "../../generated/looi-runtime.js";
+import type { MediaPlaybackPresence } from "../../runtime/plugins/contracts";
 import type { SelectableTierModelOption } from "../../store-models";
 import type {
   FaceStagePosture,
@@ -66,6 +67,7 @@ export interface MorphableStageProps {
   readonly voiceState: VoiceState;
   readonly voiceAudioLevel: number;
   readonly voiceProviderLabel: string;
+  readonly mediaPlayback?: MediaPlaybackPresence | null;
   readonly wakeGuideDismissed: boolean;
   readonly responseText: string;
   readonly composeOpen: boolean;
@@ -455,6 +457,15 @@ export function MorphableStage(props: MorphableStageProps) {
 
   const voiceActive = () =>
     ["connecting", "listening", "speaking"].includes(props.voiceState.phase);
+
+  const showMediaWakeButton = () => {
+    const media = props.mediaPlayback;
+    if (!media || (media.status !== "playing" && media.status !== "buffering")) {
+      return false;
+    }
+    if (voiceActive() || props.composeOpen) return false;
+    return true;
+  };
 
   const showResponsePreview = () => {
     if (!props.responseText) return false;
@@ -1114,11 +1125,30 @@ export function MorphableStage(props: MorphableStageProps) {
               </If>
             }
           >
-            <View style={{ pointerEvents: "auto" }}>
-              <ResponsePreview
-                text={props.responseText}
-                onOpen={props.onOpenResponse}
-              />
+            <View
+              class="flex-row items-center justify-center gap-2.5 max-w-full"
+              style={{ pointerEvents: "auto" }}
+            >
+              <View class="shrink min-w-0">
+                <ResponsePreview
+                  text={props.responseText}
+                  onOpen={props.onOpenResponse}
+                />
+              </View>
+              <If when={showMediaWakeButton()}>
+                <Button
+                  testID="media-wake-button"
+                  accessibilityLabel={t("mediaWakeButtonA11y")}
+                  disabled={!props.ready}
+                  onPress={props.onToggleVoice}
+                  class="min-h-11 px-4 rounded-full bg-eye-core items-center justify-center shrink-0 active:opacity-80 disabled:opacity-40"
+                  style={{ minHeight: 48 }}
+                >
+                  <Text class="text-stage-bg text-sm font-bold">
+                    {t("mediaWakeButton")}
+                  </Text>
+                </Button>
+              </If>
             </View>
           </If>
 

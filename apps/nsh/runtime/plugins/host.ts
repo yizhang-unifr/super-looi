@@ -24,6 +24,7 @@ import type {
   PluginSnapshot,
   PluginStorage,
   PluginSystemCalendarCapability,
+  PluginMediaWebPlayerCapability,
   PluginTaskContext,
   PluginVisionCapability,
   PluginMotionCapability,
@@ -58,6 +59,7 @@ export interface PluginHostHardwareDrivers {
   createVisionCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginVisionCapability | undefined;
   createMotionCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginMotionCapability | undefined;
   createSystemCalendarCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginSystemCalendarCapability | undefined;
+  createMediaWebPlayerCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginMediaWebPlayerCapability | undefined;
   createLanCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginLanRoomCapability | undefined;
   createSecretCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginSecretCapability | undefined;
   createNetworkCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginNetworkCapability | undefined;
@@ -666,6 +668,7 @@ export class PluginHost {
       vision: this.drivers.createVisionCapability?.(manifest, scope),
       motion: this.drivers.createMotionCapability?.(manifest, scope),
       calendar: this.drivers.createSystemCalendarCapability?.(manifest, scope),
+      mediaWebPlayer: this.drivers.createMediaWebPlayerCapability?.(manifest, scope),
       lan: this.drivers.createLanCapability?.(manifest, scope),
       secrets,
       network,

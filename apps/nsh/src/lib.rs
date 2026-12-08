@@ -21,6 +21,7 @@ mod lan_room;
 mod linux_shell;
 mod local_tts;
 mod login_browser;
+mod media_web_player;
 mod schedule_native;
 mod url_opener;
 use app_update::AppUpdateHost;
@@ -31,6 +32,7 @@ use compat::NodeCompat;
 use credentials::CredentialVault;
 use local_tts::LocalTtsHost;
 use login_browser::MiotLoginBrowser;
+use media_web_player::MediaWebPlayerHost;
 use schedule_native::ScheduleHost;
 use url_opener::UrlOpener;
 
@@ -72,7 +74,8 @@ fn native(registry: &mut Registry) {
         .class::<lan_room::LanRoomHost>()
         .class::<ScheduleHost>()
         .class::<CalendarHost>()
-        .class::<AppUpdateHost>();
+        .class::<AppUpdateHost>()
+        .class::<MediaWebPlayerHost>();
 }
 
 #[cfg(target_os = "ios")]

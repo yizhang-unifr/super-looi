@@ -70,6 +70,7 @@ fn main() {
         println!("cargo:rerun-if-changed=native/ios/CalendarNative.m");
         println!("cargo:rerun-if-changed=native/ios/SystemTts.m");
         println!("cargo:rerun-if-changed=native/ios/AppUpdateNative.m");
+        println!("cargo:rerun-if-changed=native/ios/MediaWebPlayer.m");
         cc::Build::new()
             .file("native/ios/CameraMedia.m")
             .file("native/ios/DeviceCamera.m")
@@ -97,8 +98,14 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("looi_app_update_native");
+        cc::Build::new()
+            .file("native/ios/MediaWebPlayer.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("looi_media_web_player");
         for framework in [
             "UIKit",
+            "WebKit",
             "AVFoundation",
             "VideoToolbox",
             "CoreMedia",

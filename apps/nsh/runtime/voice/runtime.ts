@@ -100,6 +100,8 @@ export class VoiceRuntime {
   private interruptedClearTimer?: ReturnType<typeof setTimeout>;
   private prewarmActive = false;
   private localAsrPrewarmPaused = false;
+  private pendingMediaStandby = false;
+  private mediaStandbyFallbackTimer?: ReturnType<typeof setTimeout>;
   private cachedPreviewInput?: Uint8Array;
   private previewInputLoad?: Promise<Uint8Array>;
   private closed = false;
@@ -953,6 +955,7 @@ export class VoiceRuntime {
     const fromStandby = this.state.phase === "standby";
 
     ++this.standbyGeneration;
+    this.clearMediaStandbyState();
     this.clearStandbyTimer();
     this.clearCueStopTimer();
     if (!fromStandby) this.stop(undefined, "", false, true);
@@ -1125,6 +1128,7 @@ export class VoiceRuntime {
         : this.state.transcript;
     const initialLanguage = this.options.defaultLanguage?.() ?? "zh-CN";
     ++this.standbyGeneration;
+    this.clearMediaStandbyState();
     this.clearStandbyTimer();
     this.clearCueStopTimer();
     this.stop(undefined, "", true, true);
@@ -1296,6 +1300,7 @@ export class VoiceRuntime {
 
   endSession(preserveError = "", standbyError = preserveError): void {
     ++this.standbyGeneration;
+    this.clearMediaStandbyState();
     this.clearStandbyTimer();
     this.clearCueStopTimer();
     this.clearBroadcastHoldTimer();
@@ -1374,6 +1379,60 @@ export class VoiceRuntime {
     }
   }
 
+  private clearMediaStandbyState(): void {
+    this.pendingMediaStandby = false;
+    if (this.mediaStandbyFallbackTimer) {
+      clearTimeout(this.mediaStandbyFallbackTimer);
+      this.mediaStandbyFallbackTimer = undefined;
+    }
+  }
+
+  private transitionVoiceToMediaStandby(): void {
+    this.clearMediaStandbyState();
+    if (this.closed) return;
+    if (this.state.phase === "listening" || this.state.phase === "connecting") {
+      this.stop();
+      if (this.state.wakeEnabled) {
+        void this.enterStandby();
+      }
+    }
+  }
+
+  /**
+   * Yield continuous voice listening to background media playback so music audio
+   * does not trigger false ASR turns. Defers standby while a voice tool call or
+   * spoken confirmation is in progress so LOOI finishes its reply cleanly first.
+   */
+  yieldToMediaPlayback(): void {
+    if (this.closed) return;
+    if (this.state.phase === "speaking") {
+      this.clearMediaStandbyState();
+      this.pendingMediaStandby = true;
+      return;
+    }
+    if (this.state.phase === "listening") {
+      // A voice tool call (e.g. play_youtube_music) runs while phase === "listening"
+      // before LOOI speaks its confirmation. Wait briefly for "speaking"; if no
+      // confirmation follows within 2.5s (e.g. playback triggered from UI), enter standby.
+      this.clearMediaStandbyState();
+      this.pendingMediaStandby = true;
+      const timer = setTimeout(() => {
+        if (this.mediaStandbyFallbackTimer === timer) {
+          this.mediaStandbyFallbackTimer = undefined;
+        }
+        if (!this.closed && this.pendingMediaStandby && this.state.phase === "listening") {
+          this.transitionVoiceToMediaStandby();
+        }
+      }, 2_500);
+      (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+      this.mediaStandbyFallbackTimer = timer;
+      return;
+    }
+    if (this.state.phase === "connecting") {
+      this.transitionVoiceToMediaStandby();
+    }
+  }
+
   stop(
     restoredTranscriptOverride?: string,
     error = "",
@@ -1381,6 +1440,7 @@ export class VoiceRuntime {
     preservePrewarmed = false,
   ): void {
     ++this.standbyGeneration;
+    this.clearMediaStandbyState();
     this.standbyPreparing = undefined;
     this.clearStandbyTimer();
     this.clearCueStopTimer();
@@ -1821,6 +1881,7 @@ export class VoiceRuntime {
   }
 
   private publish(patch: Partial<VoiceState>): void {
+    const prevPhase = this.state.phase;
     if (patch.phase === "listening") this.finishBroadcastHandshake();
     const next: VoiceState = { ...this.state, ...patch };
     if (this.sessionOpenedForBroadcast) {
@@ -1830,5 +1891,17 @@ export class VoiceRuntime {
     }
     this.state = next;
     this.options.onState(this.snapshot());
+    if (this.pendingMediaStandby && patch.phase === "speaking" && this.mediaStandbyFallbackTimer) {
+      clearTimeout(this.mediaStandbyFallbackTimer);
+      this.mediaStandbyFallbackTimer = undefined;
+    }
+    if (this.pendingMediaStandby && prevPhase === "speaking" && patch.phase === "listening") {
+      this.clearMediaStandbyState();
+      queueMicrotask(() => {
+        if (!this.closed && this.state.phase === "listening") {
+          this.transitionVoiceToMediaStandby();
+        }
+      });
+    }
   }
 }
