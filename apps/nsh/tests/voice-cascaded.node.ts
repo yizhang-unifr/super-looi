@@ -857,4 +857,18 @@ test("runCascadedLlmTurn falls back to manager resolveTierPlan('main') when enve
   assert.ok(uiMessage.startsWith("@looi:runtimeCascadedLlmUnconfigured|"), uiMessage);
   assert.equal(rawFailure?.stage, "llm.stream");
   assert.equal(rawFailure?.code, "ERR_LLM_UNCONFIGURED");
+
+  let interruptedUiMsg = "";
+  emitCascadedSessionFailure(
+    {
+      onSessionError: (msg) => {
+        interruptedUiMsg = msg;
+      },
+    },
+    "sess_interrupted",
+    cfg,
+    "audio.pipeline",
+    new Error("iOS audio interrupted: AVAudioSessionRouteChangeNotification (reason=2)"),
+  );
+  assert.ok(interruptedUiMsg.startsWith("@looi:runtimeVoiceAudioInterrupted|"), interruptedUiMsg);
 });
