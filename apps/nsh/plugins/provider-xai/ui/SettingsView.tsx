@@ -1,6 +1,7 @@
 import { t } from "../../../i18n";
 import { ModelProviderPluginSettingsView } from "../../../ui/plugins/ModelProviderPluginSettingsView";
 import type { PluginViewContext } from "../../../ui/plugins/ui-contracts";
+import { XAI_MODELS } from "../runtime/models";
 
 export function XaiProviderSettingsView(props: {
   ctx: PluginViewContext;
@@ -23,6 +24,7 @@ export function XaiProviderSettingsView(props: {
             subagent: "grok-4.6",
             small: "grok-4.3",
           },
+          models: XAI_MODELS,
         },
       ]}
     />
