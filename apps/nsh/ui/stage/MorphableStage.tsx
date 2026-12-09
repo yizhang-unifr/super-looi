@@ -458,14 +458,39 @@ export function MorphableStage(props: MorphableStageProps) {
   const voiceActive = () =>
     ["connecting", "listening", "speaking"].includes(props.voiceState.phase);
 
-  const showMediaWakeButton = () => {
+  const showMediaDozingOverlay = () => {
     const media = props.mediaPlayback;
     if (!media || (media.status !== "playing" && media.status !== "buffering")) {
       return false;
     }
     if (voiceActive() || props.composeOpen) return false;
+    if (props.activeStage && props.activeStage.presentation.active) return false;
     return true;
   };
+
+  // Gentle floating motion for the dozing `.zZ` cue; stays static under reduceMotion.
+  const zzzFloatY = createAnimatedValue(0);
+  let zzzTimer: ReturnType<typeof setInterval> | undefined;
+  let zzzUp = false;
+  effect(() => {
+    if (zzzTimer) {
+      clearInterval(zzzTimer);
+      zzzTimer = undefined;
+    }
+    if (!showMediaDozingOverlay() || !props.active || reduceMotion()) {
+      zzzFloatY.set(0);
+      return;
+    }
+    zzzUp = true;
+    void zzzFloatY.timing(-8, { duration: 1400, easing: "easeInOut" });
+    zzzTimer = setInterval(() => {
+      zzzUp = !zzzUp;
+      void zzzFloatY.timing(zzzUp ? -8 : 0, { duration: 1400, easing: "easeInOut" });
+    }, 1450);
+  });
+  cleanup(() => {
+    if (zzzTimer) clearInterval(zzzTimer);
+  });
 
   const showResponsePreview = () => {
     if (!props.responseText) return false;
@@ -898,6 +923,60 @@ export function MorphableStage(props: MorphableStageProps) {
         }}
       </Each>
 
+      {/* Layer 35: Full-screen tap-to-wake overlay + dozing .zZ + hand-held sign while music plays */}
+      <If when={showMediaDozingOverlay()}>
+        <View
+          class="absolute inset-0"
+          style={{ zIndex: 35, pointerEvents: "box-none" }}
+        >
+          <Button
+            testID="media-tap-wake-overlay"
+            accessibilityLabel={t("mediaTapToWakeSign")}
+            disabled={!props.ready}
+            onPress={props.onToggleVoice}
+            class="absolute inset-0 bg-transparent"
+          >
+            <View class="flex-1" />
+          </Button>
+
+          {/* Floating .zZ cue above right of LOOI's dozing eyes */}
+          <View
+            testID="media-dozing-zzz"
+            class="absolute flex-row items-end gap-0.5"
+            style={{
+              right: Math.max(effectiveInsets().right + 72, Math.round(windowSize().width * 0.2)),
+              top: Math.max(effectiveInsets().top + 54, Math.round(windowSize().height * 0.2)),
+              transform: [{ translateY: zzzFloatY }],
+              pointerEvents: "none",
+            }}
+          >
+            <Text class="text-stage-muted text-sm font-bold">.</Text>
+            <Text class="text-stage-pill-fg text-lg font-bold">z</Text>
+            <Text class="text-eye-core text-2xl font-bold">Z</Text>
+          </View>
+
+          {/* Hand-held mini placard sign beside LOOI's dozing face */}
+          <View
+            testID="media-dozing-sign"
+            class="absolute items-center"
+            style={{
+              right: Math.max(effectiveInsets().right + 28, Math.round(windowSize().width * 0.06)),
+              bottom: effectiveInsets().bottom + 78,
+              pointerEvents: "none",
+            }}
+          >
+            <View class="rounded-2xl border border-stage-pill-border bg-elevated-glass px-4 py-2.5 flex-row items-center gap-2">
+              <View class="w-2 h-2 rounded-full bg-eye-core shrink-0" />
+              <Text class="text-stage-pill-fg text-sm font-semibold">
+                {t("mediaTapToWakeSign")}
+              </Text>
+            </View>
+            {/* Little vertical placard handle/post */}
+            <View class="w-1.5 h-5 rounded-b-full bg-stage-pill-border" />
+          </View>
+        </View>
+      </If>
+
       {/* Layer 40: Unblockable Host Safety Top Bar & Bottom Ambient/Compose Dock */}
       <View
         class="absolute inset-0 justify-between"
@@ -1125,30 +1204,11 @@ export function MorphableStage(props: MorphableStageProps) {
               </If>
             }
           >
-            <View
-              class="flex-row items-center justify-center gap-2.5 max-w-full"
-              style={{ pointerEvents: "auto" }}
-            >
-              <View class="shrink min-w-0">
-                <ResponsePreview
-                  text={props.responseText}
-                  onOpen={props.onOpenResponse}
-                />
-              </View>
-              <If when={showMediaWakeButton()}>
-                <Button
-                  testID="media-wake-button"
-                  accessibilityLabel={t("mediaWakeButtonA11y")}
-                  disabled={!props.ready}
-                  onPress={props.onToggleVoice}
-                  class="min-h-11 px-4 rounded-full bg-eye-core items-center justify-center shrink-0 active:opacity-80 disabled:opacity-40"
-                  style={{ minHeight: 48 }}
-                >
-                  <Text class="text-stage-bg text-sm font-bold">
-                    {t("mediaWakeButton")}
-                  </Text>
-                </Button>
-              </If>
+            <View style={{ pointerEvents: "auto" }}>
+              <ResponsePreview
+                text={props.responseText}
+                onOpen={props.onOpenResponse}
+              />
             </View>
           </If>
 

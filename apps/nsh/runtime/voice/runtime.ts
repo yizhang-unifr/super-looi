@@ -1000,7 +1000,7 @@ export class VoiceRuntime {
       setExpression: this.options.setExpression,
       expressionResolver: this.options.expressionResolver,
       onUserSpeechStarted: this.options.onUserSpeechStarted,
-      idleSleepMs: this.options.idleSleepMs,
+      idleSleepMs: this.options.resolveIdleSleepMs?.() ?? this.options.idleSleepMs,
       pluginVoiceTools: this.options.pluginVoiceTools?.(),
       evaluateVoiceToolCall: this.options.evaluateVoiceToolCall,
       transcriptReceiver: () => this.pluginListening?.onTranscript,

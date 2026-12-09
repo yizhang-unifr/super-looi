@@ -1,5 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type {
+  FaceLease,
   MediaAudioFocus,
   MediaWebPlayerEvent,
   PluginContext,
@@ -62,6 +63,7 @@ export interface YouTubeMusicRuntimeOptions {
 class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   private playerLoaded = false;
   private contextSlice?: PluginContextSlice;
+  private faceLease?: FaceLease;
   private fallbackCandidates: YouTubeTrack[] = [];
   private triedVideoIds = new Set<string>();
 
@@ -90,9 +92,34 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   }
 
   async stop(): Promise<void> {
+    this.releaseDozingFace();
     await this.stopPlayback(false);
     this.contextSlice?.();
     this.contextSlice = undefined;
+  }
+
+  private releaseDozingFace(): void {
+    if (!this.faceLease) return;
+    try {
+      this.faceLease.release();
+    } catch {}
+    this.faceLease = undefined;
+  }
+
+  private syncDozingFace(): void {
+    const st = this.ctx.getState();
+    const shouldDoze =
+      Boolean(st.currentTrack) &&
+      (st.status === "playing" || st.status === "loading") &&
+      !st.ducked;
+    if (shouldDoze) {
+      if (!this.faceLease && this.ctx.face) {
+        this.faceLease = this.ctx.face.acquireLease("background_ambient", this.ctx.scope);
+      }
+      this.faceLease?.setExpression("sleeping");
+    } else {
+      this.releaseDozingFace();
+    }
   }
 
   private effectiveVolume(state = this.ctx.getState()): number {
@@ -136,6 +163,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       void this.evalPlayer(`window.__looiYt && window.__looiYt.setVolume(${vol});`).catch(() => {});
     }
     this.syncPresence();
+    this.syncDozingFace();
   }
 
   private handleNativeEvent(event: MediaWebPlayerEvent): void {
@@ -241,6 +269,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   }
 
   private syncPresence(): void {
+    this.syncDozingFace();
     const media = this.ctx.mediaWebPlayer;
     if (!media) return;
     const st = this.ctx.getState();

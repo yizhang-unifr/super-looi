@@ -1969,6 +1969,7 @@ export function createAppStore() {
         localTts: () => localTts?.asCascadedTtsPort(),
         isQuietHoursNow: () => Boolean(runtime?.schedule.isQuietHoursNow()),
         idleSleepMs: 25_000,
+        resolveIdleSleepMs: () => (isMediaPlaying() ? 15_000 : 25_000),
         ambientContext: () =>
           runtime ? runtime.voiceAmbientContext(voiceTaskCoordinator?.recentTasks()) : "",
         setExpression: (request) => applyVoiceExpression(request),
