@@ -199,6 +199,15 @@ test("youtube-music plugin plays tracks, requests voice standby, ducks on wake, 
     assert.ok(fake.evals.at(-1)?.includes("setVolume(85)"));
     assert.equal(presences.at(-1)?.ducked, false);
 
+    // 3.5. User tells LOOI to rest ("去歇着") -> dismiss_voice triggers voice standby handoff
+    const dismissRes = (await controlTool.execute(
+      { action: "dismiss_voice" },
+      { sessionId: "s1", signal: new AbortController().signal },
+    )) as { ok: boolean; dismissedVoice?: boolean };
+    assert.equal(dismissRes.ok, true);
+    assert.equal(dismissRes.dismissedVoice, true);
+    assert.equal(standbyRequests, 2);
+
     // 4. Enqueue second track (should NOT interrupt current playback or request standby)
     const enqueueResult = (await playTool.execute(
       { query: "七里香", action: "enqueue" },
@@ -207,7 +216,7 @@ test("youtube-music plugin plays tracks, requests voice standby, ducks on wake, 
     assert.equal(enqueueResult.ok, true);
     assert.equal(enqueueResult.action, "enqueued");
     assert.equal(enqueueResult.queueLength, 1);
-    assert.equal(standbyRequests, 1);
+    assert.equal(standbyRequests, 2);
 
     // 5. Simulate IFrame "ended" event (stateCode 0) -> auto-advances to 七里香
     fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 0 } });
