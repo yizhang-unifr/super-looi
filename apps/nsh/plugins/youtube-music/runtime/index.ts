@@ -506,14 +506,6 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       case "stop":
         await this.stopPlayback(false);
         return { ok: true };
-      case "dismiss_voice":
-        this.ctx.mediaWebPlayer?.requestVoiceStandby();
-        return {
-          ok: true,
-          dismissedVoice: true,
-          status: this.ctx.getState().status,
-          currentTrack: this.ctx.getState().currentTrack,
-        };
       case "set_volume": {
         const volume = await this.setVolume(command.volume);
         return { ok: true, volume };
