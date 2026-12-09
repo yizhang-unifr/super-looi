@@ -825,9 +825,7 @@ export function createRemoteRuntimeBridge(
     refresh: () => {
       void client.call("localTts.refresh", {}).catch(() => {});
     },
-    configure: (patch: any) => {
-      void client.call("localTts.configure", { patch }).catch(() => {});
-    },
+    configure: (patch: any) => client.call("localTts.configure", { patch }),
     installPack: (packId: string, options?: any) =>
       client.call("localTts.installPack", { packId, options }),
     cancelDownload: () => {

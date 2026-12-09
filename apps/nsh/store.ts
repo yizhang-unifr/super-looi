@@ -1790,9 +1790,24 @@ export function createAppStore() {
       if (bridge.localTts?.snapshot()) {
         localTtsState.set(bridge.localTts.snapshot());
       }
-      if (localTtsPendingPatch) {
-        bridge.localTts?.configure(localTtsPendingPatch);
+      let initialLocalTtsPatch: Partial<LocalTtsPreferences> | null = null;
+      if (savedLocalTtsPrefs) {
+        try {
+          const parsed = JSON.parse(savedLocalTtsPrefs) as Partial<LocalTtsPreferences>;
+          if (parsed && typeof parsed === "object") initialLocalTtsPatch = parsed;
+        } catch {}
+      }
+      const pendingLocalTtsPatch = localTtsPendingPatch as Partial<LocalTtsPreferences> | null;
+      if (pendingLocalTtsPatch) {
+        initialLocalTtsPatch = { ...(initialLocalTtsPatch ?? {}), ...pendingLocalTtsPatch };
         localTtsPendingPatch = null;
+      }
+      if (initialLocalTtsPatch) {
+        void Promise.resolve(bridge.localTts?.configure(initialLocalTtsPatch))
+          .then((snap) => {
+            if (alive && snap) localTtsState.set(snap);
+          })
+          .catch(() => {});
       }
       void syncInstalledPluginUis(initial.installedPluginUis);
       refreshSystemPermissions(false);
@@ -2904,15 +2919,28 @@ export function createAppStore() {
       localTts?.refresh();
     },
     configureLocalTts(patch: Partial<LocalTtsPreferences>) {
+      const nextPrefs = { ...localTtsState().preferences, ...patch };
+      localTtsState.update((prev) => ({
+        ...prev,
+        preferences: nextPrefs,
+      }));
+      void Storage.setItem(LOCAL_TTS_PREFS_STORAGE_KEY, JSON.stringify(nextPrefs)).catch(() => {});
       if (!localTts) {
         localTtsPendingPatch = { ...(localTtsPendingPatch ?? {}), ...patch };
-        localTtsState.update((prev) => ({
-          ...prev,
-          preferences: { ...prev.preferences, ...patch },
-        }));
         return;
       }
-      localTts.configure(patch);
+      void Promise.resolve(localTts.configure(patch))
+        .then((snap) => {
+          if (!alive || !snap) return;
+          localTtsState.set(snap);
+          if (snap.preferences) {
+            void Storage.setItem(
+              LOCAL_TTS_PREFS_STORAGE_KEY,
+              JSON.stringify(snap.preferences),
+            ).catch(() => {});
+          }
+        })
+        .catch(() => {});
     },
     async installLocalTtsPack(
       packId: LocalTtsPackId,
@@ -3016,19 +3044,28 @@ export function createAppStore() {
     configureVoice(key: string) {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
       stopLocalTtsInternal();
-      voice.configure(key);
-      syncVoiceConfig(voice.configuration());
+      void Promise.resolve(voice.configure(key))
+        .then((cfg) => {
+          if (alive && cfg) syncVoiceConfig(cfg);
+        })
+        .catch(() => {});
     },
     clearVoiceCredentials() {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
       stopLocalTtsInternal();
-      voice.clearCredentials();
-      syncVoiceConfig(voice.configuration());
+      void Promise.resolve(voice.clearCredentials())
+        .then((cfg) => {
+          if (alive && cfg) syncVoiceConfig(cfg);
+        })
+        .catch(() => {});
     },
     configureVoiceId(id: string) {
       if (!voice) throw new Error("@looi:runtimeVoiceIsNotReady");
-      voice.configureVoiceId(id);
-      syncVoiceConfig(voice.configuration());
+      void Promise.resolve(voice.configureVoiceId(id))
+        .then((cfg) => {
+          if (alive && cfg) syncVoiceConfig(cfg);
+        })
+        .catch(() => {});
     },
     agentToolInventory: () => ({
       voice: voice?.toolInventory(),
