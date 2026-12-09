@@ -18,6 +18,8 @@ import {
   SUPER_LOOI_CUSTOM_PROMPT,
 } from "./agent/prompt-context.js";
 import { BodyRuntime } from "./body.js";
+import { LooiBodyAdapter } from "./wake-orientation/base-controller.js";
+import { WakeOrientationCoordinator } from "./wake-orientation/coordinator.js";
 import { HomeController } from "./home-controller.js";
 import { MobileManagementFacade, createManagementCapability } from "./management.js";
 import { PluginController } from "./plugins/controller.js";
@@ -25,6 +27,7 @@ import { uint8ArrayToBase64 } from "./plugins/embodied-drivers.js";
 import { toPluginTraceContext } from "./plugins/telemetry.js";
 import type { PluginWebSocketConnector } from "./plugins/host.js";
 import { ScheduleRuntime } from "./schedule.js";
+import { ProactiveRuntime } from "./proactive.js";
 import {
   buildVoiceAmbientContext,
   readPersonalMemoryExcerpt,
@@ -37,6 +40,7 @@ import {
   createGitHubPrStatusTool,
   createHomeTools,
   createOpenDeezerTool,
+  createProactiveTools,
   createWorkItemTools,
   createYahooQuoteTool,
   createYahooStreamTool,
@@ -88,8 +92,10 @@ export class MobileRuntime {
   });
   readonly agent: AgentRuntime;
   readonly schedule: ScheduleRuntime;
+  readonly proactive: ProactiveRuntime;
   readonly home: HomeController;
   readonly body: BodyRuntime;
+  readonly wakeOrientation: WakeOrientationCoordinator;
   readonly plugins: PluginController;
   readonly management: MobileManagementFacade;
   readonly decision: DecisionModels;
@@ -188,10 +194,27 @@ export class MobileRuntime {
         getDefaultApprovalMode: () => this.agent?.defaultApprovalMode() ?? "ask",
         completePluginLlm: ({ pluginId, request }) =>
           this.agent.completePluginLlm(pluginId, request),
+        proposeAnnouncement: ({ pluginId, proposal }) => {
+          const { traceContext: pluginTrace, ...rest } = proposal;
+          const traceContext = pluginTrace
+            ? coerceTraceContext(pluginTrace, `plugin.${pluginId}.proactive`)
+            : undefined;
+          return this.proactive.submit({
+            ...rest,
+            source: `plugin:${pluginId}`,
+            ...(traceContext ? { traceContext } : {}),
+          });
+        },
         runBackgroundTask: ({ pluginId, prompt, options: taskOptions }) =>
           this.agent.runPluginBackgroundTask(pluginId, prompt, taskOptions),
         assertUiAction: (action) => this.assertUiAction(action),
         isClosed: () => this.closed,
+      });
+
+      this.wakeOrientation = new WakeOrientationCoordinator({
+        base: new LooiBodyAdapter(this.body),
+        motion: this.plugins.getMotionBroker(),
+        tracer: this.tracer,
       });
 
       this.github = createGitHubCredentials({
@@ -222,6 +245,38 @@ export class MobileRuntime {
         assertUiAction: (action) => this.assertUiAction(action),
         isClosed: () => this.closed,
         redactSecrets: (text) => this.redactSecrets(text),
+      });
+
+      this.proactive = new ProactiveRuntime({
+        auditStore: this.storage.proactive,
+        decision: this.decision,
+        tracer: this.tracer,
+        memoryStateDirectory: this.memoryStateDirectory,
+        isQuietHoursNow: () => this.schedule?.isQuietHoursNow() ?? false,
+        defaultLanguage: () => this.agent?.defaultLanguage() ?? "zh-CN",
+        completeSmallLlm: (req) =>
+          this.agent.completePluginLlm("proactive-announcer", {
+            systemPrompt: req.systemPrompt,
+            prompt: req.prompt,
+            maxTokens: req.maxTokens,
+            traceName: req.traceName ?? "proactive.salience_judge.llm",
+            ...(req.traceContext
+              ? { traceContext: toPluginTraceContext(req.traceContext) }
+              : {}),
+          }),
+        postOsNotification: async (input) => {
+          await this.schedule.postNativeNotification({
+            id: input.id,
+            ruleId: input.ruleId ?? "proactive",
+            ...(input.runId ? { runId: input.runId } : {}),
+            ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+            title: input.title,
+            body: input.body,
+            silent: input.silent,
+          });
+        },
+        redactSecrets: (text) => this.redactSecrets(text),
+        isClosed: () => this.closed,
       });
 
       this.agent = new AgentRuntime({
@@ -257,6 +312,7 @@ export class MobileRuntime {
             ...(context.getToolTraceContext
               ? { getToolTraceContext: (callId) => toPluginTraceContext(context.getToolTraceContext?.(callId)) }
               : {}),
+            ...(context.onShellOutput ? { onShellOutput: context.onShellOutput } : {}),
           });
           const homeEnabled = this.home.configuration().mode !== "disabled";
           const bodyEnabled = this.body.configuration().mode !== "disabled";
@@ -272,6 +328,15 @@ export class MobileRuntime {
             sessionId: context.sessionId,
             checkOnly: context.scheduleExecutionPolicy === "check_only",
           });
+          const proactiveTools =
+            context.scheduleExecutionPolicy === "check_only"
+              ? []
+              : createProactiveTools({
+                  submit: (event) => this.proactive.submit(event),
+                  taskId: context.taskId,
+                  sessionId: context.sessionId,
+                  traceContext: context.traceContext,
+                });
           const guestClis = collectMountedGuestClis(this.plugins.snapshots()).map(
             (item) => item.command,
           );
@@ -279,6 +344,7 @@ export class MobileRuntime {
             tools: [
               ...pluginContribution.tools,
               ...workItemTools,
+              ...proactiveTools,
               ...(homeEnabled
                 ? createHomeTools({
                     home: this.home.raw,
@@ -631,7 +697,9 @@ export class MobileRuntime {
     if (this.closing) return this.closing;
     this.closed = true;
     this.yahooStream.close();
+    this.proactive.close();
     this.updates.close();
+    this.wakeOrientation.close();
     this.agent.models.cancelOAuth();
     this.plugins.deactivateBrokers();
     this.home.close();

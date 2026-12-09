@@ -2,33 +2,19 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from "orca/host";
 import type { OrcaWorkerApi } from "orca/worker";
+import { removeBridgeDiscoveryFile, writeBridgeDiscoveryFile } from "./bridge-discovery.js";
 import { BridgeSessionManager } from "./bridge-session.js";
 import {
   BridgeProtocolError,
   extractBridgeError,
   type MacHostSnapshot,
-  type MobileCancelTaskResult,
-  type MobileMemoryListResult,
-  type MobileMemoryReadResult,
-  type MobileMemorySearchResult,
-  type MobileOverviewSnapshot,
-  type MobileTaskDetail,
-  type MobileTasksPage,
-  type MobileTaskTraceExport,
-  type MobileWorkspaceChunkResult,
-  type MobileWorkspaceListResult,
-  type MobileWorkspaceReadResult,
 } from "./generated/protocol.js";
 import { MacControlExecutor, defaultCliRunner, type OrcaCliRunner } from "./mac-executor.js";
 import type { WorkbenchOpenResult, WorkbenchPanelTab } from "./panel-contract.js";
 import { startWorkbenchWebServer, type WorkbenchWebServer } from "./workbench-server.js";
+import { registerMobileManagementRpcs, resolveReadTextLimit } from "./worker-mobile-rpc.js";
 
-const MAX_RENDER_TEXT_CHARS = 1_048_576;
-const MAX_EDITOR_TEXT_CHARS = 4_194_304;
-
-export function resolveReadTextLimit(surface?: string): number {
-  return surface === "editor" ? MAX_EDITOR_TEXT_CHARS : MAX_RENDER_TEXT_CHARS;
-}
+export { resolveReadTextLimit };
 
 export interface WorkerTestHooks {
   readonly cliRunner?: OrcaCliRunner;
@@ -40,11 +26,6 @@ let testHooks: WorkerTestHooks = {};
 
 export function __setWorkerTestHooks(hooks: WorkerTestHooks): void {
   testHooks = hooks;
-}
-
-function clampString(raw: string, maxChars = MAX_RENDER_TEXT_CHARS): { text: string; truncated: boolean } {
-  if (raw.length <= maxChars) return { text: raw, truncated: false };
-  return { text: raw.slice(0, maxChars), truncated: true };
 }
 
 function toPanelError(error: unknown, fallbackStage: string): Error {
@@ -241,6 +222,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           // Ignore if no panel is open.
         }
         activeWorkbenchServer?.broadcast("mobile.tasks.changed", eventPayload);
+      } else if (event === "mobile.schedules.changed") {
+        const eventPayload = {
+          ...(typeof payload.kind === "string" ? { kind: payload.kind } : {}),
+          ...(typeof payload.ruleId === "string" ? { ruleId: payload.ruleId } : {}),
+          ...(typeof payload.runId === "string" ? { runId: payload.runId } : {}),
+          updatedAt: typeof payload.updatedAt === "number" ? payload.updatedAt : Date.now(),
+        };
+        try {
+          orca.panels.post("mobile.schedules.changed", eventPayload);
+        } catch {
+          // Ignore if no panel is open.
+        }
+        activeWorkbenchServer?.broadcast("mobile.schedules.changed", eventPayload);
       }
     },
   );
@@ -262,7 +256,48 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
 
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  const workbenchServer = await startWorkbenchWebServer({
+  let workbenchServer!: WorkbenchWebServer;
+
+  registerRpc("workbench.open", async (input) => {
+    try {
+      return await openWorkbenchInOrca(orca, input?.tab);
+    } catch (error) {
+      throw toPanelError(error, "workbench.open");
+    }
+  });
+  registerRpc("workbench.info", () => ({
+    url: workbenchServer.baseUrl,
+    authUrl: workbenchServer.authUrl,
+  }));
+  registerRpc("bridge.state", async () => manager.snapshot());
+  registerRpc("bridge.startPairing", async (input) => {
+    try {
+      return await manager.startPairing(input?.ttlSeconds, input?.host);
+    } catch (error) {
+      throw toPanelError(error, "bridge.startPairing");
+    }
+  });
+  registerRpc("bridge.setAdvertisedHost", async (input) => {
+    try {
+      return await manager.setAdvertisedHost(input?.host ?? null);
+    } catch (error) {
+      throw toPanelError(error, "bridge.setAdvertisedHost");
+    }
+  });
+  registerRpc("bridge.disconnect", async () => manager.disconnect());
+  registerRpc("bridge.unpair", async () => manager.unpair());
+
+  const callMobile = async <T>(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<T> => {
+    try {
+      return (await manager.requestMobile(method, params, timeoutMs)) as T;
+    } catch (error) {
+      throw toPanelError(error, method);
+    }
+  };
+
+  registerMobileManagementRpcs(registerRpc, callMobile);
+
+  workbenchServer = await startWorkbenchWebServer({
     workbenchDir: path.resolve(currentDir, "workbench"),
     iconPath: path.resolve(currentDir, "../assets/icon.png"),
     handleRpc: async (name, input, context) => {
@@ -278,6 +313,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
   });
   activeWorkbenchServer = workbenchServer;
+  await writeBridgeDiscoveryFile({
+    version: 1,
+    pid: process.pid,
+    baseUrl: workbenchServer.baseUrl,
+    rpcUrl: `${workbenchServer.baseUrl}/api/rpc`,
+    token: workbenchServer.authToken,
+    startedAt: Date.now(),
+  }).catch(() => {});
 
   orca.settings.onDidChange(() => {
     void manager.reloadSettings();
@@ -286,6 +329,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.commands.register("super-looi.openWorkbench", async () => {
     const res = await openWorkbenchInOrca(orca);
     return res.reused ? "已切换到 Super LOOI 工作台" : "已在中间栏打开 Super LOOI 工作台";
+  });
+
+  orca.commands.register("super-looi.openSchedules", async () => {
+    const res = await openWorkbenchInOrca(orca, "schedules");
+    return res.reused ? "已切换到 Super LOOI 自动化视图" : "已在中间栏打开 Super LOOI 自动化视图";
   });
 
   orca.commands.register("super-looi.showPairing", async () => {
@@ -313,107 +361,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.events.on("agent.status.changed", (payload) => {
     void manager.pushEvent("mac.agent.status.changed", payload as unknown as Record<string, unknown>);
   });
-
-  registerRpc("workbench.open", async (input) => {
-    try {
-      return await openWorkbenchInOrca(orca, input?.tab);
-    } catch (error) {
-      throw toPanelError(error, "workbench.open");
-    }
-  });
-  registerRpc("workbench.info", () => ({
-    url: workbenchServer.baseUrl,
-    authUrl: workbenchServer.authUrl,
-  }));
-  registerRpc("bridge.state", async () => manager.snapshot());
-  registerRpc("bridge.startPairing", async (input) => {
-    try {
-      return await manager.startPairing(input?.ttlSeconds);
-    } catch (error) {
-      throw toPanelError(error, "bridge.startPairing");
-    }
-  });
-  registerRpc("bridge.disconnect", async () => manager.disconnect());
-  registerRpc("bridge.unpair", async () => manager.unpair());
-
-  const callMobile = async <T>(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<T> => {
-    try {
-      return (await manager.requestMobile(method, params, timeoutMs)) as T;
-    } catch (error) {
-      throw toPanelError(error, method);
-    }
-  };
-
-  registerRpc("mobile.overview.get", () =>
-    callMobile<MobileOverviewSnapshot>("mobile.overview.get"),
-  );
-  registerRpc("mobile.tasks.list", (input) =>
-    callMobile<MobileTasksPage>("mobile.tasks.list", {
-      offset: input?.offset ?? 0,
-      limit: input?.limit ?? 20,
-    }),
-  );
-  registerRpc("mobile.tasks.get", (input) =>
-    callMobile<MobileTaskDetail>("mobile.tasks.get", { taskId: input.taskId }),
-  );
-  registerRpc("mobile.tasks.exportTrace", (input) =>
-    callMobile<MobileTaskTraceExport>("mobile.tasks.exportTrace", { taskId: input.taskId }),
-  );
-  registerRpc("mobile.tasks.cancel", (input) =>
-    callMobile<MobileCancelTaskResult>("mobile.tasks.cancel", { taskId: input.taskId }),
-  );
-  registerRpc("mobile.memory.list", (input) =>
-    callMobile<MobileMemoryListResult>("mobile.memory.list", { dir: input?.dir ?? "." }),
-  );
-  registerRpc("mobile.memory.read", async (input, surface) => {
-    const res = await callMobile<MobileMemoryReadResult>("mobile.memory.read", { path: input.path });
-    const clamped = clampString(res.content, resolveReadTextLimit(surface));
-    return {
-      ...res,
-      content: clamped.text,
-      truncated: res.truncated || clamped.truncated,
-    };
-  });
-  registerRpc("mobile.memory.search", (input) =>
-    callMobile<MobileMemorySearchResult>("mobile.memory.search", {
-      query: input.query,
-      limit: input.limit ?? 20,
-    }),
-  );
-  registerRpc("mobile.workspace.list", (input) =>
-    callMobile<MobileWorkspaceListResult>("mobile.workspace.list", {
-      dir: input?.dir ?? ".",
-      maxEntries: input?.maxEntries ?? 500,
-    }),
-  );
-  registerRpc("mobile.workspace.read", async (input, surface) => {
-    const res = await callMobile<MobileWorkspaceReadResult>("mobile.workspace.read", {
-      path: input.path,
-    });
-    const clamped = clampString(res.content, resolveReadTextLimit(surface));
-    return {
-      ...res,
-      content: clamped.text,
-      truncated: res.truncated || clamped.truncated,
-    };
-  });
-  registerRpc("mobile.workspace.readChunk", (input) =>
-    callMobile<MobileWorkspaceChunkResult>(
-      "mobile.workspace.readChunk",
-      {
-        path: input.path,
-        offset: input.offset ?? 0,
-        length: input.length ?? 1_048_576,
-      },
-      60_000,
-    ),
-  );
 }
 
 export async function deactivate(): Promise<void> {
   if (activeWorkbenchServer) {
     const server = activeWorkbenchServer;
     activeWorkbenchServer = undefined;
+    await removeBridgeDiscoveryFile(process.pid, server.authToken).catch(() => {});
     await server.close();
   }
   if (activeManager) {

@@ -301,7 +301,7 @@ function createSampleTask(): NativeTask {
       cacheWriteTokens: 0,
       totalTokens: 2460,
       calls: [
-        { id: "c1", tier: "small", providerId: "minimax-cn", modelId: "MiniMax-M3.1-Flash", routingSource: "auto-tier", usageReported: false, timestamp: "2026-12-05T10:30:01.000Z", label: "tool_selector" },
+        { id: "c1", tier: "small", providerId: "minimax-cn", modelId: "MiniMax-M3.1-Flash", routingSource: "auto-tier", usageReported: false, timestamp: "2026-12-05T10:30:01.000Z", label: "compaction" },
         { id: "c2", tier: "subagent", providerId: "kimi-coding", modelId: "k3.1-pro", routingSource: "auto-tier", usageReported: true, usage: { inputTokens: 360, outputTokens: 260, totalTokens: 620 }, timestamp: "2026-12-05T10:30:04.000Z", label: "delegate_subtask" },
         { id: "c3", tier: "main", providerId: "openai", modelId: "gpt-5.4", routingSource: "auto-tier", usageReported: true, usage: { inputTokens: 820, outputTokens: 310, totalTokens: 1130 }, timestamp: "2026-12-05T10:30:07.000Z" },
         { id: "c4", tier: "main", providerId: "openai", modelId: "gpt-5.4", routingSource: "auto-tier", usageReported: true, usage: { inputTokens: 500, outputTokens: 210, totalTokens: 710 }, timestamp: "2026-12-05T10:30:11.000Z" },
@@ -443,6 +443,8 @@ function ModelsTieredProbe() {
 
   const toast = signal("");
   const guideOpen = signal(false);
+  const idleOAuth = { running: false, providerId: "", kind: "idle" as const, userCode: "", url: "", instructions: "", error: "" };
+  const oauth = signal<ReturnType<ReturnType<typeof createAppStore>["oauth"]>>(idleOAuth);
   const lastOpenedPluginCategory = signal("");
   const sampleTask = createSampleTask();
   const taskSignal = signal<NativeTask | undefined>(sampleTask);
@@ -457,15 +459,19 @@ function ModelsTieredProbe() {
     ready: () => true,
     busy: () => false,
     llm: () => localizeLlmSnapshot(rawLlm()),
-    oauth: () => ({ running: false, providerId: "", kind: "idle" as const, userCode: "", url: "", instructions: "", error: "" }),
+    oauth,
     isProviderModelsRefreshing: () => false,
     refreshProviderModels: async () => {},
     saveProviderApiKey: async () => {},
     selectActiveModel: async () => {},
     removeProviderCredential: async () => {},
-    startProviderOAuth: async () => {},
+    startProviderOAuth: async (providerId: string, onBrowserReady?: (url: string) => void) => {
+      const url = "https://auth.openai.com/api/accounts/authorize";
+      oauth.set({ ...idleOAuth, running: true, providerId, kind: "awaiting_callback", url });
+      onBrowserReady?.(url);
+    },
     submitProviderOAuthCallback: () => {},
-    cancelProviderOAuth: () => {},
+    cancelProviderOAuth: () => oauth.set(idleOAuth),
     setTierModel: async (tier: AgentModelTier, binding: TierModelBinding) => {
       rawLlm.update((prev) =>
         recomputeProbeResolvedTiers({ ...prev, tiers: { ...prev.tiers, [tier]: binding } }),

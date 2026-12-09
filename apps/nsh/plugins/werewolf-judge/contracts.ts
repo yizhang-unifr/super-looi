@@ -2,6 +2,8 @@ import type { LocalizedText, PluginFailure } from "../../runtime/plugins/shared-
 
 export const WEREWOLF_PLUGIN_ID = "werewolf-judge" as const;
 
+export type WerewolfLocale = "zh-CN" | "en-US";
+
 export const WEREWOLF_ROLES = [
   "werewolf",
   "white_wolf_king",
@@ -63,7 +65,59 @@ export type WerewolfSheriffSubphase =
 
 export type WerewolfSurfaceMode = "on_device" | "lan_companion";
 
-export type WerewolfMotionMode = "embodied_patrol" | "stationary_gaze";
+export type WerewolfMotionMode =
+  | "embodied_patrol"
+  | "embodied_approach"
+  | "stationary_gaze";
+
+export type WerewolfSpatialFocusReason =
+  | "dealing"
+  | "speaking"
+  | "dawn_death"
+  | "leave_action"
+  | "mvp_award"
+  | "night_decoy";
+
+export type WerewolfApproachStatus =
+  | "at_center"
+  | "approaching"
+  | "docked_at_seat"
+  | "returning_center"
+  | "blocked";
+
+export interface WerewolfSeatAnchorView {
+  readonly seat: number;
+  readonly bearingDeg: number | null;
+  readonly portraitUri: string | null;
+  readonly approachMs: number | null;
+  readonly confidence: number;
+  readonly status: "confirmed" | "pending" | "empty";
+}
+
+export interface WerewolfScanCandidateView {
+  readonly id: string;
+  readonly bearingDeg: number;
+  readonly portraitUri: string | null;
+  readonly confidence: number;
+  readonly sampleCount: number;
+}
+
+export interface WerewolfSpatialState {
+  readonly imuAvailable: boolean;
+  readonly calibrated: boolean;
+  readonly scanStatus: "idle" | "calibrating" | "scanning" | "review" | "ready" | "error";
+  readonly scanProgressDeg: number;
+  readonly scanDetectedCount: number;
+  readonly mapAligned: boolean;
+  readonly mapReusable: boolean;
+  readonly activeTargetSeat: number | null;
+  readonly activeFocusReason: WerewolfSpatialFocusReason | null;
+  readonly approachStatus: WerewolfApproachStatus;
+  readonly blockedReason: string | null;
+  readonly seatAnchors: readonly WerewolfSeatAnchorView[];
+  readonly unassignedCandidates: readonly WerewolfScanCandidateView[];
+  readonly lastError: PluginFailure | null;
+}
 
 export type WerewolfWinMode = "slaughter_side" | "slaughter_all";
 
@@ -278,6 +332,7 @@ export interface WerewolfJudgeVoiceStatus {
 }
 
 export interface WerewolfPublicState {
+  readonly locale?: WerewolfLocale;
   readonly revision: number;
   readonly phase: WerewolfPhase;
   readonly sheriffSubphase: WerewolfSheriffSubphase | null;
@@ -328,11 +383,13 @@ export interface WerewolfPublicState {
   readonly voiceStatus: WerewolfJudgeVoiceStatus;
   readonly hasResumableMatch: boolean;
   readonly canStepBackDeal: boolean;
+  readonly spatial?: WerewolfSpatialState;
 }
 
 export type WerewolfCommand =
-  | { readonly type: "open_lobby"; readonly presetId?: WerewolfPresetId }
-  | { readonly type: "resume_stage" }
+  | { readonly type: "set_locale"; readonly locale: WerewolfLocale }
+  | { readonly type: "open_lobby"; readonly presetId?: WerewolfPresetId; readonly locale?: WerewolfLocale }
+  | { readonly type: "resume_stage"; readonly locale?: WerewolfLocale }
   | { readonly type: "exit_to_idle" }
   | { readonly type: "abort_match_to_lobby" }
   | { readonly type: "select_preset"; readonly presetId: WerewolfPresetId }
@@ -344,6 +401,17 @@ export type WerewolfCommand =
   | { readonly type: "release_lan_seat"; readonly seat: number }
   | { readonly type: "start_dealing" }
   | { readonly type: "capture_seat_portrait"; readonly seat: number }
+  | { readonly type: "calibrate_base" }
+  | { readonly type: "start_tabletop_scan" }
+  | { readonly type: "cancel_tabletop_scan" }
+  | { readonly type: "align_seat_one" }
+  | { readonly type: "swap_seat_anchors"; readonly seatA: number; readonly seatB: number }
+  | { readonly type: "set_seat_one_anchor"; readonly seat: number }
+  | { readonly type: "assign_scan_candidate"; readonly candidateId: string; readonly seat: number }
+  | { readonly type: "dismiss_scan_candidate"; readonly candidateId: string }
+  | { readonly type: "clear_seat_map" }
+  | { readonly type: "resume_blocked_approach" }
+  | { readonly type: "fallback_to_center_pivot" }
   | { readonly type: "set_deal_reveal"; readonly seat: number; readonly revealing: boolean }
   | { readonly type: "confirm_seat_dealt"; readonly seat: number }
   | { readonly type: "step_back_deal" }
@@ -406,7 +474,7 @@ export const WEREWOLF_ROLE_HINTS: Readonly<Record<WerewolfRole, LocalizedText>> 
   },
   white_wolf_king: {
     "zh-CN": "狼人阵营领袖，白天非警上发言阶段自爆可额外带走一名玩家。",
-    "en-US": "Wolf leader; daytime self-explosion outside sheriff campaign drags one player.",
+    "en-US": "Wolf leader; daytime self-explosion outside sheriff campaign drags down one player.",
   },
   seer: {
     "zh-CN": "每晚可查验一名存活玩家的阵营（好人金水 / 狼人查杀）。",
@@ -438,28 +506,28 @@ export const WEREWOLF_PHASE_LABELS: Readonly<Record<WerewolfPhase, LocalizedText
   idle: { "zh-CN": "待机", "en-US": "Standby" },
   lobby: { "zh-CN": "建房准备", "en-US": "Lobby" },
   dealing: { "zh-CN": "环视发牌", "en-US": "Dealing" },
-  night_intro: { "zh-CN": "天黑闭眼", "en-US": "Nightfall" },
+  night_intro: { "zh-CN": "天黑闭眼", "en-US": "Night Falls" },
   night_guard: { "zh-CN": "守卫行动", "en-US": "Guard Turn" },
-  night_wolf: { "zh-CN": "狼人行动", "en-US": "Werewolves Turn" },
+  night_wolf: { "zh-CN": "狼人行动", "en-US": "Werewolves' Turn" },
   night_witch: { "zh-CN": "女巫行动", "en-US": "Witch Turn" },
   night_seer: { "zh-CN": "预言家行动", "en-US": "Seer Turn" },
-  dawn_settle: { "zh-CN": "拂晓结算", "en-US": "Dawn Settlement" },
+  dawn_settle: { "zh-CN": "拂晓结算", "en-US": "Dawn" },
   sheriff_election: { "zh-CN": "警长竞选", "en-US": "Sheriff Election" },
   dawn_announce: { "zh-CN": "天亮死讯", "en-US": "Dawn Announcement" },
   leave_resolution: { "zh-CN": "遗言与技能", "en-US": "Leave Resolution" },
   day_discussion: { "zh-CN": "白天发言", "en-US": "Day Discussion" },
   day_voting: { "zh-CN": "放逐公投", "en-US": "Exile Vote" },
-  day_pk_speech: { "zh-CN": "平票 PK 发言", "en-US": "Tie-Break Speech" },
-  day_pk_voting: { "zh-CN": "平票 PK 投票", "en-US": "Tie-Break Vote" },
+  day_pk_speech: { "zh-CN": "平票 PK 发言", "en-US": "Runoff Speech" },
+  day_pk_voting: { "zh-CN": "平票 PK 投票", "en-US": "Runoff Vote" },
   game_over: { "zh-CN": "终局复盘", "en-US": "Game Over" },
 };
 
 export const WEREWOLF_PRESET_LABELS: Readonly<Record<WerewolfPresetId, LocalizedText>> = {
-  "6p_joy": { "zh-CN": "6人欢乐屠城", "en-US": "6P Joy Slaughter-All" },
-  "9p_standard": { "zh-CN": "9人标准预女猎", "en-US": "9P Standard" },
-  "12p_guard": { "zh-CN": "12人预女猎守", "en-US": "12P Guard" },
-  "12p_idiot": { "zh-CN": "12人预女猎白", "en-US": "12P Idiot" },
-  custom: { "zh-CN": "自定义板子", "en-US": "Custom Board" },
+  "6p_joy": { "zh-CN": "6人欢乐屠城", "en-US": "6-Player Classic" },
+  "9p_standard": { "zh-CN": "9人标准预女猎", "en-US": "9-Player Standard" },
+  "12p_guard": { "zh-CN": "12人预女猎守", "en-US": "12-Player Guard" },
+  "12p_idiot": { "zh-CN": "12人预女猎白", "en-US": "12-Player Idiot" },
+  custom: { "zh-CN": "自定义板子", "en-US": "Custom" },
 };
 
 export function isWolfRole(role: WerewolfRole): boolean {

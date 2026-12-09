@@ -182,6 +182,9 @@ export class CascadedVoiceSession implements VoiceSession {
       }
       const after = audio.status();
       if (after.errorCode) throw nativeAudioFailure(after);
+      if (this.purpose === "conversation") {
+        this.options.onWakeCaptureReady?.();
+      }
     } catch (error) {
       const status = audio.status();
       this.failWithCause("audio.start", status.errorCode ? nativeAudioFailure(status) : error);
@@ -364,9 +367,17 @@ export class CascadedVoiceSession implements VoiceSession {
       case "gate_degraded":
         console.warn("Cascaded native gate degraded", { stage: event.stage || "gate.init", reason: event.reason });
         return;
+      case "mic_level":
+        if (this.purpose === "conversation" && !this.muted) {
+          this.options.onWakeAudioObserved?.({ rms: event.rms });
+        }
+        return;
       case "streaming_partial":
         this.asr.ingestPartialEvent(event);
         if (this.purpose === "conversation" && !this.muted) {
+          if (event.text.trim()) {
+            this.options.onWakeAudioObserved?.({ speechDetected: true });
+          }
           this.userTranscript = event.text.slice(-1024);
           this.publish({ userTranscript: this.userTranscript });
           this.bargeIn.onStreamingPartial(event.text);
@@ -375,6 +386,7 @@ export class CascadedVoiceSession implements VoiceSession {
         return;
       case "speech_start":
         if (this.purpose === "conversation" && !this.muted) {
+          this.options.onWakeAudioObserved?.({ speechDetected: true });
           this.preemptive.cancel();
           this.utteranceReceiver = this.options.transcriptReceiver?.() ?? null;
           this.pauseIdleTimer();
@@ -409,6 +421,7 @@ export class CascadedVoiceSession implements VoiceSession {
         this.activeTurn?.ledger.updateSystemProgress(event.utteranceId, event.charOffset, event.charLength);
         return;
       case "system_tts_done":
+        this.options.onSystemTtsDone?.(event.utteranceId);
         this.activeTurn?.ledger.markSystemDone(event.utteranceId, event.cancelled);
         this.tts.notifySystemTtsDone(event.utteranceId, event.cancelled);
         return;

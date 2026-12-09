@@ -1,6 +1,7 @@
 import type { MacAuditEntry, MobileTaskSummary } from "../generated/protocol.js";
 import { el, formatRelativeTime, statusMeta } from "./dom.ts";
 import { createIcon } from "./icons.ts";
+import { renderHostSelector } from "./pairing-modal.ts";
 import type { WorkbenchController, WorkbenchState } from "./sync.ts";
 import { makeBtn, makeCopyBtn, makeSegmented } from "./ui-helpers.ts";
 import {
@@ -179,6 +180,7 @@ function renderOnboardingView(state: WorkbenchState, ctrl: WorkbenchController):
       activePairing && countdown ? el("span", { class: "wb-pill wb-pill-accent wb-num", "data-pairing-countdown": String(activePairing.expiresAt) }, `剩余 ${countdown.text}`) : null,
     ),
     errorBlock,
+    renderHostSelector(state, ctrl),
     activePairing
       ? el(
           "div",
@@ -236,7 +238,16 @@ function renderLanesBox(state: WorkbenchState, ctrl: WorkbenchController): HTMLE
       "div",
       { class: "wb-lane-row" },
       el("span", { class: "wb-row" }, el("span", { class: `wb-dot ${schedId ? "is-accent is-live" : ""}` }), el("span", null, "自动化调度车道")),
-      el("span", { class: "wb-num wb-muted wb-truncate" }, schedId ? shortenId(schedId, 10, 4) : "空闲"),
+      makeBtn({
+        label: schedId
+          ? `运行中 · ${shortenId(schedId, 8, 4)}`
+          : ov?.schedules
+            ? `${ov.schedules.active} / ${ov.schedules.total} 规则启用`
+            : "查看自动化",
+        size: "sm",
+        variant: "ghost",
+        onClick: () => ctrl.setTab("schedules"),
+      }),
     ),
   );
 }
@@ -330,6 +341,14 @@ function renderConnectedOverview(state: WorkbenchState, ctrl: WorkbenchControlle
     ),
   );
 
+  const quickSched = el(
+    "button",
+    { type: "button", class: "wb-quick-btn" },
+    createIcon("clock", 16),
+    el("div", { style: "min-width:0;" }, el("div", { style: "font-weight:600;font-size:12.5px;" }, "自动化规则"), el("div", { class: "wb-muted wb-truncate", style: "font-size:11px;" }, ov?.schedules ? `${ov.schedules.active} 启用 / ${ov.schedules.total} 条规则` : "配置与运行记录")),
+  );
+  quickSched.addEventListener("click", () => ctrl.setTab("schedules"));
+
   const quickMem = el(
     "button",
     { type: "button", class: "wb-quick-btn" },
@@ -362,7 +381,7 @@ function renderConnectedOverview(state: WorkbenchState, ctrl: WorkbenchControlle
       renderLanesBox(state, ctrl),
     ),
     renderAuditSection(state, ctrl, false),
-    el("section", { class: "wb-stack", style: "gap:8px;" }, el("h2", { class: "wb-section-title" }, "快捷浏览"), el("div", { class: "wb-quick-grid" }, quickMem, quickWs)),
+    el("section", { class: "wb-stack", style: "gap:8px;" }, el("h2", { class: "wb-section-title" }, "快捷浏览"), el("div", { class: "wb-quick-grid" }, quickSched, quickMem, quickWs)),
   );
 
   return el("div", { class: "wb-stage-scroll", "data-scroll-key": "overview" }, strip, el("div", { class: "wb-cockpit" }, leftCol, rightCol));

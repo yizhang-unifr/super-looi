@@ -22,6 +22,7 @@ mod linux_shell;
 mod local_tts;
 mod login_browser;
 mod media_web_player;
+mod oauth_safari;
 mod schedule_native;
 mod url_opener;
 use app_update::AppUpdateHost;
@@ -68,6 +69,7 @@ fn native(registry: &mut Registry) {
         .class::<MiotLoginBrowser>()
         .class::<UrlOpener>()
         .class::<LocalTtsHost>()
+        .class::<oauth_safari::OAuthSafariBrowser>()
         .class::<camera::XiaomiCameraHost>()
         .class::<device_camera::DeviceCameraHost>()
         .class::<device_motion::DeviceMotionHost>()

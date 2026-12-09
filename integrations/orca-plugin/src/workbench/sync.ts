@@ -2,6 +2,7 @@ import type { FrameTheme, OrcaFrameApi } from "orca/frame";
 import type { MobileWorkspaceEntry } from "../generated/protocol.js";
 import type {} from "../panel-contract.js";
 import { downloadWorkspaceFile } from "./file-transfer.ts";
+import { ScheduleSyncActions } from "./sync-schedules.ts";
 import {
   SIDEBAR_TAB_STORAGE_KEY,
   TASKS_PAGE_LIMIT,
@@ -35,9 +36,16 @@ export class WorkbenchController {
   private downloadAbort: AbortController | null = null;
   private copiedTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
+  readonly schedules: ScheduleSyncActions;
 
   constructor(private readonly api: OrcaFrameApi, options?: { surface?: SurfaceMode; initialTab?: WorkbenchTabId }) {
     this.state = createInitialWorkbenchState(options);
+    this.schedules = new ScheduleSyncActions({
+      api: this.api,
+      getState: () => this.state,
+      patch: (p) => this.patch(p),
+      runWithLoading: (k, fn) => this.runWithError(k, fn),
+    });
   }
 
   getState(): WorkbenchState {
@@ -58,7 +66,10 @@ export class WorkbenchController {
     for (const listener of this.listeners) listener(this.state);
   }
 
-  private async runWithError<T>(loadingKey: "busy" | "tasksLoading" | "memoryLoading" | "workspaceLoading", fn: () => Promise<T>): Promise<T | undefined> {
+  private async runWithError<T>(
+    loadingKey: "busy" | "tasksLoading" | "schedulesLoading" | "memoryLoading" | "workspaceLoading",
+    fn: () => Promise<T>,
+  ): Promise<T | undefined> {
     this.patch({ [loadingKey]: true } as Partial<WorkbenchState>);
     try {
       return await fn();
@@ -113,6 +124,16 @@ export class WorkbenchController {
     );
 
     this.disposables.push(
+      this.api.plugin.on("mobile.schedules.changed", () => {
+        if (this.state.snapshot?.status !== "connected") return;
+        if (this.state.activeTab === "schedules" || this.state.schedulesSnapshot) {
+          void this.schedules.loadSnapshot();
+        }
+        if (this.state.activeTab === "overview") void this.loadOverview();
+      }),
+    );
+
+    this.disposables.push(
       this.api.plugin.on("workbench.navigate", (payload) => {
         if (this.state.surface === "workbench" && payload?.tab) {
           this.setTab(payload.tab);
@@ -142,8 +163,15 @@ export class WorkbenchController {
   }
 
   openPairingModal(): void { this.patch({ pairingModalOpen: true, unpairConfirming: false }); }
-  closePairingModal(): void { this.patch({ pairingModalOpen: false, unpairConfirming: false }); }
+  closePairingModal(): void { this.patch({ pairingModalOpen: false, unpairConfirming: false, customHostEditing: false }); }
   setUnpairConfirming(unpairConfirming: boolean): void { this.patch({ unpairConfirming }); }
+  setCustomHostEditing(customHostEditing: boolean, draft?: string): void {
+    this.patch({
+      customHostEditing,
+      ...(draft !== undefined ? { customHostDraft: draft } : {}),
+    });
+  }
+  setCustomHostDraft(customHostDraft: string): void { this.patch({ customHostDraft }); }
   setTaskFilter(taskFilter: TaskFilterId): void { this.patch({ taskFilter }); }
   setTaskSearchQuery(taskSearchQuery: string): void { this.patch({ taskSearchQuery }); }
   setAuditFilter(auditFilter: AuditFilterId): void { this.patch({ auditFilter }); }
@@ -170,6 +198,7 @@ export class WorkbenchController {
         !this.state.tasksPage ? this.loadTasksPage(0) : Promise.resolve(),
       ]);
     } else if (this.state.activeTab === "tasks" && !this.state.tasksPage) await this.loadTasksPage(this.state.tasksOffset);
+    else if (this.state.activeTab === "schedules" && !this.state.schedulesSnapshot) await this.schedules.loadSnapshot();
     else if (this.state.activeTab === "memory" && !this.state.memoryEntries["."]) await this.loadMemoryDir(".");
     else if (this.state.activeTab === "workspace" && !this.state.workspaceEntries["."]) await this.loadWorkspaceDir(".");
   }
@@ -191,6 +220,8 @@ export class WorkbenchController {
     } else if (this.state.activeTab === "tasks") {
       await this.loadTasksPage(this.state.tasksOffset);
       if (this.state.selectedTaskId) await this.selectTask(this.state.selectedTaskId, false);
+    } else if (this.state.activeTab === "schedules") {
+      await this.schedules.loadSnapshot();
     } else if (this.state.activeTab === "memory") {
       await this.loadMemoryDir(".");
       if (this.state.selectedMemoryPath) await this.openMemoryFile(this.state.selectedMemoryPath, false);
@@ -205,6 +236,14 @@ export class WorkbenchController {
     await this.runWithError("busy", async () => {
       const snapshot = await this.api.plugin.request("bridge.startPairing", {});
       this.patch({ snapshot });
+    });
+  }
+
+  async setAdvertisedHost(host: string | null): Promise<void> {
+    this.patch({ error: null });
+    await this.runWithError("busy", async () => {
+      const snapshot = await this.api.plugin.request("bridge.setAdvertisedHost", { host });
+      this.patch({ snapshot, customHostEditing: false, customHostDraft: "" });
     });
   }
 

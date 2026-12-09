@@ -71,6 +71,7 @@ fn main() {
         println!("cargo:rerun-if-changed=native/ios/SystemTts.m");
         println!("cargo:rerun-if-changed=native/ios/AppUpdateNative.m");
         println!("cargo:rerun-if-changed=native/ios/MediaWebPlayer.m");
+        println!("cargo:rerun-if-changed=native/ios/WakeAudioIos.m");
         cc::Build::new()
             .file("native/ios/CameraMedia.m")
             .file("native/ios/DeviceCamera.m")
@@ -93,6 +94,11 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("looi_system_tts");
+        cc::Build::new()
+            .file("native/ios/WakeAudioIos.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("looi_wake_audio");
         cc::Build::new()
             .file("native/ios/AppUpdateNative.m")
             .flag("-fobjc-arc")
