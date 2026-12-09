@@ -10,7 +10,7 @@
       "callIndex": 1,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.640Z",
-      "requestDigest": "0e5ad2f972c7490e",
+      "requestDigest": "bd9cc294f6c36a6a",
       "assistant": {
         "content": [
           {
@@ -39,7 +39,7 @@
       "callIndex": 2,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.645Z",
-      "requestDigest": "f27327f406ccb48d",
+      "requestDigest": "45dc312ef2bbcf00",
       "assistant": {
         "content": [
           {
@@ -142,7 +142,7 @@
       "callIndex": 1,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.573Z",
-      "requestDigest": "33989e6c8746aa70",
+      "requestDigest": "09c7453499948bc0",
       "assistant": {
         "content": [
           {
@@ -171,7 +171,7 @@
       "callIndex": 2,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.591Z",
-      "requestDigest": "f0de930b93aaef03",
+      "requestDigest": "79c64687d0b96c07",
       "assistant": {
         "content": [
           {
@@ -199,7 +199,7 @@
       "callIndex": 3,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.597Z",
-      "requestDigest": "3df16fde813f47f2",
+      "requestDigest": "f7ece650072cd1dc",
       "assistant": {
         "content": [
           {
@@ -223,7 +223,7 @@
       "callIndex": 1,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.379Z",
-      "requestDigest": "885780c84ea61c27",
+      "requestDigest": "88860691db08faa5",
       "assistant": {
         "content": [
           {
@@ -252,7 +252,7 @@
       "callIndex": 2,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.383Z",
-      "requestDigest": "ac99025a371855dc",
+      "requestDigest": "f8fb1852a73d3f4e",
       "assistant": {
         "content": [
           {
@@ -573,7 +573,7 @@
       "callIndex": 1,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.430Z",
-      "requestDigest": "e1b8363f011ca48d",
+      "requestDigest": "907a33dbd877e176",
       "assistant": {
         "content": [
           {
@@ -603,7 +603,7 @@
       "callIndex": 2,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.434Z",
-      "requestDigest": "851544b1e5d5273d",
+      "requestDigest": "063f8e4f2c8f6f0c",
       "assistant": {
         "content": [
           {
@@ -627,7 +627,7 @@
       "callIndex": 3,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.455Z",
-      "requestDigest": "28ccd7d163722b79",
+      "requestDigest": "83b9b6f24ef2427f",
       "assistant": {
         "content": [
           {
@@ -651,7 +651,7 @@
       "callIndex": 4,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.475Z",
-      "requestDigest": "6283096b618dff04",
+      "requestDigest": "270f53aa908cedbc",
       "assistant": {
         "content": [
           {
@@ -679,7 +679,7 @@
       "callIndex": 5,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.479Z",
-      "requestDigest": "fa019c6c412e7f62",
+      "requestDigest": "5f8cf29685999235",
       "assistant": {
         "content": [
           {
@@ -703,7 +703,7 @@
       "callIndex": 1,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.302Z",
-      "requestDigest": "ddfeb7b2b768e110",
+      "requestDigest": "a661b15bc3468b4a",
       "assistant": {
         "content": [
           {
@@ -731,7 +731,7 @@
       "callIndex": 2,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.318Z",
-      "requestDigest": "c4f9dc95561a98a3",
+      "requestDigest": "bc1a313222c508f6",
       "assistant": {
         "content": [
           {
@@ -885,7 +885,7 @@
       "callIndex": 1,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.344Z",
-      "requestDigest": "3a766a0afc5cf0d6",
+      "requestDigest": "2815ded536bfea4c",
       "assistant": {
         "content": [
           {
@@ -914,7 +914,7 @@
       "callIndex": 2,
       "model": "golden-replay-v1",
       "recordedAt": "2026-12-08T14:05:25.355Z",
-      "requestDigest": "76e57759198609f8",
+      "requestDigest": "4d99255f0b4fabd5",
       "assistant": {
         "content": [
           {
