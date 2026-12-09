@@ -815,13 +815,18 @@ export function createAppStore() {
       },
     );
   });
+  const isMediaPlaying = () => {
+    const media = mediaPlayback();
+    return Boolean(media && (media.status === "playing" || media.status === "buffering"));
+  };
   const canAutoStandby = () =>
     ready() &&
     lifecycle() === "active" &&
     (activeSpace() === "face" || activeSpace() === "voice") &&
     !homeLoggingIn() &&
     !oauthFlow().running &&
-    !isLocalTtsActive();
+    !isLocalTtsActive() &&
+    !isMediaPlaying();
   let homeLogin: MiotLoginFlow | undefined;
   const bodyConfiguration = signal<BodyConfiguration>({
     mode: "real_ble",
@@ -1390,6 +1395,14 @@ export function createAppStore() {
     if (space === "face" && state.purpose === "preview") {
       standbyArmed = false;
       voice.endSession();
+    } else if (isMediaPlaying()) {
+      // Keep AVAudioSession out of VoiceChat standby while background music plays
+      // so stereo volume stays consistent across Face and Settings, and waking via
+      // the Wake button naturally attenuates music via iOS VPIO without pausing it.
+      if (state.phase === "standby" || state.phase === "permission" || (state.phase === "idle" && standbyArmed)) {
+        standbyArmed = false;
+        voice.stopStandby();
+      }
     } else if (!isLocalTtsActive() && state.wakeEnabled && state.phase === "idle") {
       standbyArmed = true;
       void voice.enterStandby();
