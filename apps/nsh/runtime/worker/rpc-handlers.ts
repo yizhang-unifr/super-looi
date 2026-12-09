@@ -297,7 +297,7 @@ export async function dispatchWorkerRpc(
     case "home.setSourceEnabled":
       await runtime.home.setSourceEnabled(params.sourceId, Boolean(params.enabled), action());
       await server.pushHomeSnapshot(true);
-      return runtime.home.configuration();
+      return runtime.home.connection();
     case "home.setApplianceLayout":
       runtime.home.setApplianceLayout(params.deviceId, params.layout);
       await server.pushHomeSnapshot(false);
