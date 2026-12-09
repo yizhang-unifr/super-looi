@@ -264,7 +264,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       this.contextSlice = undefined;
       return;
     }
-    const summary = `YouTube Music is currently ${st.status}: "${st.currentTrack.title}" by ${st.currentTrack.artist} (volume ${st.volume}%, ${st.ducked ? "ducked for voice" : "normal"}, ${st.queue.length} queued). Use control_youtube_music to pause, resume, skip, stop, or adjust volume.`;
+    const summary = `YouTube Music is currently ${st.status}: "${st.currentTrack.title}" by ${st.currentTrack.artist} (volume ${st.volume}%, ${st.ducked ? "ducked for voice" : "normal"}, ${st.queue.length} queued). Use control_youtube_music to pause, resume, skip, stop, adjust volume, or exit voice listening. IMPORTANT: While music is playing, active voice listening lowers the music volume; whenever the user finishes talking or tells you to rest/standby/go back to music (e.g. "去歇着", "没事了", "继续听歌", "退下", "拜拜", "go back to music", "that's all"), ALWAYS call control_youtube_music with action="dismiss_voice" so voice exits cleanly and music returns to full volume.`;
     if (this.contextSlice) {
       this.contextSlice.updateSummary(summary);
     } else if (this.ctx.ai) {
@@ -506,6 +506,14 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       case "stop":
         await this.stopPlayback(false);
         return { ok: true };
+      case "dismiss_voice":
+        this.ctx.mediaWebPlayer?.requestVoiceStandby();
+        return {
+          ok: true,
+          dismissedVoice: true,
+          status: this.ctx.getState().status,
+          currentTrack: this.ctx.getState().currentTrack,
+        };
       case "set_volume": {
         const volume = await this.setVolume(command.volume);
         return { ok: true, volume };
@@ -552,6 +560,14 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       case "stop":
         await this.stopPlayback(false);
         return { ok: true, status: "idle" };
+      case "dismiss_voice":
+        this.ctx.mediaWebPlayer?.requestVoiceStandby();
+        return {
+          ok: true,
+          dismissedVoice: true,
+          status: this.ctx.getState().status,
+          currentTrack: this.ctx.getState().currentTrack,
+        };
       case "set_volume": {
         const vol = await this.setVolume(typeof params.volume === "number" ? params.volume : DEFAULT_VOLUME);
         return { ok: true, volume: vol, ducked: this.ctx.getState().ducked };
@@ -609,13 +625,22 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       {
         name: "control_youtube_music",
         description:
-          "Control the in-app background YouTube Music player: pause, resume, next, previous, stop, set_volume, or check status.",
+          "Control the in-app background YouTube Music player: pause, resume, next, previous, stop, set_volume, status, or dismiss_voice (exit active voice listening and restore full music volume when the user tells you to rest/go back to music).",
         parametersJsonSchema: {
           type: "object",
           properties: {
             action: {
               type: "string",
-              enum: ["pause", "resume", "next", "previous", "stop", "set_volume", "status"],
+              enum: [
+                "pause",
+                "resume",
+                "next",
+                "previous",
+                "stop",
+                "set_volume",
+                "status",
+                "dismiss_voice",
+              ],
               description: "Playback control action.",
             },
             volume: {
