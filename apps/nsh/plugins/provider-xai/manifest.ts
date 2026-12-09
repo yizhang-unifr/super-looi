@@ -4,8 +4,8 @@ export const PROVIDER_XAI_PLUGIN_ID = "provider-xai";
 
 export const providerXaiManifest: PluginManifest = {
   id: PROVIDER_XAI_PLUGIN_ID,
-  version: "1.0.0",
-  minHostApiVersion: 7,
+  version: "1.0.1",
+  minHostApiVersion: 9,
   category: "model_providers",
   icon: "sparkles",
   name: {

@@ -2973,6 +2973,7 @@ dependencies = [
  "chacha20",
  "dispatch2",
  "flate2",
+ "futures-util",
  "getrandom 0.4.3",
  "jni 0.21.1",
  "libc",
@@ -2982,6 +2983,7 @@ dependencies = [
  "nsh-core",
  "nsh-engine",
  "nsh-node-compat-rs",
+ "nsh-package",
  "nsh-platform-ios",
  "nsh-testing",
  "objc2",
@@ -2989,6 +2991,8 @@ dependencies = [
  "objc2-foundation",
  "objc2-ui-kit",
  "opus-decoder",
+ "quickjs-jit",
+ "quickjs-jit-stdlib",
  "rc4",
  "reqwest",
  "rolldown_devtools",
@@ -3194,6 +3198,7 @@ dependencies = [
 name = "nsh-node-compat-rs"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cap-fs-ext",
  "cap-std",
  "crc32fast",
@@ -3206,6 +3211,7 @@ dependencies = [
  "quickjs-jit-stdlib",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde_json",
  "tokio",

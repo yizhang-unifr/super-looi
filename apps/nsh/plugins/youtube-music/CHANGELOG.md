@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.1.1] - 2026-12-09
+
+- 适配双 VM 隔离运行时（Host API v9），采用双入口签名插件包格式（`runtime.mjs` 与 `ui.mjs` 分离加载），并将 `MediaWebPlayerHost` 直挂 Runtime VM #2。
+
 ## [1.1.0] - 2026-12-09
 
 - 播放音乐期间自动切换 LOOI 为闭眼小憩打瞌睡表情，唤醒时立即睁眼恢复倾听状态。

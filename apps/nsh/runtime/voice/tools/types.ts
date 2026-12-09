@@ -46,6 +46,7 @@ export interface VoiceToolHost {
   toolTraceContext?(callId: string): TraceContext | undefined;
   redactSecrets?(text: string): string;
   sessionId?: string;
+  signal?: AbortSignal;
   pluginTools?: readonly PluginVoiceTool[];
   evaluateToolCall?(call: {
     toolName: string;
