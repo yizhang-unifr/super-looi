@@ -3,9 +3,9 @@ import { compareSemVer } from "../plugins/semver.js";
 import type { AppReleaseInfo, GitHubReleaseRecord } from "./types.js";
 
 export const RELEASES_API_URL =
-  "https://api.github.com/repos/GrinZero/super-looi/releases";
+  "https://api.github.com/repos/yizhang-unifr/super-looi/releases";
 export const RELEASES_WEB_URL =
-  "https://github.com/GrinZero/super-looi/releases";
+  "https://github.com/yizhang-unifr/super-looi/releases";
 
 export const APP_RELEASE_TAG_RE =
   /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/;

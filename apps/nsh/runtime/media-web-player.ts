@@ -3,6 +3,7 @@ import type {
   EffectScope,
   MediaAudioFocus,
   MediaPlaybackPresence,
+  MediaPlayerControlAction,
   MediaWebPlayerEvent,
   PluginManifest,
   PluginMediaWebPlayerCapability,
@@ -106,6 +107,7 @@ export class MediaWebPlayerBroker {
   private readonly eventListeners = new Set<(event: MediaWebPlayerEvent) => void>();
   private readonly focusListeners = new Set<(focus: MediaAudioFocus) => void>();
   private readonly presenceListeners = new Set<(presence: MediaPlaybackPresence | null) => void>();
+  private readonly controlListeners = new Set<(action: MediaPlayerControlAction) => void>();
 
   attachNativePort(port: NativeMediaWebPlayerPort | null): void {
     if (this.closed) return;
@@ -192,6 +194,22 @@ export class MediaWebPlayerBroker {
     return () => {
       this.focusListeners.delete(listener);
     };
+  }
+
+  subscribeControlActions(listener: (action: MediaPlayerControlAction) => void): Dispose {
+    this.controlListeners.add(listener);
+    return () => {
+      this.controlListeners.delete(listener);
+    };
+  }
+
+  dispatchControlAction(action: MediaPlayerControlAction): void {
+    if (this.closed) return;
+    for (const listener of [...this.controlListeners]) {
+      try {
+        listener(action);
+      } catch {}
+    }
   }
 
   /** Manually drain native events (also invoked by the 100ms poll timer and tests). */
@@ -316,6 +334,7 @@ export class MediaWebPlayerBroker {
     this.eventListeners.clear();
     this.focusListeners.clear();
     this.presenceListeners.clear();
+    this.controlListeners.clear();
     this.port = null;
   }
 }
@@ -355,6 +374,12 @@ export function createMediaWebPlayerCapability(
       return dispose;
     },
     setPlaybackPresence: (presence) => broker.setPlaybackPresence(manifest.id, presence),
+    onControlAction: (listener, scope) => {
+      const dispose = broker.subscribeControlActions(listener);
+      const targetScope = scope ?? pluginScope;
+      targetScope.onDispose(dispose);
+      return dispose;
+    },
     requestVoiceStandby: () => broker.requestVoiceStandby(),
   };
 }

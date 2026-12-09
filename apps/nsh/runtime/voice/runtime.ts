@@ -1000,7 +1000,7 @@ export class VoiceRuntime {
       setExpression: this.options.setExpression,
       expressionResolver: this.options.expressionResolver,
       onUserSpeechStarted: this.options.onUserSpeechStarted,
-      idleSleepMs: this.options.idleSleepMs,
+      idleSleepMs: this.options.resolveIdleSleepMs?.() ?? this.options.idleSleepMs,
       pluginVoiceTools: this.options.pluginVoiceTools?.(),
       evaluateVoiceToolCall: this.options.evaluateVoiceToolCall,
       transcriptReceiver: () => this.pluginListening?.onTranscript,
@@ -1392,7 +1392,7 @@ export class VoiceRuntime {
     if (this.closed) return;
     if (this.state.phase === "listening" || this.state.phase === "connecting") {
       this.stop();
-      if (this.state.wakeEnabled) {
+      if (this.state.wakeEnabled && this.options.canAutoStandby?.() !== false) {
         void this.enterStandby();
       }
     }

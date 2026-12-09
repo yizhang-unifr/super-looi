@@ -171,7 +171,7 @@ test("youtube-music plugin plays tracks, requests voice standby, ducks on wake, 
     assert.ok(playTool, "play_youtube_music voice tool should be registered");
     assert.ok(controlTool, "control_youtube_music voice tool should be registered");
 
-    // 1. Play first track
+    // 1. Play first track (initial load embeds videoId directly in HTML and starts in "buffering")
     const playResult = (await playTool.execute(
       { query: "周杰伦 晴天" },
       { sessionId: "s1", signal: new AbortController().signal },
@@ -179,20 +179,34 @@ test("youtube-music plugin plays tracks, requests voice standby, ducks on wake, 
     assert.equal(playResult.ok, true);
     assert.equal(playResult.track?.videoId, "vid_qingtian");
     assert.equal(fake.htmlLoads.length, 1);
-    assert.ok(fake.evals.some((s) => s.includes("vid_qingtian") && s.includes("85")));
+    assert.ok(fake.htmlLoads[0]!.html.includes("vid_qingtian"));
     assert.equal(standbyRequests, 1);
-    assert.equal(presences.at(-1)?.status, "playing");
+    assert.equal(presences.at(-1)?.status, "buffering");
     assert.equal(presences.at(-1)?.title, "晴天");
 
-    // 2. Wake LOOI -> audioFocus becomes "ducked" -> music volume lowers to 15
+    // Simulate IFrame reporting playing (stateCode 1)
+    fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 1 } });
+    broker.pumpEvents();
+    assert.equal(presences.at(-1)?.status, "playing");
+
+    // 2. Wake LOOI -> audioFocus becomes "ducked" -> lowers volume without pausing playback
     broker.setAudioFocus("ducked");
     assert.ok(fake.evals.at(-1)?.includes("setVolume(15)"));
     assert.equal(presences.at(-1)?.ducked, true);
 
-    // 3. Return to standby -> audioFocus becomes "full" -> music restores to 85
+    // 3. Return to idle/standby -> audioFocus becomes "full" -> restores target volume 85
     broker.setAudioFocus("full");
     assert.ok(fake.evals.at(-1)?.includes("setVolume(85)"));
     assert.equal(presences.at(-1)?.ducked, false);
+
+    // 3.5. User tells LOOI to rest ("去歇着") -> dismiss_voice triggers voice standby handoff
+    const dismissRes = (await controlTool.execute(
+      { action: "dismiss_voice" },
+      { sessionId: "s1", signal: new AbortController().signal },
+    )) as { ok: boolean; dismissedVoice?: boolean };
+    assert.equal(dismissRes.ok, true);
+    assert.equal(dismissRes.dismissedVoice, true);
+    assert.equal(standbyRequests, 2);
 
     // 4. Enqueue second track (should NOT interrupt current playback or request standby)
     const enqueueResult = (await playTool.execute(
@@ -202,7 +216,7 @@ test("youtube-music plugin plays tracks, requests voice standby, ducks on wake, 
     assert.equal(enqueueResult.ok, true);
     assert.equal(enqueueResult.action, "enqueued");
     assert.equal(enqueueResult.queueLength, 1);
-    assert.equal(standbyRequests, 1);
+    assert.equal(standbyRequests, 2);
 
     // 5. Simulate IFrame "ended" event (stateCode 0) -> auto-advances to 七里香
     fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 0 } });
@@ -265,10 +279,81 @@ test("youtube-music plugin falls back to alternate search candidate on embed-res
     assert.equal(broker.playbackPresence()?.title, "Restricted Track");
 
     // IFrame reports error 150 (embed disabled) -> auto-switches to alternate candidate
+    // and does NOT keep the unplayable track in playlist
     fake.pushEvent({ kind: "message", payload: { type: "player_error", errorCode: 150 } });
     broker.pumpEvents();
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(broker.playbackPresence()?.title, "Playable Track");
+    fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 1 } });
+    broker.pumpEvents();
+    assert.deepEqual(
+      broker.playbackPresence()?.playlist?.map((t) => t.id),
+      ["vid_playable"],
+    );
+  } finally {
+    await host.close();
+    broker.close();
+    db.close();
+  }
+});
+
+test("youtube-music plugin supports repeat_one, repeat_all, shuffle, shuffle_repeat, and stage control actions", async () => {
+  const db = new DatabaseSync(":memory:");
+  const broker = new MediaWebPlayerBroker();
+  const fake = createFakeMediaPort();
+  broker.attachNativePort(fake.port);
+
+  const fakeFetch: YouTubeFetchLike = async (_url, init) => {
+    const body = JSON.parse(init?.body ?? "{}") as { query?: string };
+    const q = body.query ?? "";
+    const id = q.includes("A") ? "vidA" : "vidB";
+    return {
+      ok: true,
+      status: 200,
+      json: async () =>
+        makeFakeSearchPayload([{ id, title: `Track ${id}`, artist: "Artist" }]),
+    };
+  };
+
+  const host = new PluginHost(
+    db,
+    [youtubeMusicDefinition({ fetchImpl: fakeFetch })],
+    {
+      createMediaWebPlayerCapability: (manifest, scope) =>
+        createMediaWebPlayerCapability(manifest, scope, broker),
+    },
+  );
+
+  try {
+    await host.setEnabled(YOUTUBE_MUSIC_PLUGIN_ID, true);
+    await host.sendCommand(YOUTUBE_MUSIC_PLUGIN_ID, { type: "play_query", query: "A" });
+    fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 1 } });
+    broker.pumpEvents();
+    await host.sendCommand(YOUTUBE_MUSIC_PLUGIN_ID, { type: "play_query", query: "B", enqueue: true });
+    assert.equal(broker.playbackPresence()?.playlist?.length, 2);
+    assert.equal(broker.playbackPresence()?.playMode, "repeat_all");
+
+    // Stage cycle_play_mode -> repeat_one
+    broker.dispatchControlAction({ type: "cycle_play_mode" });
+    assert.equal(broker.playbackPresence()?.playMode, "repeat_one");
+
+    // Natural end in repeat_one replays Track vidA
+    fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 0 } });
+    broker.pumpEvents();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(broker.playbackPresence()?.currentTrackId, "vidA");
+
+    // Stage next -> moves to vidB
+    broker.dispatchControlAction({ type: "next" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(broker.playbackPresence()?.currentTrackId, "vidB");
+
+    // Stage set_play_mode -> shuffle_repeat & play_track_id -> vidA
+    broker.dispatchControlAction({ type: "set_play_mode", mode: "shuffle_repeat" });
+    assert.equal(broker.playbackPresence()?.playMode, "shuffle_repeat");
+    broker.dispatchControlAction({ type: "play_track_id", trackId: "vidA" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(broker.playbackPresence()?.currentTrackId, "vidA");
   } finally {
     await host.close();
     broker.close();

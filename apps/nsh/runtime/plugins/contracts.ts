@@ -352,12 +352,37 @@ export interface PluginMotionCapability {
   ): Promise<{ readonly sessionId: string; close(): void }>;
 }
 
+export type MediaPlayMode =
+  | "repeat_all"
+  | "repeat_one"
+  | "shuffle"
+  | "shuffle_repeat";
+
+export interface MediaPlaylistTrack {
+  readonly id: string;
+  readonly title: string;
+  readonly artist?: string;
+  readonly durationText?: string;
+}
+
+export type MediaPlayerControlAction =
+  | { readonly type: "toggle_play_pause" }
+  | { readonly type: "next" }
+  | { readonly type: "previous" }
+  | { readonly type: "cycle_play_mode" }
+  | { readonly type: "set_play_mode"; readonly mode: MediaPlayMode }
+  | { readonly type: "play_track_id"; readonly trackId: string }
+  | { readonly type: "stop" };
+
 export interface MediaPlaybackPresence {
   readonly status: "playing" | "paused" | "buffering";
   readonly title: string;
   readonly artist?: string;
   readonly ducked?: boolean;
   readonly sourceLabel?: string;
+  readonly playMode?: MediaPlayMode;
+  readonly currentTrackId?: string;
+  readonly playlist?: readonly MediaPlaylistTrack[];
 }
 
 export type MediaAudioFocus = "full" | "ducked";
@@ -380,6 +405,10 @@ export interface PluginMediaWebPlayerCapability {
   audioFocus(): MediaAudioFocus;
   onAudioFocusChange(listener: (focus: MediaAudioFocus) => void, scope?: EffectScope): Dispose;
   setPlaybackPresence(presence: MediaPlaybackPresence | null): void;
+  onControlAction?(
+    listener: (action: MediaPlayerControlAction) => void,
+    scope?: EffectScope,
+  ): Dispose;
   requestVoiceStandby(): void;
 }
 

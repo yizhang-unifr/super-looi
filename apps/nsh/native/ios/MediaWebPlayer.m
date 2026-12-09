@@ -1,4 +1,3 @@
-#import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
@@ -168,19 +167,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
     return vc;
 }
 
-- (void)ensurePlaybackAudioSessionIfIdle {
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    // Never override an active PlayAndRecord session (voice / KWS standby).
-    if ([session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
-        return;
-    }
-    NSError *error = nil;
-    [session setCategory:AVAudioSessionCategoryPlayback
-             withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                   error:&error];
-    [session setActive:YES error:&error];
-}
-
 - (void)ensurePlayerWebViewOnMainThread {
     UIWindow *window = [self activeKeyWindow];
     if (!self.playerWebView) {
@@ -189,6 +175,9 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
         config.allowsInlineMediaPlayback = YES;
         config.allowsPictureInPictureMediaPlayback = NO;
         config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+        if (@available(iOS 14.0, *)) {
+            config.defaultWebpagePreferences.allowsContentJavaScript = YES;
+        }
 
         WKUserContentController *ucc = [[WKUserContentController alloc] init];
         LooiWeakScriptMessageHandler *weakHandler =
@@ -196,9 +185,12 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
         [ucc addScriptMessageHandler:weakHandler name:kLooiMediaHandlerName];
         config.userContentController = ucc;
 
-        WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 1, 1)
+        // YouTube IFrame Player requires >= 200x200 viewport and non-hidden opacity.
+        // Placing at index 0 behind rootViewController.view keeps it invisible to users
+        // while remaining fully active in WebKit's media pipeline.
+        WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, 320, 200)
                                                 configuration:config];
-        webView.alpha = 0.01;
+        webView.alpha = 1.0;
         webView.opaque = NO;
         webView.backgroundColor = [UIColor clearColor];
         webView.userInteractionEnabled = NO;
@@ -209,14 +201,13 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 
     if (window && self.playerWebView.superview != window) {
         [self.playerWebView removeFromSuperview];
-        self.playerWebView.frame = CGRectMake(0, 0, 1, 1);
+        self.playerWebView.frame = CGRectMake(0, 0, 320, 200);
         [window insertSubview:self.playerWebView atIndex:0];
     }
 }
 
 - (void)loadHtml:(NSString *)html baseUrl:(NSString *)baseUrlString {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self ensurePlaybackAudioSessionIfIdle];
         [self ensurePlayerWebViewOnMainThread];
         NSURL *baseURL = baseUrlString.length > 0 ? [NSURL URLWithString:baseUrlString] : nil;
         [self.playerWebView loadHTMLString:html baseURL:baseURL];
