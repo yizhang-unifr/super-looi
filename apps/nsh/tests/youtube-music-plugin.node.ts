@@ -289,3 +289,65 @@ test("youtube-music plugin falls back to alternate search candidate on embed-res
     db.close();
   }
 });
+
+test("youtube-music plugin supports repeat_one, repeat_all, shuffle, shuffle_repeat, and stage control actions", async () => {
+  const db = new DatabaseSync(":memory:");
+  const broker = new MediaWebPlayerBroker();
+  const fake = createFakeMediaPort();
+  broker.attachNativePort(fake.port);
+
+  const fakeFetch: YouTubeFetchLike = async (_url, init) => {
+    const body = JSON.parse(init?.body ?? "{}") as { query?: string };
+    const q = body.query ?? "";
+    const id = q.includes("A") ? "vidA" : "vidB";
+    return {
+      ok: true,
+      status: 200,
+      json: async () =>
+        makeFakeSearchPayload([{ id, title: `Track ${id}`, artist: "Artist" }]),
+    };
+  };
+
+  const host = new PluginHost(
+    db,
+    [youtubeMusicDefinition({ fetchImpl: fakeFetch })],
+    {
+      createMediaWebPlayerCapability: (manifest, scope) =>
+        createMediaWebPlayerCapability(manifest, scope, broker),
+    },
+  );
+
+  try {
+    await host.setEnabled(YOUTUBE_MUSIC_PLUGIN_ID, true);
+    await host.sendCommand(YOUTUBE_MUSIC_PLUGIN_ID, { type: "play_query", query: "A" });
+    await host.sendCommand(YOUTUBE_MUSIC_PLUGIN_ID, { type: "play_query", query: "B", enqueue: true });
+    assert.equal(broker.playbackPresence()?.playlist?.length, 2);
+    assert.equal(broker.playbackPresence()?.playMode, "repeat_all");
+
+    // Stage cycle_play_mode -> repeat_one
+    broker.dispatchControlAction({ type: "cycle_play_mode" });
+    assert.equal(broker.playbackPresence()?.playMode, "repeat_one");
+
+    // Natural end in repeat_one replays Track vidA
+    fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 0 } });
+    broker.pumpEvents();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(broker.playbackPresence()?.currentTrackId, "vidA");
+
+    // Stage next -> moves to vidB
+    broker.dispatchControlAction({ type: "next" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(broker.playbackPresence()?.currentTrackId, "vidB");
+
+    // Stage set_play_mode -> shuffle_repeat & play_track_id -> vidA
+    broker.dispatchControlAction({ type: "set_play_mode", mode: "shuffle_repeat" });
+    assert.equal(broker.playbackPresence()?.playMode, "shuffle_repeat");
+    broker.dispatchControlAction({ type: "play_track_id", trackId: "vidA" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(broker.playbackPresence()?.currentTrackId, "vidA");
+  } finally {
+    await host.close();
+    broker.close();
+    db.close();
+  }
+});

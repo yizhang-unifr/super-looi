@@ -150,6 +150,7 @@ function App() {
           voiceAudioLevel={store.voiceAudioLevel()}
           voiceProviderLabel={store.voiceProviderLabel()}
           mediaPlayback={store.mediaPlayback()}
+          onMediaControl={(action) => store.dispatchMediaControl(action)}
           wakeGuideDismissed={store.wakeGuideDismissed()}
           responseText={responseText()}
           composeOpen={compose()}

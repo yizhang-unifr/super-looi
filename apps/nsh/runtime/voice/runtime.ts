@@ -1349,6 +1349,9 @@ export class VoiceRuntime {
     const shouldRePrewarm =
       this.prewarmActive && !this.closed && !preserveError && !standbyError;
     if (canResumeWake) {
+      if (this.options.audio.status().captureMode !== "kws") {
+        this.options.audio.stop();
+      }
       this.publish({
         phase: preserveError ? "error" : "idle",
         muted: false,

@@ -14,7 +14,7 @@ import { clearDynamicFaceRecipe, registerDynamicFaceRecipe } from "./ui/face-rec
 import { decisionProviders } from "./runtime/decision-catalog";
 import { redactSecret } from "./runtime/openai-setup";
 import type { PluginViewContext } from "./ui/plugins/ui-contracts";
-import type { MediaPlaybackPresence } from "./runtime/plugins/contracts";
+import type { MediaPlaybackPresence, MediaPlayerControlAction } from "./runtime/plugins/contracts";
 import {
   Clipboard,
   cleanup,
@@ -2248,6 +2248,9 @@ export function createAppStore() {
     activeStage: () => activeStage(),
     resumableStage: () => resumableStage(),
     mediaPlayback: () => mediaPlayback(),
+    dispatchMediaControl(control: MediaPlayerControlAction) {
+      runtime?.plugins.dispatchMediaControl(control);
+    },
     registerStageBackInterceptor(fn: (() => boolean) | null) {
       stageBackInterceptor = fn;
     },

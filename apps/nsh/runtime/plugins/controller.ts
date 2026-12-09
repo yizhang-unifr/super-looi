@@ -45,6 +45,7 @@ import type {
   EffectScope,
   MediaAudioFocus,
   MediaPlaybackPresence,
+  MediaPlayerControlAction,
   PluginBackgroundTaskOptions,
   PluginBackgroundTaskResult,
   PluginDefinition,
@@ -426,6 +427,10 @@ export class PluginController {
 
   onMediaPlaybackPresenceChange(listener: (presence: MediaPlaybackPresence | null) => void) {
     return this.mediaWebPlayerBroker.onPlaybackPresenceChange(listener);
+  }
+
+  dispatchMediaControl(action: MediaPlayerControlAction) {
+    this.mediaWebPlayerBroker.dispatchControlAction(action);
   }
 
   pumpMediaWebPlayerEvents() {

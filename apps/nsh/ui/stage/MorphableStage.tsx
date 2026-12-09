@@ -19,7 +19,11 @@ import {
 import { Button, Input, Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { t } from "../../i18n";
 import type { TierModelBinding, VoiceState } from "../../generated/looi-runtime.js";
-import type { MediaPlaybackPresence } from "../../runtime/plugins/contracts";
+import type {
+  MediaPlaybackPresence,
+  MediaPlayerControlAction,
+} from "../../runtime/plugins/contracts";
+import { StageMediaBar, StagePlaylistSheet } from "./StageMediaControls";
 import type { SelectableTierModelOption } from "../../store-models";
 import type {
   FaceStagePosture,
@@ -68,6 +72,7 @@ export interface MorphableStageProps {
   readonly voiceAudioLevel: number;
   readonly voiceProviderLabel: string;
   readonly mediaPlayback?: MediaPlaybackPresence | null;
+  readonly onMediaControl?: (action: MediaPlayerControlAction) => void;
   readonly wakeGuideDismissed: boolean;
   readonly responseText: string;
   readonly composeOpen: boolean;
@@ -457,13 +462,27 @@ export function MorphableStage(props: MorphableStageProps) {
 
   const voiceActive = () =>
     ["connecting", "listening", "speaking"].includes(props.voiceState.phase);
+  const playlistOpen = signal(false);
+
+  const showStageMediaBar = () => {
+    if (!props.mediaPlayback || !props.onMediaControl || props.composeOpen) return false;
+    if (["listening", "speaking"].includes(props.voiceState.phase) && props.voiceState.transcript) {
+      return false;
+    }
+    const stage = props.activeStage;
+    if (stage && stage.presentation.active) {
+      if (stage.presentation.hideDefaultDock) return false;
+      if (effectiveDrawerDetent() !== "closed") return false;
+    }
+    return true;
+  };
 
   const showMediaDozingOverlay = () => {
     const media = props.mediaPlayback;
     if (!media || (media.status !== "playing" && media.status !== "buffering")) {
       return false;
     }
-    if (voiceActive() || props.composeOpen) return false;
+    if (voiceActive() || props.composeOpen || playlistOpen()) return false;
     if (props.activeStage && props.activeStage.presentation.active) return false;
     return true;
   };
@@ -923,59 +942,62 @@ export function MorphableStage(props: MorphableStageProps) {
         }}
       </Each>
 
-      {/* Layer 35: Full-screen tap-to-wake overlay + dozing .zZ + hand-held sign while music plays */}
-      <If when={showMediaDozingOverlay()}>
-        <View
-          class="absolute inset-0"
-          style={{ zIndex: 35, pointerEvents: "box-none" }}
+      {/* Layer 35: Persistent tap-to-wake zone (kept ABOVE bottom media bar) + dozing .zZ + hand-held sign */}
+      <View
+        class="absolute left-0 right-0 top-0"
+        style={{
+          bottom: effectiveInsets().bottom + 82,
+          zIndex: 35,
+          display: showMediaDozingOverlay() ? "flex" : "none",
+          pointerEvents: showMediaDozingOverlay() ? "box-none" : "none",
+        }}
+      >
+        <Button
+          testID="media-tap-wake-overlay"
+          accessibilityLabel={t("mediaTapToWakeSign")}
+          disabled={!props.ready || !showMediaDozingOverlay()}
+          onPress={props.onToggleVoice}
+          class="absolute inset-0 bg-transparent"
         >
-          <Button
-            testID="media-tap-wake-overlay"
-            accessibilityLabel={t("mediaTapToWakeSign")}
-            disabled={!props.ready}
-            onPress={props.onToggleVoice}
-            class="absolute inset-0 bg-transparent"
-          >
-            <View class="flex-1" />
-          </Button>
+          <View class="flex-1" />
+        </Button>
 
-          {/* Floating .zZ cue above right of LOOI's dozing eyes */}
-          <View
-            testID="media-dozing-zzz"
-            class="absolute flex-row items-end gap-0.5"
-            style={{
-              right: Math.max(effectiveInsets().right + 72, Math.round(windowSize().width * 0.2)),
-              top: Math.max(effectiveInsets().top + 54, Math.round(windowSize().height * 0.2)),
-              transform: [{ translateY: zzzFloatY }],
-              pointerEvents: "none",
-            }}
-          >
-            <Text class="text-stage-muted text-sm font-bold">.</Text>
-            <Text class="text-stage-pill-fg text-lg font-bold">z</Text>
-            <Text class="text-eye-core text-2xl font-bold">Z</Text>
-          </View>
-
-          {/* Hand-held mini placard sign beside LOOI's dozing face */}
-          <View
-            testID="media-dozing-sign"
-            class="absolute items-center"
-            style={{
-              right: Math.max(effectiveInsets().right + 28, Math.round(windowSize().width * 0.06)),
-              bottom: effectiveInsets().bottom + 78,
-              pointerEvents: "none",
-            }}
-          >
-            <View class="rounded-2xl border border-stage-pill-border bg-elevated-glass px-4 py-2.5 flex-row items-center gap-2">
-              <View class="w-2 h-2 rounded-full bg-eye-core shrink-0" />
-              <Text class="text-stage-pill-fg text-sm font-semibold">
-                {t("mediaTapToWakeSign")}
-              </Text>
-            </View>
-            {/* Little vertical placard handle/post */}
-            <View class="w-1.5 h-5 rounded-b-full bg-stage-pill-border" />
-          </View>
+        {/* Floating .zZ cue above right of LOOI's dozing eyes */}
+        <View
+          testID="media-dozing-zzz"
+          class="absolute flex-row items-end gap-0.5"
+          style={{
+            right: Math.max(effectiveInsets().right + 72, Math.round(windowSize().width * 0.2)),
+            top: Math.max(effectiveInsets().top + 54, Math.round(windowSize().height * 0.2)),
+            transform: [{ translateY: zzzFloatY }],
+            pointerEvents: "none",
+          }}
+        >
+          <Text class="text-stage-muted text-sm font-bold">.</Text>
+          <Text class="text-stage-pill-fg text-lg font-bold">z</Text>
+          <Text class="text-eye-core text-2xl font-bold">Z</Text>
         </View>
-      </If>
+
+        {/* Hand-held mini placard sign beside LOOI's dozing face */}
+        <View
+          testID="media-dozing-sign"
+          class="absolute items-center"
+          style={{
+            right: Math.max(effectiveInsets().right + 28, Math.round(windowSize().width * 0.06)),
+            bottom: 8,
+            pointerEvents: "none",
+          }}
+        >
+          <View class="rounded-2xl border border-stage-pill-border bg-elevated-glass px-4 py-2.5 flex-row items-center gap-2">
+            <View class="w-2 h-2 rounded-full bg-eye-core shrink-0" />
+            <Text class="text-stage-pill-fg text-sm font-semibold">
+              {t("mediaTapToWakeSign")}
+            </Text>
+          </View>
+          {/* Little vertical placard handle/post */}
+          <View class="w-1.5 h-5 rounded-b-full bg-stage-pill-border" />
+        </View>
+      </View>
 
       {/* Layer 40: Unblockable Host Safety Top Bar & Bottom Ambient/Compose Dock */}
       <View
@@ -1192,24 +1214,35 @@ export function MorphableStage(props: MorphableStageProps) {
           }}
         >
           <If
-            when={showResponsePreview()}
+            when={showStageMediaBar()}
             else={
-              <If when={showWakeGuide()}>
+              <If
+                when={showResponsePreview()}
+                else={
+                  <If when={showWakeGuide()}>
+                    <View style={{ pointerEvents: "auto" }}>
+                      <WakeGuideBar
+                        active={props.voiceState.phase === "standby"}
+                        onPress={props.onToggleVoice}
+                      />
+                    </View>
+                  </If>
+                }
+              >
                 <View style={{ pointerEvents: "auto" }}>
-                  <WakeGuideBar
-                    active={props.voiceState.phase === "standby"}
-                    onPress={props.onToggleVoice}
+                  <ResponsePreview
+                    text={props.responseText}
+                    onOpen={props.onOpenResponse}
                   />
                 </View>
               </If>
             }
           >
-            <View style={{ pointerEvents: "auto" }}>
-              <ResponsePreview
-                text={props.responseText}
-                onOpen={props.onOpenResponse}
-              />
-            </View>
+            <StageMediaBar
+              media={props.mediaPlayback!}
+              onControl={(action) => props.onMediaControl?.(action)}
+              onOpenPlaylist={() => playlistOpen.set(true)}
+            />
           </If>
 
           <If when={props.composeOpen}>
@@ -1292,6 +1325,14 @@ export function MorphableStage(props: MorphableStageProps) {
           </If>
         </View>
       </View>
+
+      {/* Layer 50: Glass Playlist & Play-Mode Sheet */}
+      <StagePlaylistSheet
+        open={playlistOpen()}
+        media={props.mediaPlayback ?? null}
+        onControl={(action) => props.onMediaControl?.(action)}
+        onClose={() => playlistOpen.set(false)}
+      />
     </View>
   );
 }

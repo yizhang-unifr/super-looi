@@ -536,6 +536,7 @@ export interface NativePluginController {
  setMediaVoiceStandbyHandler(handler?:()=>void):void;
  mediaPlaybackPresence():import("../runtime/plugins/contracts.js").MediaPlaybackPresence|null;
  onMediaPlaybackPresenceChange(listener:(presence:import("../runtime/plugins/contracts.js").MediaPlaybackPresence|null)=>void):()=>void;
+ dispatchMediaControl(action:import("../runtime/plugins/contracts.js").MediaPlayerControlAction):void;
  setAiBridge(bridge:{speak?:(options:{pluginId:string;spokenText:string;contextNote?:string;delivery:"when_idle"|"interrupt";capturePolicy?:"inherit"|"duplex"|"muted_broadcast";verbatim?:boolean;respectQuietHours?:boolean;holdAliveMs?:number;closeToStandbyOnComplete?:boolean;signal?:AbortSignal})=>Promise<{readonly completed:boolean;readonly interruptedReason?:string}>;prepareBroadcast?:(pluginId:string,options?:{readonly holdAliveMs?:number})=>Promise<boolean|void>;releaseBroadcast?:(pluginId:string)=>void;listenUntil?:(deadlineMs:number,signal:AbortSignal,onTranscript?:(text:string)=>boolean,pluginId?:string)=>Promise<void>;isQuietHoursNow?:()=>boolean;runBackgroundTask?:(options:{pluginId:string;prompt:string})=>Promise<{readonly taskId?:string;readonly sessionId?:string;readonly answer:string}>;onVoiceContextUpdated?:(summaryPrompt:string)=>void;onVoiceToolsUpdated?:()=>void}):void;
  ambientVoiceContext():string;
  voiceTools():readonly PluginVoiceTool[];
