@@ -30,7 +30,8 @@ fn seed_app_update_sqlite(data_dir: &Path, app_id: &str) -> Result<(), String> {
         "releaseNotes": "• 新增应用内自更新\n• 修复插件批量升级体验",
         "htmlUrl": "https://github.com/GrinZero/super-looi/releases/tag/v0.3.0",
         "androidApkUrl": "https://example.com/Super-LOOI-android-arm64.apk",
-        "androidApkSize": 48_200_000
+        "androidApkSize": 48_200_000,
+        "iosIpaUrl": "https://example.com/Super-LOOI-ios-unsigned.ipa"
     });
     let empty_catalog = json!({
         "entries": [],

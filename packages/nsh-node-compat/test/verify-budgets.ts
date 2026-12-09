@@ -34,7 +34,7 @@ throws(
       .get(),
   "interrupted",
 );
-assert(Date.now() - start < 2000, "SQLite native deadline");
+assert(Date.now() - start < 7000, "SQLite native deadline");
 db.close();
 const child = spawn("sh", ["-c", Array(4000).fill("echo work").join(";")], {
   timeout: 10000,

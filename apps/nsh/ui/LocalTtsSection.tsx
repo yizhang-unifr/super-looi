@@ -7,7 +7,7 @@ import {
   localTtsVoicesForLanguage,
   type LocalTtsLanguageCode,
   type LocalTtsPackId,
-} from "../generated/looi-runtime.js";
+} from "../generated/looi-ui-shared.js";
 import { t } from "../i18n";
 import type { createAppStore } from "../store";
 import { ActionButton, SelectField } from "./Controls";

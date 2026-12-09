@@ -2069,13 +2069,15 @@ export function createAppStore() {
       const snap = await runtime.updates.checkForUpdate({ manual: true });
       if (alive) appUpdate.set(snap);
     },
-    skipAppUpdate(version: string) {
+    async skipAppUpdate(version: string) {
       if (!runtime) return;
-      appUpdate.set(runtime.updates.skipVersion(version));
+      const snap = await Promise.resolve(runtime.updates.skipVersion(version));
+      if (alive && snap) appUpdate.set(snap);
     },
-    unskipAppUpdate() {
+    async unskipAppUpdate() {
       if (!runtime) return;
-      appUpdate.set(runtime.updates.unskipVersion());
+      const snap = await Promise.resolve(runtime.updates.unskipVersion());
+      if (alive && snap) appUpdate.set(snap);
     },
     async downloadAndInstallAppUpdate() {
       if (!runtime) return;

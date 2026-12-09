@@ -205,6 +205,7 @@ export async function buildRuntime(options: { release?: boolean; developmentHost
     export {parseCron, previewCronOccurrences, isWithinQuietHours} from "../../packages/looi-runtime/src/schedule/cron.ts";
     export {allowedWorkItemStates} from "../../packages/looi-runtime/src/work-items/state-machine.ts";
     export {MiotLoginFlow} from "./runtime/miot-login.ts";
+    export {LOCAL_TTS_LANGUAGES, LOCAL_TTS_PACKS, LOCAL_TTS_VOICES, LOCAL_TTS_SAMPLE_RATE, localTtsVoicesForLanguage, localTtsVoiceById, localTtsPackById, localTtsPreviewSample} from "./runtime/local-tts.ts";
     export {RuntimeClient, connectRuntimeClient} from "./runtime/client/runtime-client.ts";
     export {createRemoteRuntimeBridge} from "./runtime/client/remote-runtime-adapter.ts";
   `,
