@@ -61,6 +61,7 @@ export interface YouTubeMusicRuntimeOptions {
 
 class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   private playerLoaded = false;
+  private pausedByVoiceDucking = false;
   private contextSlice?: PluginContextSlice;
   private fallbackCandidates: YouTubeTrack[] = [];
   private triedVideoIds = new Set<string>();
@@ -129,8 +130,25 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
     this.ctx.setState((s) => ({ ...s, ducked }));
     const nextState = this.ctx.getState();
     if (this.playerLoaded && nextState.currentTrack) {
-      const vol = this.effectiveVolume(nextState);
-      void this.evalPlayer(`window.__looiYt && window.__looiYt.setVolume(${vol});`).catch(() => {});
+      if (ducked) {
+        // On iOS WKWebView, HTMLMediaElement.volume is read-only and touching AVAudioSession
+        // mid-session stalls AVAudioEngine. Pause the IFrame cleanly on wake so voice ASR/TTS
+        // has zero music bleed, then auto-resume right where it left off on standby.
+        if (nextState.status === "playing" || nextState.status === "loading") {
+          this.pausedByVoiceDucking = true;
+          void this.evalPlayer("window.__looiYt && window.__looiYt.pause();").catch(() => {});
+        }
+      } else {
+        const vol = this.effectiveVolume(nextState);
+        if (this.pausedByVoiceDucking) {
+          this.pausedByVoiceDucking = false;
+          void this.evalPlayer(
+            `window.__looiYt && window.__looiYt.setVolume(${vol}); window.__looiYt && window.__looiYt.resume();`,
+          ).catch(() => {});
+        } else {
+          void this.evalPlayer(`window.__looiYt && window.__looiYt.setVolume(${vol});`).catch(() => {});
+        }
+      }
     }
     this.syncPresence();
   }
@@ -184,12 +202,14 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
         this.syncPresence();
         this.syncAmbientContext();
       } else if (stateCode === 2) {
-        this.ctx.setState((prev) => ({
-          ...prev,
-          status: prev.currentTrack ? "paused" : "idle",
-        }));
-        this.syncPresence();
-        this.syncAmbientContext();
+        if (!this.pausedByVoiceDucking) {
+          this.ctx.setState((prev) => ({
+            ...prev,
+            status: prev.currentTrack ? "paused" : "idle",
+          }));
+          this.syncPresence();
+          this.syncAmbientContext();
+        }
       } else if (stateCode === 3) {
         this.ctx.setState((prev) => ({
           ...prev,
@@ -380,6 +400,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   }
 
   async pausePlayback(): Promise<void> {
+    this.pausedByVoiceDucking = false;
     if (this.playerLoaded) {
       await this.evalPlayer("window.__looiYt && window.__looiYt.pause();");
     }
@@ -436,6 +457,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   }
 
   async stopPlayback(clearQueue = false): Promise<void> {
+    this.pausedByVoiceDucking = false;
     if (this.playerLoaded) {
       await this.evalPlayer("window.__looiYt && window.__looiYt.stop();").catch(() => {});
     }

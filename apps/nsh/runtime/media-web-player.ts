@@ -15,7 +15,6 @@ export interface NativeMediaWebPlayerHost {
   loadHtml(html: string, baseUrl: string): boolean;
   evalJs(script: string): boolean;
   stop(): boolean;
-  setDucked?(ducked: boolean): boolean;
   openLogin(url: string, title?: string): boolean;
   closeLogin(): boolean;
   isLoginOpen(): boolean;
@@ -28,7 +27,6 @@ export interface NativeMediaWebPlayerPort {
   loadHtml(html: string, baseUrl: string): Promise<void> | void;
   evalJs(script: string): Promise<void> | void;
   stop(): Promise<void> | void;
-  setDucked?(ducked: boolean): Promise<void> | void;
   openLogin(url: string, title?: string): Promise<void> | void;
   closeLogin(): Promise<void> | void;
   isLoginOpen?(): boolean;
@@ -78,13 +76,6 @@ export function createNativeMediaWebPlayerPort(
     stop: () => {
       host.stop();
     },
-    ...(host.setDucked
-      ? {
-          setDucked: (ducked: boolean) => {
-            host.setDucked!(ducked);
-          },
-        }
-      : {}),
     openLogin: (url, title) => {
       host.openLogin(url, title);
     },
@@ -135,18 +126,9 @@ export class MediaWebPlayerBroker {
     return this.focus;
   }
 
-  private syncNativeDucking(): void {
-    if (this.closed || !this.port?.setDucked) return;
-    const shouldDuck = this.focus === "ducked" && this.presence !== null;
-    try {
-      void this.port.setDucked(shouldDuck);
-    } catch {}
-  }
-
   setAudioFocus(next: MediaAudioFocus): void {
     if (this.closed || this.focus === next) return;
     this.focus = next;
-    this.syncNativeDucking();
     for (const listener of [...this.focusListeners]) {
       try {
         listener(next);
@@ -182,7 +164,6 @@ export class MediaWebPlayerBroker {
       this.presenceOwnerPluginId = pluginId;
       this.presence = { ...next };
     }
-    this.syncNativeDucking();
     for (const listener of [...this.presenceListeners]) {
       try {
         listener(this.presence);

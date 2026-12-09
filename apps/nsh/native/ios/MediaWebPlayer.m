@@ -1,4 +1,3 @@
-#import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
@@ -168,19 +167,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
     return vc;
 }
 
-- (void)ensurePlaybackAudioSessionIfIdle {
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    // Never override an active PlayAndRecord session (voice / KWS standby).
-    if ([session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
-        return;
-    }
-    NSError *error = nil;
-    [session setCategory:AVAudioSessionCategoryPlayback
-             withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                   error:&error];
-    [session setActive:YES error:&error];
-}
-
 - (void)ensurePlayerWebViewOnMainThread {
     UIWindow *window = [self activeKeyWindow];
     if (!self.playerWebView) {
@@ -222,7 +208,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 
 - (void)loadHtml:(NSString *)html baseUrl:(NSString *)baseUrlString {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self ensurePlaybackAudioSessionIfIdle];
         [self ensurePlayerWebViewOnMainThread];
         NSURL *baseURL = baseUrlString.length > 0 ? [NSURL URLWithString:baseUrlString] : nil;
         [self.playerWebView loadHTMLString:html baseURL:baseURL];
@@ -247,31 +232,8 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 
 - (void)stopPlayer {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self setAudioDucked:NO];
         if (!self.playerWebView) return;
         [self.playerWebView loadHTMLString:@"<html><body></body></html>" baseURL:nil];
-    });
-}
-
-- (void)setAudioDucked:(BOOL)ducked {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        AVAudioSession *session = [AVAudioSession sharedInstance];
-        AVAudioSessionCategory category = session.category;
-        if (!category || [category isEqualToString:AVAudioSessionCategorySoloAmbient] ||
-            [category isEqualToString:AVAudioSessionCategoryAmbient]) {
-            category = AVAudioSessionCategoryPlayback;
-        }
-        AVAudioSessionMode mode = session.mode ?: AVAudioSessionModeDefault;
-        AVAudioSessionCategoryOptions opts =
-            session.categoryOptions | AVAudioSessionCategoryOptionMixWithOthers;
-        if (ducked) {
-            opts |= AVAudioSessionCategoryOptionDuckOthers;
-        } else {
-            opts &= ~AVAudioSessionCategoryOptionDuckOthers;
-        }
-        NSError *error = nil;
-        [session setCategory:category mode:mode options:opts error:&error];
-        [session setActive:YES error:&error];
     });
 }
 
@@ -424,12 +386,6 @@ void looi_media_web_player_eval_js(const char *script_utf8) {
 void looi_media_web_player_stop(void) {
     @autoreleasepool {
         [[LooiMediaWebPlayerManager shared] stopPlayer];
-    }
-}
-
-void looi_media_web_player_set_ducked(int32_t ducked) {
-    @autoreleasepool {
-        [[LooiMediaWebPlayerManager shared] setAudioDucked:(ducked != 0)];
     }
 }
 
