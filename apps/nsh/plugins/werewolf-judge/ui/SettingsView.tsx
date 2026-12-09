@@ -28,6 +28,7 @@ import { WEREWOLF_HISTORY_TITLE } from "./HistoryView";
 import { WerewolfHistoryOverlay } from "./HistoryOverlay";
 import { QrCodeCanvas } from "./QrCodeCanvas";
 import { readWerewolfState } from "./StageCapsule";
+import { useSyncWerewolfLocale } from "./locale-sync";
 import { WerewolfRoleIcon } from "./WerewolfIcons";
 
 const SINGLETON_ROLES: ReadonlySet<WerewolfRole> = new Set([
@@ -44,6 +45,7 @@ export function WerewolfSettingsView(props: {
 }) {
   const wide = () => windowSize().width >= 600;
   const st = () => readWerewolfState(props.ctx);
+  useSyncWerewolfLocale(props.ctx);
   const loc = () => props.ctx.locale();
   const enabled = () => props.ctx.enabled();
   const busy = () => props.ctx.busy();
@@ -173,7 +175,7 @@ export function WerewolfSettingsView(props: {
                     label={
                       st().hasResumableMatch && confirmReset()
                         ? loc() === "en-US"
-                          ? "Tap Again to End"
+                          ? "Confirm End"
                           : "再点确认结束对局"
                         : loc() === "en-US"
                           ? "End Match"
@@ -211,8 +213,8 @@ export function WerewolfSettingsView(props: {
                   onPress={() => {
                     const cmd: WerewolfCommand =
                       st().phase === "idle"
-                        ? { type: "open_lobby" }
-                        : { type: "resume_stage" };
+                        ? { type: "open_lobby", locale: loc() }
+                        : { type: "resume_stage", locale: loc() };
                     void props.ctx.sendCommand(cmd).then(() => {
                       if (!props.ctx.uiError()) {
                         props.ctx.openStage();
@@ -467,7 +469,7 @@ export function WerewolfSettingsView(props: {
                 />
               </View>
 
-              <View class={wide() ? "w-24 shrink-0" : ""}>
+              <View class={wide() ? "w-28 shrink-0" : ""}>
                 <SelectField<string>
                   testID="werewolf-settings-speech-sec"
                   compact
@@ -504,8 +506,15 @@ export function WerewolfSettingsView(props: {
                   value: "embodied_patrol",
                   title:
                     loc() === "en-US"
-                      ? "Embodied Pivot Patrol (Speed = 0)"
-                      : "具身原地环视与防听声迷踪",
+                      ? "Center Pivot Patrol (Turn on Table Center)"
+                      : "普通模式 · 桌中环视转向与防听声迷踪",
+                },
+                {
+                  value: "embodied_approach",
+                  title:
+                    loc() === "en-US"
+                      ? "Approach & Dock (Drive to Player + Cliff Brake)"
+                      : "进击模式 · 发牌开到玩家面前停靠（悬崖急停）",
                 },
                 {
                   value: "stationary_gaze",

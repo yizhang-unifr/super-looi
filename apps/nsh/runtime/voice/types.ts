@@ -51,8 +51,12 @@ export interface VoiceAudioPort {
   setAecMode?(mode: string): void;
   setCaptureMode(mode: string): void;
   playReadyCue(): void;
+  playWakeSoftCue?(): void;
+  playWakeAckPcm?(pcm: Uint8Array, rate: number): void;
   playDockCue?(docked: boolean): void;
   setCascadedConfig?(configJson: string): void;
+  setWakeDoaEnabled?(enabled: boolean): void;
+  takeWakeDoa?(wakeSeq: number): VoiceAudioStatusWakeDoa | null;
   setPlaybackGain?(gainLinear: number, rampMs?: number): void;
   drainCascadedEvents?(): CascadedAudioEvent[];
   prewarmLocalAsr?(): void;
@@ -89,8 +93,24 @@ export interface VoiceAudioPort {
     queuedPlaybackMs: number;
     captureMode: string;
     wakeWord: string;
+    wakeSeq?: number;
     kwsReady: boolean;
+    wakeDoa?: VoiceAudioStatusWakeDoa | null;
+    wakeDoaSeq?: number;
   };
+}
+
+export interface VoiceAudioStatusWakeDoa {
+  status: string;
+  azimuthDeg: number;
+  confidence: number;
+  snrDb: number;
+  psr: number;
+  inlierRatio: number;
+  computeMs: number;
+  micGeometrySource: string;
+  degradeCode: string;
+  degradeReason: string;
 }
 
 export interface VoiceSocket {
@@ -115,6 +135,8 @@ export interface VoiceState {
     | "error";
   muted: boolean;
   wakeEnabled: boolean;
+  wakeAutoTurnEnabled?: boolean;
+  wakeAckMode?: import("./wake-ack/catalog.js").WakeAckMode;
   wakeNeedsConfiguration?: boolean;
   transcript: string;
   userTranscript?: string;
@@ -186,6 +208,8 @@ export interface VoiceRuntimeOptions {
   expressionResolver?: import("./tools/expression.js").VoiceExpressionResolver;
   /** Fired whenever user speech onset is detected; `interruptedSpeaking` marks active barge-in. */
   onUserSpeechStarted?: (info: { readonly interruptedSpeaking: boolean }) => void;
+  /** Fired asynchronously (fire-and-forget) when a wake word is spotted in standby. */
+  onWakeDetected?: (event: import("../wake-orientation/coordinator.js").WakeDetectedEvent) => void | Promise<void>;
   /** Fired whenever voice conversation history updates (used by passive sidecar memory extraction). */
   onConversationUpdated?: (
     conversationId: string,
@@ -206,6 +230,7 @@ export interface VoiceRuntimeOptions {
     url: string,
     options: { headers: Record<string, string> },
   ) => Promise<VoiceSocket>;
+  fetch?: typeof globalThis.fetch;
   onState: (state: VoiceState) => void;
   onAudioLevel?: (level: number) => void;
   /** Keeps backend conversation context warm when a user finishes speaking. */
@@ -233,6 +258,10 @@ export interface VoiceRuntimeOptions {
   tracer?: LangfuseTracer;
   llmModelManager?: () => import("../agent/models.js").LlmModelManager | undefined;
   cascadedModelsDir?: string;
+  /** Persistent directory for same-voice local wake-ack PCM cache (enables background pre-synthesis). */
+  wakeAckCacheDir?: string;
+  /** Optional override for continuous-speech observation window before speaking wake-ack (ms). */
+  wakeAckObserveWindowMs?: number;
   initialPluginContext?: () => string;
   pluginVoiceTools?: () => readonly PluginVoiceTool[];
   evaluateVoiceToolCall?: (call: {

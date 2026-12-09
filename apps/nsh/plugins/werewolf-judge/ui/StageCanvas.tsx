@@ -41,7 +41,9 @@ import {
   SpeakingOrderStrip,
 } from "./StageAtmosphere";
 import { DealingPortraitStage } from "./DealingPortraitStage";
+import { SeatMapPanel } from "./SeatMapPanel";
 import { readWerewolfDiagnostic, readWerewolfState } from "./StageCapsule";
+import { useSyncWerewolfLocale } from "./locale-sync";
 import {
   WerewolfRoleIcon,
   WerewolfStageIcon,
@@ -144,7 +146,7 @@ const PRESET_TABS: ReadonlyArray<{
   readonly zh: string;
   readonly en: string;
 }> = [
-  { id: "6p_joy", zh: "6人欢乐局", en: "6P Joy" },
+  { id: "6p_joy", zh: "6人欢乐局", en: "6P Classic" },
   { id: "9p_standard", zh: "9人标准局", en: "9P Std" },
   { id: "12p_guard", zh: "12人守卫", en: "12P Guard" },
   { id: "12p_idiot", zh: "12人白痴", en: "12P Idiot" },
@@ -170,7 +172,7 @@ function roleFactionTag(
   }
   if (isGodRole(role)) {
     return {
-      label: locale === "en-US" ? "Priesthood" : "神职阵营",
+      label: locale === "en-US" ? "Special Roles" : "神职阵营",
       cardClass:
         "rounded-2xl border border-stage-amber-border bg-stage-amber-bg p-3 gap-1.5",
       badgeTextClass: "text-face-amber-core text-xs font-semibold",
@@ -195,6 +197,7 @@ export function WerewolfStageCompanion(props: {
   ctx: PluginViewContext<WerewolfPublicState, WerewolfCommand>;
 }) {
   const st = () => readWerewolfState(props.ctx);
+  useSyncWerewolfLocale(props.ctx);
   const loc = () => props.ctx.locale();
 
   const phase = () => st().phase;
@@ -325,7 +328,7 @@ export function WerewolfStageCompanion(props: {
           >
             {goodWon()
               ? loc() === "en-US"
-                ? "Good Camp Wins"
+                ? "Good Wins"
                 : "好人阵营获胜"
               : loc() === "en-US"
                 ? "Werewolves Win"
@@ -446,7 +449,7 @@ function LobbyStagePanel(props: {
               style={{ numberOfLines: 1 }}
             >
               {loc() === "en-US"
-                ? "Choose a board and let LOOI host"
+                ? "Pick a board to host."
                 : "选择板子，让 LOOI 主持"}
             </Text>
           </View>
@@ -651,10 +654,10 @@ function LobbyStagePanel(props: {
             >
               {st().rules.winMode === "slaughter_all"
                 ? loc() === "en-US"
-                  ? "Slaughter All"
+                  ? "Eliminate All"
                   : "屠城"
                 : loc() === "en-US"
-                  ? "Slaughter Side"
+                  ? "Side Win"
                   : "屠边"}
             </Text>
           </Button>
@@ -699,104 +702,60 @@ function LobbyStagePanel(props: {
 
           <Button
             testID="werewolf-toggle-motion"
-            selected={st().rules.motionMode === "embodied_patrol"}
+            selected={st().rules.motionMode !== "stationary_gaze"}
             hitSlop={{ top: 4, bottom: 4 }}
             onPress={() => {
+              const cur = st().rules.motionMode;
+              const next =
+                cur === "embodied_patrol"
+                  ? "embodied_approach"
+                  : cur === "embodied_approach"
+                    ? "stationary_gaze"
+                    : "embodied_patrol";
               void props.ctx.sendCommand({
                 type: "update_rules",
-                patch: {
-                  motionMode:
-                    st().rules.motionMode === "embodied_patrol"
-                      ? "stationary_gaze"
-                      : "embodied_patrol",
-                },
+                patch: { motionMode: next },
               });
             }}
             class={
-              st().rules.motionMode === "embodied_patrol"
-                ? "flex-1 min-w-0 h-9 px-2 rounded-full border border-stage-mist-border bg-stage-mist-bg items-center justify-center active:opacity-75"
-                : "flex-1 min-w-0 h-9 px-2 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
+              st().rules.motionMode === "embodied_approach"
+                ? "flex-1 min-w-0 h-9 px-2 rounded-full border border-stage-amber-border bg-stage-amber-bg items-center justify-center active:opacity-75"
+                : st().rules.motionMode === "embodied_patrol"
+                  ? "flex-1 min-w-0 h-9 px-2 rounded-full border border-stage-mist-border bg-stage-mist-bg items-center justify-center active:opacity-75"
+                  : "flex-1 min-w-0 h-9 px-2 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center active:opacity-75"
             }
           >
             <Text
               class={
-                st().rules.motionMode === "embodied_patrol"
-                  ? "text-face-mist-core text-xs font-semibold"
-                  : "text-stage-pill-muted text-xs"
+                st().rules.motionMode === "embodied_approach"
+                  ? "text-face-amber-core text-xs font-semibold"
+                  : st().rules.motionMode === "embodied_patrol"
+                    ? "text-face-mist-core text-xs font-semibold"
+                    : "text-stage-pill-muted text-xs"
               }
               style={{ numberOfLines: 1 }}
             >
-              {st().rules.motionMode === "embodied_patrol"
+              {st().rules.motionMode === "embodied_approach"
                 ? loc() === "en-US"
-                  ? "Embodied"
-                  : "具身环视"
-                : loc() === "en-US"
-                  ? "Gaze Only"
-                  : "纯眼神"}
+                  ? "Approach"
+                  : "进击停靠"
+                : st().rules.motionMode === "embodied_patrol"
+                  ? loc() === "en-US"
+                    ? "Center Pivot"
+                    : "桌中转向"
+                  : loc() === "en-US"
+                    ? "Gaze Only"
+                    : "纯眼神"}
             </Text>
           </Button>
         </View>
       </View>
 
-      {/* Right Panel (46%): QR Companion Join OR On-Device Summary + Start CTA */}
+      {/* Right Panel (46%): QR Companion Join OR Tabletop Seat Map + Start CTA */}
       <View class="flex-1 min-w-0 min-h-0 rounded-3xl border border-stage-pill-border bg-stage-panel p-3 justify-between gap-2">
         <If
           when={isLanMode()}
-          else={
-            <View class="flex-1 min-h-0 justify-between gap-2">
-              <View class="flex-row items-center justify-between gap-2">
-                <Text class="text-stage-fg text-lg font-bold">
-                  {loc() === "en-US" ? "Local Tabletop" : "本机防窥模式"}
-                </Text>
-                <Text
-                  class="text-face-amber-core text-xs font-semibold"
-                  style={{ fontVariant: ["tabular-nums"] }}
-                >
-                  {loc() === "en-US"
-                    ? `${st().rules.playerCount} Seats`
-                    : `共 ${st().rules.playerCount} 人`}
-                </Text>
-              </View>
-
-              <View class="flex-1 min-h-0 justify-center gap-2.5">
-                <View class={seatGridColsClass()}>
-                  <Each of={st().seats} key={(item) => item.seat}>
-                    {(seatAcc) => (
-                      <View class="items-center justify-center">
-                        <View
-                          class={
-                            st().rules.playerCount <= 9
-                              ? "w-10 h-10 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center"
-                              : "w-9 h-9 rounded-full border border-stage-pill-border bg-stage-tile items-center justify-center"
-                          }
-                        >
-                          <Text
-                            class="text-stage-fg text-xs font-bold"
-                            style={{ fontVariant: ["tabular-nums"] }}
-                          >
-                            {String(seatAcc().seat)}
-                          </Text>
-                        </View>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-
-                <Text
-                  class="text-stage-pill-muted text-xs text-center"
-                  style={{ numberOfLines: 1 }}
-                >
-                  {st().visionAvailable
-                    ? loc() === "en-US"
-                      ? "Pass seat-by-seat; camera aligns & captures portraits."
-                      : "按座位轮流传递主机查看底牌；视觉追踪就绪可抓拍。"
-                    : loc() === "en-US"
-                      ? "Pass seat-by-seat; hold shield to peek, release to hide."
-                      : "按座位轮流传递主机查看底牌，按住查看、松手遮蔽。"}
-                </Text>
-              </View>
-            </View>
-          }
+          else={<SeatMapPanel ctx={props.ctx} />}
         >
           <View class="flex-1 min-h-0 justify-between gap-2">
             <View class="flex-row items-center justify-between gap-2">
@@ -1098,7 +1057,7 @@ function DealingStageCard(props: {
               </View>
 
               <If when={currentSeatNum() !== null}>
-                <View class="flex-row items-center gap-2.5">
+                <View class="flex-row items-center gap-2.5 flex-wrap">
                   <Text
                     class="text-stage-fg text-base font-bold"
                     style={{ fontVariant: ["tabular-nums"] }}
@@ -1109,14 +1068,69 @@ function DealingStageCard(props: {
                   </Text>
                   <View class="w-px h-3.5 bg-stage-pill-border" />
                   <Text class="text-stage-pill-muted text-xs font-medium">
-                    {showLanCompanionDealCard()
+                    {st().spatial?.approachStatus === "approaching"
                       ? loc() === "en-US"
-                        ? "Waiting on phone"
-                        : "等待手机领牌"
-                      : loc() === "en-US"
-                        ? "Waiting to peek"
-                        : "等待领牌"}
+                        ? "Driving to seat…"
+                        : "正在开向该座位…"
+                      : st().spatial?.approachStatus === "returning_center"
+                        ? loc() === "en-US"
+                          ? "Returning to center…"
+                          : "正在返回桌中…"
+                        : st().spatial?.approachStatus === "docked_at_seat"
+                          ? loc() === "en-US"
+                            ? "Docked · Hold to peek"
+                            : "已停稳 · 按住看牌"
+                          : showLanCompanionDealCard()
+                            ? loc() === "en-US"
+                              ? "Waiting on phone"
+                              : "等待手机领牌"
+                            : loc() === "en-US"
+                              ? "Waiting to peek"
+                              : "等待领牌"}
                   </Text>
+                </View>
+              </If>
+
+              <If when={st().spatial?.approachStatus === "blocked"}>
+                <View
+                  testID="werewolf-approach-blocked-banner"
+                  class="rounded-2xl border border-stage-rose-border bg-stage-rose-bg px-3 py-2 gap-1.5"
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <WerewolfStageIcon name="alert" tone="rose" size={14} />
+                    <Text class="text-face-rose-core text-xs font-semibold flex-1" style={{ numberOfLines: 2 }}>
+                      {st().spatial?.blockedReason ||
+                        (loc() === "en-US"
+                          ? "Path blocked or table edge reached. LOOI stopped safely."
+                          : "路线受阻或触及桌沿，LOOI 已安全停稳。")}
+                    </Text>
+                  </View>
+                  <View class="flex-row items-center gap-2 flex-wrap">
+                    <Button
+                      testID="werewolf-approach-resume-btn"
+                      hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                      onPress={() => {
+                        void props.ctx.sendCommand({ type: "resume_blocked_approach" });
+                      }}
+                      class="h-8 px-3 rounded-full bg-stage-panel border border-stage-rose-border items-center justify-center active:opacity-75"
+                    >
+                      <Text class="text-face-rose-core text-xs font-semibold" style={{ numberOfLines: 1 }}>
+                        {loc() === "en-US" ? "Clear & Resume" : "清理后继续"}
+                      </Text>
+                    </Button>
+                    <Button
+                      testID="werewolf-approach-fallback-btn"
+                      hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                      onPress={() => {
+                        void props.ctx.sendCommand({ type: "fallback_to_center_pivot" });
+                      }}
+                      class="h-8 px-3 rounded-full bg-stage-tile border border-stage-pill-border items-center justify-center active:opacity-75"
+                    >
+                      <Text class="text-stage-fg text-xs font-medium" style={{ numberOfLines: 1 }}>
+                        {loc() === "en-US" ? "Center Pivot" : "切回桌中转向"}
+                      </Text>
+                    </Button>
+                  </View>
                 </View>
               </If>
             </View>
@@ -1480,9 +1494,12 @@ export function WerewolfNightActionBody(props: {
           : "请选择一名存活玩家守护，或直接空守。";
     }
     if (r === "werewolf") {
-      const mates = p?.wolfTeammateSeats.map((s) => `${s}号`).join("、") || "-";
+      const mates =
+        loc() === "en-US"
+          ? p?.wolfTeammateSeats.map((s) => `#${s}`).join(", ") || "-"
+          : p?.wolfTeammateSeats.map((s) => `${s}号`).join("、") || "-";
       return loc() === "en-US"
-        ? `Pack teammates: ${p?.wolfTeammateSeats.map((s) => `#${s}`).join(", ") || "-"}`
+        ? `Pack teammates: ${mates}. Select a target and confirm.`
         : `狼队存活同伴：${mates}，选座后点击确认袭击。`;
     }
     if (r === "witch") {
@@ -1877,10 +1894,10 @@ export function WerewolfNightActionBody(props: {
                     >
                       {res.isWolf
                         ? loc() === "en-US"
-                          ? "Werewolf (Wolf Pack)"
+                          ? "Werewolf"
                           : "查杀 · 狼人阵营"
                         : loc() === "en-US"
-                          ? "Gold Water (Good)"
+                          ? "Good (Cleared)"
                           : "金水 · 好人阵营"}
                     </Text>
                   </View>
@@ -2264,7 +2281,7 @@ function TabletopRingStage(props: {
       return loc() === "en-US" ? "Peaceful Night" : "昨夜平安夜";
     }
     return loc() === "en-US"
-      ? `Night Out: ${s.dawnDeathsToday.map((n) => `#${n}`).join(",")}`
+      ? `Night Out: ${s.dawnDeathsToday.map((n) => `#${n}`).join(", ")}`
       : `昨夜倒牌 ${s.dawnDeathsToday.map((n) => `${n}号`).join("、")}`;
   };
 
@@ -2326,6 +2343,22 @@ function TabletopRingStage(props: {
           >
             {headingText()}
           </Text>
+          <If when={Boolean(st().spatial?.activeTargetSeat) && st().rules.motionMode !== "stationary_gaze"}>
+            <View
+              testID="werewolf-judge-focus-pill"
+              class="h-7 px-2 rounded-full border border-stage-sage-border bg-stage-sage-bg flex-row items-center gap-1 shrink-0"
+            >
+              <WerewolfStageIcon name="check_circle" tone="sage" size={11} />
+              <Text
+                class="text-face-sage-core text-[11px] font-semibold"
+                style={{ fontVariant: ["tabular-nums"], numberOfLines: 1 }}
+              >
+                {loc() === "en-US"
+                  ? `Facing #${st().spatial!.activeTargetSeat}`
+                  : `面向 ${st().spatial!.activeTargetSeat} 号`}
+              </Text>
+            </View>
+          </If>
           <Button
             testID="werewolf-open-chronicle-btn"
             hitSlop={4}
@@ -2996,7 +3029,7 @@ function VotingStagePanel(props: {
                             style={{ fontVariant: ["tabular-nums"] }}
                           >
                             {loc() === "en-US"
-                              ? `${item().weightedVotes} votes`
+                              ? `${item().weightedVotes} ${item().weightedVotes === 1 ? "vote" : "votes"}`
                               : `${item().weightedVotes} 票`}
                           </Text>
                         </View>
@@ -3781,6 +3814,7 @@ export function WerewolfStageCanvas(props: {
   ctx: PluginViewContext<WerewolfPublicState, WerewolfCommand>;
 }) {
   const st = () => readWerewolfState(props.ctx);
+  useSyncWerewolfLocale(props.ctx);
   const loc = () => props.ctx.locale();
   const historyRoute = signal<WerewolfHistoryRoute | null>(null);
   const chronicleOpen = signal(false);

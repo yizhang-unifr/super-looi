@@ -7,6 +7,16 @@ import type {
   MobileMemoryReadResult,
   MobileMemorySearchResult,
   MobileOverviewSnapshot,
+  MobileScheduleCreateInput,
+  MobileScheduleCreateResult,
+  MobileScheduleDeleteResult,
+  MobileScheduleRunNowResult,
+  MobileScheduleRunsListResult,
+  MobileScheduleSetEnabledResult,
+  MobileSchedulesSnapshot,
+  MobileScheduleSyncResult,
+  MobileScheduleUpdatePatch,
+  MobileScheduleUpdateResult,
   MobileTaskDetail,
   MobileTasksPage,
   MobileTaskTraceExport,
@@ -41,11 +51,22 @@ export interface PairedDeviceMeta {
   readonly lastSeenAt: number;
 }
 
+export type HostAddressKind = "lan" | "tailscale" | "vpn" | "other";
+
+export interface HostAddressCandidate {
+  readonly address: string;
+  readonly interfaceName: string;
+  readonly kind: HostAddressKind;
+  readonly recommended?: boolean;
+}
+
 export interface BridgePanelSnapshot {
   readonly status: BridgeConnectionStatus;
   readonly listeningPort: number;
   readonly bindHost: string;
   readonly advertisedHost: string;
+  readonly advertisedHostMode: "auto" | "manual";
+  readonly availableHosts: readonly HostAddressCandidate[];
   readonly allowRemoteControl: boolean;
   readonly rttMs: number | null;
   readonly disconnectReason?: DisconnectReason;
@@ -55,7 +76,7 @@ export interface BridgePanelSnapshot {
   readonly auditLogs: readonly MacAuditEntry[];
 }
 
-export type WorkbenchPanelTab = "overview" | "tasks" | "memory" | "workspace";
+export type WorkbenchPanelTab = "overview" | "tasks" | "schedules" | "memory" | "workspace";
 
 export interface WorkbenchOpenResult {
   readonly opened: true;
@@ -82,7 +103,11 @@ declare module "orca" {
       output: BridgePanelSnapshot;
     };
     "bridge.startPairing": {
-      input: { ttlSeconds?: number } | undefined;
+      input: { ttlSeconds?: number; host?: string } | undefined;
+      output: BridgePanelSnapshot;
+    };
+    "bridge.setAdvertisedHost": {
+      input: { host: string | null };
       output: BridgePanelSnapshot;
     };
     "bridge.disconnect": {
@@ -134,11 +159,42 @@ declare module "orca" {
       input: { path: string; offset?: number; length?: number };
       output: MobileWorkspaceChunkResult;
     };
+    "mobile.schedules.snapshot": {
+      output: MobileSchedulesSnapshot;
+    };
+    "mobile.schedules.runs.list": {
+      input: { ruleId?: string; limit?: number } | undefined;
+      output: MobileScheduleRunsListResult;
+    };
+    "mobile.schedules.create": {
+      input: MobileScheduleCreateInput;
+      output: MobileScheduleCreateResult;
+    };
+    "mobile.schedules.update": {
+      input: { ruleId: string; patch: MobileScheduleUpdatePatch };
+      output: MobileScheduleUpdateResult;
+    };
+    "mobile.schedules.setEnabled": {
+      input: { ruleId: string; enabled: boolean };
+      output: MobileScheduleSetEnabledResult;
+    };
+    "mobile.schedules.runNow": {
+      input: { ruleId: string };
+      output: MobileScheduleRunNowResult;
+    };
+    "mobile.schedules.delete": {
+      input: { ruleId: string };
+      output: MobileScheduleDeleteResult;
+    };
+    "mobile.schedules.sync": {
+      output: MobileScheduleSyncResult;
+    };
   }
 
   interface PluginPanelEvents {
     "bridge.state.changed": BridgePanelSnapshot;
     "mobile.tasks.changed": { updatedAt: number; historyChanged?: boolean };
+    "mobile.schedules.changed": { kind?: string; ruleId?: string; runId?: string; updatedAt: number };
     "workbench.navigate": { tab: WorkbenchPanelTab };
   }
 }

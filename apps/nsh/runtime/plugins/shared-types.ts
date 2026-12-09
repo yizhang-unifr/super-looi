@@ -65,7 +65,7 @@ export interface PluginServiceDependency {
   readonly optional?: boolean;
 }
 
-export const HOST_PLUGIN_API_VERSION = 7;
+export const HOST_PLUGIN_API_VERSION = 8;
 
 export interface RemoteManagementOrigin {
   readonly kind: "remote_management";
@@ -704,6 +704,7 @@ export interface NativeLanHttpRequest {
 
 export interface NativeLanRoomPort {
   openRoom(requestedId: string, preferredPort?: number): Promise<NativeLanRoomInfo>;
+  openLoopbackRoom?(requestedId: string): Promise<NativeLanRoomInfo>;
   nextRequest(roomId: string): Promise<NativeLanHttpRequest>;
   respondRequest(
     roomId: string,

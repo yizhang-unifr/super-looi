@@ -26,6 +26,8 @@ impl VoiceAudio {
             kws_directory: data.join("kws"),
             node_compat_files_dir: node_compat_files_dir.clone(),
             wake_generation: 0,
+            wake_doa_enabled: true,
+            device_wake_doa_enabled: true,
             cascaded: CascadedSettings::default(),
             sense_voice: Arc::new(asr::SenseVoiceRunner::new()),
             system_tts: platform::SystemTts::new(active_shared),
@@ -37,6 +39,16 @@ impl VoiceAudio {
     pub fn set_aec_mode(&mut self, mode: String) -> Result<(), String> {
         self.aec_mode = aec::AecMode::parse(&mode)?;
         Ok(())
+    }
+
+    /// Enable or disable stereo ring-buffer DoA estimation during wake standby.
+    pub fn set_wake_doa_enabled(&mut self, enabled: bool) {
+        self.apply_wake_doa_enabled(enabled);
+    }
+
+    /// Consume the async DoA snapshot associated with `wake_seq`, if ready.
+    pub fn take_wake_doa(&mut self, wake_seq: u32) -> Option<WakeDoaSnapshot> {
+        self.take_wake_doa_inner(wake_seq)
     }
 
     /// Request microphone permission explicitly; poll status for the result.
@@ -52,43 +64,7 @@ impl VoiceAudio {
 
     /// Queue bounded 24 kHz mono PCM16LE. A full queue fails with backpressure.
     pub fn enqueue(&mut self, pcm: Vec<u8>, sample_rate: u32) -> Result<(), String> {
-        self.refresh_native();
-        if self.native.is_none() {
-            let state = self.shared.lock().map_err(|_| "Audio state unavailable")?;
-            return Err(if state.error.is_empty() {
-                "Voice audio is not running".into()
-            } else {
-                state.error.clone()
-            });
-        }
-        if sample_rate != pcm::PLAYBACK_RATE
-            || pcm.len() % 2 != 0
-            || pcm.len() > pcm::MAX_PLAYBACK_SAMPLES * 2
-        {
-            return Err("Expected bounded 24000 Hz mono PCM16LE".into());
-        }
-        {
-            let mut buffers = self.shared.lock().map_err(|_| "Audio state unavailable")?;
-            if !buffers.error.is_empty() {
-                return Err(buffers.error.clone());
-            }
-            if buffers.pending_samples + pcm.len() / 2 > pcm::MAX_PLAYBACK_SAMPLES {
-                return Err("Voice playback queue is full".into());
-            }
-            buffers.playback.extend(
-                pcm.chunks_exact(2)
-                    .map(|s| i16::from_le_bytes([s[0], s[1]])),
-            );
-            buffers.pending_samples += pcm.len() / 2;
-        }
-        let result = self.native.as_mut().unwrap().flush();
-        if let Err(error) = &result {
-            if let Ok(mut state) = self.shared.lock() {
-                state.error = error.clone();
-            }
-            self.refresh_native();
-        }
-        result
+        self.enqueue_with_flags(pcm, sample_rate, false, false)
     }
 
     /// Stop queued speech immediately when the user interrupts.
@@ -158,7 +134,10 @@ impl VoiceAudio {
             } else {
                 audio.start(true)?;
             }
-            audio.kws_worker = Some(KwsWorker::with_spotter(audio.shared.clone(), spotter)?);
+            audio.kws_worker = Some(KwsWorker::with_spotter(
+                audio.active_shared.clone(),
+                spotter,
+            )?);
             audio
                 .shared
                 .lock()
@@ -178,6 +157,11 @@ impl VoiceAudio {
         };
         if self.native.is_none() || !self.capture {
             self.start(true)?;
+        } else if next == CaptureMode::KwsStandby
+            && self.aec_mode != aec::AecMode::System
+            && self.device_wake_doa_enabled != self.wake_doa_enabled
+        {
+            self.restart_standby_device()?;
         }
         // Clear stale queued events before spawning GateWorker so early gate_degraded events are preserved.
         {
@@ -186,7 +170,7 @@ impl VoiceAudio {
         }
         if next == CaptureMode::KwsStandby && self.kws_worker.is_none() {
             self.kws_worker = Some(KwsWorker::start(
-                self.shared.clone(),
+                self.active_shared.clone(),
                 self.kws_directory.clone(),
             )?);
         }
@@ -381,20 +365,7 @@ impl VoiceAudio {
 
     /// Queue a non-interruptible audio cue without counting toward `queued_playback_ms` or capture suppression.
     pub fn enqueue_cue(&mut self, pcm: Vec<u8>, sample_rate: u32) -> Result<(), String> {
-        let cue_samples = pcm.len() / 2;
-        {
-            let mut state = self.shared.lock().map_err(|_| "Audio state unavailable")?;
-            state.cue_pending_samples += cue_samples;
-            state.cue_queued_samples += cue_samples;
-        }
-        let result = self.enqueue(pcm, sample_rate);
-        if result.is_err()
-            && let Ok(mut state) = self.shared.lock()
-        {
-            state.cue_pending_samples = state.cue_pending_samples.saturating_sub(cue_samples);
-            state.cue_queued_samples = state.cue_queued_samples.saturating_sub(cue_samples);
-        }
-        result
+        self.enqueue_with_flags(pcm, sample_rate, true, false)
     }
 
     /// A short two-note cue through the existing 24 kHz output stream.
@@ -406,7 +377,19 @@ impl VoiceAudio {
             state.capture.clear();
             state.partial.clear();
         }
-        self.enqueue_cue(pcm, 24000)
+        self.enqueue_with_flags(pcm, 24000, true, false)
+    }
+
+    /// Soft ascending chime for wake feedback without suppressing or clearing microphone capture.
+    pub fn play_wake_soft_cue(&mut self) -> Result<(), String> {
+        self.enqueue_with_flags(cues::wake_soft(), 24000, true, false)
+    }
+
+    /// Queue a short human-voice wake acknowledgement on the main 24 kHz AEC stream
+    /// without clearing capture or inflating `queued_playback_ms`, while signaling
+    /// `ai_speaking` to the cascaded neural gate until playback drains.
+    pub fn play_wake_ack_pcm(&mut self, pcm: Vec<u8>, sample_rate: u32) -> Result<(), String> {
+        self.enqueue_with_flags(pcm, sample_rate, true, true)
     }
 
     /// Tactile magnetic snap / undock cue through the 24 kHz output stream with KWS echo suppression.
@@ -422,6 +405,7 @@ impl VoiceAudio {
             if state.mode == CaptureMode::KwsStandby {
                 state.kws_queue.clear();
                 state.kws_epoch = state.kws_epoch.wrapping_add(1);
+                state.sync_wake_ring_flags();
             }
         }
         self.enqueue_cue(pcm, 24000)
@@ -465,60 +449,7 @@ impl VoiceAudio {
 
     /// Poll native state; no audio thread invokes JavaScript callbacks.
     pub fn status(&mut self) -> VoiceAudioStatus {
-        self.refresh_native();
-        let telemetry = self
-            .native
-            .as_ref()
-            .map(|a| a.aec_status(self.aec_mode))
-            .unwrap_or_else(|| aec::AecTelemetry::idle(self.aec_mode));
-        let mut buffers = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        VoiceAudioStatus {
-            aec_mode: telemetry.mode,
-            aec_backend: telemetry.backend,
-            aec_active: telemetry.active,
-            aec_system_available: telemetry.system_available,
-            aec_system_enabled: telemetry.system_enabled,
-            aec_bypassed: telemetry.bypassed,
-            aec_delay_ms: telemetry.delay_ms,
-            aec_erle_db: telemetry.erle_db,
-            aec_detail: telemetry.detail,
-            state: if !buffers.error.is_empty() {
-                "error"
-            } else if self.native.is_some() {
-                "running"
-            } else {
-                "idle"
-            }
-            .into(),
-            permission: platform::permission(),
-            route: self
-                .native
-                .as_ref()
-                .map(|a| a.route())
-                .unwrap_or_else(|| "unavailable".into()),
-            capture: self.capture && self.native.is_some(),
-            muted: buffers.muted,
-            queued_playback_ms: buffers
-                .pending_samples
-                .saturating_sub(buffers.cue_pending_samples) as f64
-                / 24.0,
-            dropped_capture_packets: buffers.dropped_packets,
-            error: buffers.error.clone(),
-            error_code: buffers.error_code.clone(),
-            wake_focus: self.wake_focus(),
-            capture_mode: if self.native.is_none() {
-                "idle"
-            } else {
-                match buffers.mode {
-                    CaptureMode::KwsStandby => "kws",
-                    CaptureMode::RealtimeCapture => "conversation",
-                    CaptureMode::CascadedCall => "cascaded",
-                }
-            }
-            .into(),
-            wake_word: buffers.detected_wake_word.take().unwrap_or_default(),
-            kws_ready: self.kws_worker.is_some(),
-        }
+        self.build_status()
     }
 
     /// Idempotently stop devices, release audio focus, and discard all audio.

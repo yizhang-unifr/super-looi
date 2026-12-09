@@ -244,6 +244,13 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
       this.ctx.scope,
     );
 
+    this.ctx.management?.subscribeSchedules?.(
+      (evt) => {
+        void this.conn.pushEvent("mobile.schedules.changed", evt);
+      },
+      this.ctx.scope,
+    );
+
     this.ctx.onAppForegroundChange((active) => {
       void this.conn.onForegroundChange(active);
     }, this.ctx.scope);
@@ -259,6 +266,9 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
     switch (command.type) {
       case "pair_with_code":
         await this.conn.pairWithCode(command.code);
+        return this.ctx.getState();
+      case "update_target":
+        await this.conn.updateTarget(command.host, command.port);
         return this.ctx.getState();
       case "reconnect":
         await this.conn.reconnect();

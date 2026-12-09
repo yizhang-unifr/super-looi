@@ -1,6 +1,7 @@
 import type { Vault } from "../vault.js";
 import { MOSS_DEFAULT_VOICE_ID } from "../../voice-defaults.js";
 import { readModelVaultApiKey } from "../openai-setup.js";
+import { normalizeWakeAckMode, type WakeAckMode } from "./wake-ack/catalog.js";
 
 export type CascadedAsrMode = "local" | "cloud";
 export type CascadedLocalAsrModelId = "sensevoice" | "whisper-small" | "whisper-turbo";
@@ -194,6 +195,8 @@ export class VoiceCredentialStore {
   private voiceIds: Record<string, string> = {};
   private selectedProvider = "";
   private wake = true;
+  private wakeAutoTurn = true;
+  private wakeAck: WakeAckMode = "voice";
   private cascadedState: CascadedVoiceConfig = defaultCascadedConfig();
   private cascadedPersisted = false;
   readonly corruptOnLoad: boolean;
@@ -227,6 +230,8 @@ export class VoiceCredentialStore {
           this.cascadedPersisted = true;
         }
         this.wake = config.wakeEnabled !== false;
+        this.wakeAutoTurn = config.wakeAutoTurnEnabled !== false;
+        this.wakeAck = normalizeWakeAckMode(config.wakeAckMode);
       }
     } catch {
       corrupt = true;
@@ -236,6 +241,14 @@ export class VoiceCredentialStore {
 
   get wakeEnabled(): boolean {
     return this.wake;
+  }
+
+  get wakeAutoTurnEnabled(): boolean {
+    return this.wakeAutoTurn;
+  }
+
+  get wakeAckMode(): WakeAckMode {
+    return this.wakeAck;
   }
 
   get selectedProviderId(): string {
@@ -444,6 +457,16 @@ export class VoiceCredentialStore {
     this.save();
   }
 
+  setWakeAutoTurnEnabled(enabled: boolean): void {
+    this.wakeAutoTurn = enabled;
+    this.save();
+  }
+
+  setWakeAckMode(mode: WakeAckMode): void {
+    this.wakeAck = normalizeWakeAckMode(mode);
+    this.save();
+  }
+
   private resolveModelVaultKey(providerId: string): string {
     return readModelVaultApiKey(this.vault, providerId);
   }
@@ -484,6 +507,8 @@ export class VoiceCredentialStore {
           ...(this.apiKeys.doubao ? { apiKey: this.apiKeys.doubao } : {}),
           apiKeys: this.apiKeys,
           wakeEnabled: this.wake,
+          wakeAutoTurnEnabled: this.wakeAutoTurn,
+          wakeAckMode: this.wakeAck,
           ...(this.selectedVoiceId ? { voiceId: this.selectedVoiceId } : {}),
           ...(Object.keys(this.voiceIds).length > 0 ? { voiceIds: this.voiceIds } : {}),
           ...(this.selectedProvider ? { providerId: this.selectedProvider } : {}),

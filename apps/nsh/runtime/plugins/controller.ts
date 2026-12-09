@@ -99,6 +99,7 @@ export class PluginController {
       isQuietHoursNow?: () => boolean;
       getDefaultApprovalMode?: () => "ask" | "local_auto" | "yolo";
       decide?: DualLoopAiBusBridge["decide"];
+      proposeAnnouncement?: DualLoopAiBusBridge["proposeAnnouncement"];
       completePluginLlm?: (options: {
         pluginId: string;
         request: PluginLlmCompleteRequest;
@@ -143,6 +144,9 @@ export class PluginController {
         },
         aiBridge: {
           decide: options.decide,
+          ...(options.proposeAnnouncement
+            ? { proposeAnnouncement: options.proposeAnnouncement }
+            : {}),
           runBackgroundTask: options.runBackgroundTask,
           ...(options.completePluginLlm ? { complete: options.completePluginLlm } : {}),
           ...(options.isQuietHoursNow ? { isQuietHoursNow: options.isQuietHoursNow } : {}),
@@ -391,6 +395,10 @@ export class PluginController {
 
   setDeviceMotionForegroundActive(active: boolean) {
     this.motionBroker.setForegroundActive(active);
+  }
+
+  getMotionBroker(): MotionBroker {
+    return this.motionBroker;
   }
 
   attachNativeLanRoom(port: NativeLanRoomPort | null) {
