@@ -299,6 +299,10 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       const stateCode = typeof event.payload.stateCode === "number" ? event.payload.stateCode : -99;
       // YouTube IFrame states: -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
       if (stateCode === 1) {
+        const cur = this.ctx.getState().currentTrack;
+        if (cur) {
+          this.addToPlaylist(cur);
+        }
         this.ctx.setState((prev) => ({
           ...prev,
           status: "playing",
@@ -330,7 +334,15 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
         typeof event.payload.errorCode === "number" ? event.payload.errorCode : -1;
       const customMessage =
         typeof event.payload.message === "string" ? event.payload.message : undefined;
-      // If video owner disabled embed (101/150) or video unavailable (100), try next search candidate once.
+      // If video owner disabled embed (101/150) or video unavailable (100), remove it from playlist
+      // and try the next search candidate cleanly.
+      const failedTrackId = this.ctx.getState().currentTrack?.videoId;
+      if (failedTrackId && (errorCode === 100 || errorCode === 101 || errorCode === 150)) {
+        this.ctx.setState((prev) => ({
+          ...prev,
+          playlist: prev.playlist.filter((t) => t.videoId !== failedTrackId),
+        }));
+      }
       if ((errorCode === 100 || errorCode === 101 || errorCode === 150) && this.fallbackCandidates.length > 0) {
         const nextCandidate = this.fallbackCandidates.find((t) => !this.triedVideoIds.has(t.videoId));
         if (nextCandidate) {
@@ -408,7 +420,6 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   ): Promise<void> {
     this.triedVideoIds.add(track.videoId);
     this.shufflePlayedIds.add(track.videoId);
-    this.addToPlaylist(track);
     const prev = this.ctx.getState();
     const nextHistory =
       pushPreviousToHistory && prev.currentTrack

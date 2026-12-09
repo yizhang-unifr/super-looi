@@ -962,13 +962,28 @@ export function MorphableStage(props: MorphableStageProps) {
           <View class="flex-1" />
         </Button>
 
+        {/* Style B: Subtle breathing orbit ring framing LOOI's dozing eyes */}
+        <View
+          class="absolute inset-0 items-center justify-center"
+          style={{ pointerEvents: "none" }}
+        >
+          <View
+            class="rounded-full border border-stage-pill-border"
+            style={{
+              width: Math.min(300, Math.round(windowSize().width * 0.36)),
+              height: Math.min(168, Math.round(windowSize().height * 0.42)),
+              opacity: 0.35,
+            }}
+          />
+        </View>
+
         {/* Floating .zZ cue above right of LOOI's dozing eyes */}
         <View
           testID="media-dozing-zzz"
           class="absolute flex-row items-end gap-0.5"
           style={{
-            right: Math.max(effectiveInsets().right + 72, Math.round(windowSize().width * 0.2)),
-            top: Math.max(effectiveInsets().top + 54, Math.round(windowSize().height * 0.2)),
+            right: Math.max(effectiveInsets().right + 84, Math.round(windowSize().width * 0.22)),
+            top: Math.max(effectiveInsets().top + 50, Math.round(windowSize().height * 0.18)),
             transform: [{ translateY: zzzFloatY }],
             pointerEvents: "none",
           }}
@@ -978,24 +993,25 @@ export function MorphableStage(props: MorphableStageProps) {
           <Text class="text-eye-core text-2xl font-bold">Z</Text>
         </View>
 
-        {/* Hand-held mini placard sign beside LOOI's dozing face */}
+        {/* Style C: Cozy tilted warm placard sign held beside LOOI's dozing face */}
         <View
           testID="media-dozing-sign"
           class="absolute items-center"
           style={{
-            right: Math.max(effectiveInsets().right + 28, Math.round(windowSize().width * 0.06)),
-            bottom: 8,
+            right: Math.max(effectiveInsets().right + 32, Math.round(windowSize().width * 0.07)),
+            bottom: 6,
+            transform: [{ rotate: "3deg" }],
             pointerEvents: "none",
           }}
         >
-          <View class="rounded-2xl border border-stage-pill-border bg-elevated-glass px-4 py-2.5 flex-row items-center gap-2">
-            <View class="w-2 h-2 rounded-full bg-eye-core shrink-0" />
-            <Text class="text-stage-pill-fg text-sm font-semibold">
+          <View class="rounded-2xl border border-stage-pill-fg bg-eye-core px-4 py-2 flex-row items-center gap-2">
+            <View class="w-2 h-2 rounded-full bg-stage-bg shrink-0" />
+            <Text class="text-stage-bg text-xs font-bold">
               {t("mediaTapToWakeSign")}
             </Text>
           </View>
           {/* Little vertical placard handle/post */}
-          <View class="w-1.5 h-5 rounded-b-full bg-stage-pill-border" />
+          <View class="w-2 h-5 rounded-b-md bg-stage-pill-border" />
         </View>
       </View>
 

@@ -279,10 +279,17 @@ test("youtube-music plugin falls back to alternate search candidate on embed-res
     assert.equal(broker.playbackPresence()?.title, "Restricted Track");
 
     // IFrame reports error 150 (embed disabled) -> auto-switches to alternate candidate
+    // and does NOT keep the unplayable track in playlist
     fake.pushEvent({ kind: "message", payload: { type: "player_error", errorCode: 150 } });
     broker.pumpEvents();
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(broker.playbackPresence()?.title, "Playable Track");
+    fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 1 } });
+    broker.pumpEvents();
+    assert.deepEqual(
+      broker.playbackPresence()?.playlist?.map((t) => t.id),
+      ["vid_playable"],
+    );
   } finally {
     await host.close();
     broker.close();
@@ -320,6 +327,8 @@ test("youtube-music plugin supports repeat_one, repeat_all, shuffle, shuffle_rep
   try {
     await host.setEnabled(YOUTUBE_MUSIC_PLUGIN_ID, true);
     await host.sendCommand(YOUTUBE_MUSIC_PLUGIN_ID, { type: "play_query", query: "A" });
+    fake.pushEvent({ kind: "message", payload: { type: "state", stateCode: 1 } });
+    broker.pumpEvents();
     await host.sendCommand(YOUTUBE_MUSIC_PLUGIN_ID, { type: "play_query", query: "B", enqueue: true });
     assert.equal(broker.playbackPresence()?.playlist?.length, 2);
     assert.equal(broker.playbackPresence()?.playMode, "repeat_all");
