@@ -196,15 +196,8 @@ impl Audio {
             );
             let mut error: *mut AnyObject = ptr::null_mut();
             // Include AVAudioSessionCategoryOptionMixWithOthers (1) so in-app WKWebView
-            // media playback coexists with PlayAndRecord (KWS standby & voice sessions),
-            // and preserve AVAudioSessionCategoryOptionDuckOthers (2) while voice ducking is active.
-            let duck_bit = if crate::media_web_player::is_audio_ducked() {
-                2usize
-            } else {
-                0usize
-            };
-            let category_options = (if capture { 13usize } else { 1usize }) | duck_bit;
-            let configured: bool = msg_send![&audio.session, setCategory: &*category, mode: &*session_mode, options: category_options, error: &mut error];
+            // media playback coexists with PlayAndRecord (KWS standby & voice sessions).
+            let configured: bool = msg_send![&audio.session, setCategory: &*category, mode: &*session_mode, options: if capture { 13usize } else { 1usize }, error: &mut error];
             if !configured {
                 return Err(audio_failure("set_category", error.as_ref()));
             }

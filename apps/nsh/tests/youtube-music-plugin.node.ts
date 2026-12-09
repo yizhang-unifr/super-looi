@@ -189,14 +189,15 @@ test("youtube-music plugin plays tracks, requests voice standby, ducks on wake, 
     broker.pumpEvents();
     assert.equal(presences.at(-1)?.status, "playing");
 
-    // 2. Wake LOOI -> audioFocus becomes "ducked" -> music volume lowers to 15
+    // 2. Wake LOOI -> audioFocus becomes "ducked" -> IFrame pauses cleanly without touching AVAudioSession
     broker.setAudioFocus("ducked");
-    assert.ok(fake.evals.at(-1)?.includes("setVolume(15)"));
+    assert.ok(fake.evals.at(-1)?.includes("pause()"));
     assert.equal(presences.at(-1)?.ducked, true);
 
-    // 3. Return to standby -> audioFocus becomes "full" -> music restores to 85
+    // 3. Return to standby -> audioFocus becomes "full" -> IFrame resumes at target volume 85
     broker.setAudioFocus("full");
     assert.ok(fake.evals.at(-1)?.includes("setVolume(85)"));
+    assert.ok(fake.evals.at(-1)?.includes("resume()"));
     assert.equal(presences.at(-1)?.ducked, false);
 
     // 4. Enqueue second track (should NOT interrupt current playback or request standby)
