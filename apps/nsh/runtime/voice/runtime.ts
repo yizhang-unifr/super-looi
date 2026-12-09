@@ -1392,7 +1392,7 @@ export class VoiceRuntime {
     if (this.closed) return;
     if (this.state.phase === "listening" || this.state.phase === "connecting") {
       this.stop();
-      if (this.state.wakeEnabled) {
+      if (this.state.wakeEnabled && this.options.canAutoStandby?.() !== false) {
         void this.enterStandby();
       }
     }
