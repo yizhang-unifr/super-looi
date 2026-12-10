@@ -23,6 +23,7 @@ mod local_tts;
 mod login_browser;
 mod media_web_player;
 mod oauth_safari;
+mod runtime_host;
 mod schedule_native;
 mod url_opener;
 use app_update::AppUpdateHost;
@@ -77,7 +78,8 @@ fn native(registry: &mut Registry) {
         .class::<ScheduleHost>()
         .class::<CalendarHost>()
         .class::<AppUpdateHost>()
-        .class::<MediaWebPlayerHost>();
+        .class::<MediaWebPlayerHost>()
+        .class::<runtime_host::LooiRuntimeHost>();
 }
 
 #[cfg(target_os = "ios")]

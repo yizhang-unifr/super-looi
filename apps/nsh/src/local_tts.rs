@@ -22,7 +22,8 @@ use pack::{
 };
 
 /// Structured failure preserved across the JS boundary.
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
+#[derive(Clone, Debug, PartialEq, Eq, JsObject, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalTtsFailure {
     pub stage: String,
     pub code: String,
@@ -40,7 +41,8 @@ impl From<TtsError> for LocalTtsFailure {
 }
 
 /// On-disk state of one known local TTS model pack slot.
-#[derive(Clone, Debug, PartialEq, JsObject)]
+#[derive(Clone, Debug, PartialEq, JsObject, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalTtsPackStatus {
     pub id: String,
     pub family: String,
@@ -49,19 +51,25 @@ pub struct LocalTtsPackStatus {
     pub missing_files: Vec<String>,
     pub bytes_on_disk: f64,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_sid: Option<i32>,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_sample_rate: Option<u32>,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_name: Option<String>,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_version: Option<String>,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_error: Option<String>,
 }
 
 /// Pollable download & extraction progress snapshot.
-#[derive(Clone, Debug, PartialEq, JsObject)]
+#[derive(Clone, Debug, PartialEq, JsObject, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalTtsDownloadStatus {
     pub active: bool,
     pub pack_id: String,
@@ -73,15 +81,18 @@ pub struct LocalTtsDownloadStatus {
 }
 
 /// Generic native pack operation result (`installPack`, `removePack`).
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
+#[derive(Clone, Debug, PartialEq, Eq, JsObject, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalTtsOpResult {
     pub ok: bool,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<LocalTtsFailure>,
 }
 
 /// Snapshot of the single resident offline TTS engine.
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
+#[derive(Clone, Debug, PartialEq, Eq, JsObject, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalTtsModelStatus {
     pub loaded: bool,
     pub pack_id: String,
@@ -92,7 +103,8 @@ pub struct LocalTtsModelStatus {
 }
 
 /// Result returned by `LocalTtsHost.loadModel`.
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
+#[derive(Clone, Debug, PartialEq, Eq, JsObject, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalTtsLoadResult {
     pub ok: bool,
     pub pack_id: String,
@@ -100,10 +112,13 @@ pub struct LocalTtsLoadResult {
     pub sample_rate: u32,
     pub num_speakers: u32,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_sid: Option<i32>,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_sample_rate: Option<u32>,
     #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<LocalTtsFailure>,
 }
 
@@ -647,6 +662,347 @@ impl LocalTtsHost {
         })
         .await;
 
+        match outcome {
+            Ok(Ok(generated)) => LocalTtsSynthResult {
+                ok: true,
+                cancelled: generated.cancelled,
+                pcm24k: generated.pcm24k,
+                sample_rate: PLAYBACK_RATE,
+                native_sample_rate: generated.native_sample_rate,
+                duration_ms: generated.duration_ms,
+                synth_ms: generated.synth_ms,
+                rtf: generated.rtf,
+                failure: None,
+            },
+            Ok(Err(error)) => empty_synth_error(error),
+            Err(_) => empty_synth_error(TtsError::new(
+                "local_tts.engine.synthesize",
+                "ERR_LOCAL_TTS_SYNTH_JOIN",
+                "Synthesis worker panicked or exited",
+            )),
+        }
+    }
+}
+
+impl LocalTtsHost {
+    /// Construct an idle local TTS host directly from a canonical `data_dir` for Runtime VM #2.
+    pub(crate) fn from_data_dir(data_dir: &std::path::Path) -> Self {
+        Self {
+            tts_dir: data_dir.join("tts"),
+            engine: Arc::new(tokio::sync::Mutex::new(None)),
+            snapshot: Arc::new(Mutex::new(ModelSnapshot::default())),
+            active_generation: Arc::new(AtomicU64::new(0)),
+            speaking: Arc::new(AtomicBool::new(false)),
+            download_progress: Arc::new(Mutex::new(DownloadProgress::default())),
+            download_cancel: Arc::new(AtomicBool::new(false)),
+            download_notify: Arc::new(Notify::new()),
+            download_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub(crate) async fn install_pack_direct(
+        &self,
+        pack_id: String,
+        url: String,
+        expected_sha256: Option<String>,
+    ) -> LocalTtsOpResult {
+        let Ok(download_guard) = self.download_lock.clone().try_lock_owned() else {
+            return LocalTtsOpResult {
+                ok: false,
+                failure: Some(
+                    TtsError::new(
+                        "local_tts.pack.download",
+                        "ERR_LOCAL_TTS_DOWNLOAD_BUSY",
+                        "Another model pack operation is already in progress",
+                    )
+                    .into(),
+                ),
+            };
+        };
+        let tts_dir = self.tts_dir.clone();
+        let progress = self.download_progress.clone();
+        let cancel = self.download_cancel.clone();
+        let cancel_notify = self.download_notify.clone();
+        let engine = self.engine.clone();
+        let snapshot = self.snapshot.clone();
+        let active_generation = self.active_generation.clone();
+        cancel.store(false, Ordering::Release);
+        let result = tokio::spawn(async move {
+            let _download_guard = download_guard;
+            let staged_res = download_and_stage_pack(
+                tts_dir,
+                pack_id.clone(),
+                url,
+                expected_sha256,
+                progress.clone(),
+                cancel,
+                cancel_notify,
+            )
+            .await;
+            let commit_res = match staged_res {
+                Ok(staged) => {
+                    if snapshot
+                        .lock()
+                        .map(|s| s.loaded && s.pack_id == pack_id)
+                        .unwrap_or(false)
+                    {
+                        active_generation.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let mut engine_guard = engine.lock_owned().await;
+                    if engine_guard.as_ref().is_some_and(|e| e.pack_id == pack_id) {
+                        active_generation.fetch_add(1, Ordering::AcqRel);
+                        let dropped = engine_guard.take();
+                        if let Ok(mut snap) = snapshot.lock() {
+                            *snap = ModelSnapshot::default();
+                        }
+                        let _ = tokio::task::spawn_blocking(move || drop(dropped)).await;
+                    }
+                    match tokio::task::spawn_blocking(move || staged.commit()).await {
+                        Ok(res) => res,
+                        Err(error) => Err(TtsError::new(
+                            "local_tts.pack.install",
+                            "ERR_LOCAL_TTS_INSTALL_JOIN",
+                            format!("Install commit worker failed: {error}"),
+                        )),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            match &commit_res {
+                Ok(()) => update_progress(&progress, |p| {
+                    p.active = false;
+                    p.pack_id = pack_id.clone();
+                    p.stage = "ready".into();
+                }),
+                Err(error) => update_progress(&progress, |p| {
+                    p.active = false;
+                    p.pack_id = pack_id.clone();
+                    p.stage = "error".into();
+                    p.error_code = error.code.clone();
+                    p.error_reason = error.reason.clone();
+                }),
+            }
+            commit_res
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => LocalTtsOpResult {
+                ok: true,
+                failure: None,
+            },
+            Ok(Err(error)) => LocalTtsOpResult {
+                ok: false,
+                failure: Some(error.into()),
+            },
+            Err(error) => LocalTtsOpResult {
+                ok: false,
+                failure: Some(
+                    TtsError::new(
+                        "local_tts.pack.download",
+                        "ERR_LOCAL_TTS_DOWNLOAD_JOIN",
+                        format!("Download background worker failed: {error}"),
+                    )
+                    .into(),
+                ),
+            },
+        }
+    }
+
+    pub(crate) async fn remove_pack_direct(&self, pack_id: String) -> LocalTtsOpResult {
+        let Ok(_download_guard) = self.download_lock.clone().try_lock_owned() else {
+            return LocalTtsOpResult {
+                ok: false,
+                failure: Some(
+                    TtsError::new(
+                        "local_tts.pack.remove",
+                        "ERR_LOCAL_TTS_DOWNLOAD_BUSY",
+                        "Cannot remove model pack while a download is in progress",
+                    )
+                    .into(),
+                ),
+            };
+        };
+        if self
+            .snapshot
+            .lock()
+            .map(|s| s.loaded && s.pack_id == pack_id)
+            .unwrap_or(false)
+        {
+            self.active_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        let mut engine_guard = self.engine.clone().lock_owned().await;
+        if engine_guard.as_ref().is_some_and(|e| e.pack_id == pack_id) {
+            self.active_generation.fetch_add(1, Ordering::AcqRel);
+            let dropped = engine_guard.take();
+            if let Ok(mut snap) = self.snapshot.lock() {
+                *snap = ModelSnapshot::default();
+            }
+            let _ = tokio::task::spawn_blocking(move || drop(dropped)).await;
+        }
+        let tts_dir = self.tts_dir.clone();
+        let result = tokio::task::spawn_blocking(move || remove_pack_dir(&tts_dir, &pack_id))
+            .await
+            .map_err(|_| {
+                TtsError::new(
+                    "local_tts.pack.remove",
+                    "ERR_LOCAL_TTS_REMOVE_JOIN",
+                    "Model removal worker failed",
+                )
+            });
+        drop(engine_guard);
+        match result {
+            Ok(Ok(())) => LocalTtsOpResult {
+                ok: true,
+                failure: None,
+            },
+            Ok(Err(error)) | Err(error) => LocalTtsOpResult {
+                ok: false,
+                failure: Some(error.into()),
+            },
+        }
+    }
+
+    pub(crate) async fn load_model_direct(&self, pack_id: String) -> LocalTtsLoadResult {
+        self.active_generation.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.engine.clone().lock_owned().await;
+        if let Some(previous) = guard.take() {
+            if let Ok(mut snap) = self.snapshot.lock() {
+                *snap = ModelSnapshot::default();
+            }
+            let _ = tokio::task::spawn_blocking(move || drop(previous)).await;
+        }
+        let tts_dir = self.tts_dir.clone();
+        let pack_id_for_load = pack_id.clone();
+        let load_outcome = tokio::task::spawn_blocking(move || {
+            let resolved = resolve_pack_for_load(&tts_dir, &pack_id_for_load)?;
+            let (manifest_sid, manifest_sample_rate) = match &resolved.files {
+                ResolvedPackFiles::Vits {
+                    manifest: Some(m), ..
+                } => (Some(m.sid), m.sample_rate),
+                _ => (None, None),
+            };
+            let loaded = OfflineTtsEngine::load(&resolved)?;
+            Ok::<_, TtsError>((loaded, manifest_sid, manifest_sample_rate))
+        })
+        .await;
+        let (loaded, manifest_sid, manifest_sample_rate) = match load_outcome {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(error)) => return empty_load_error(&pack_id, error),
+            Err(_) => {
+                return empty_load_error(
+                    &pack_id,
+                    TtsError::new(
+                        "local_tts.engine.load",
+                        "ERR_LOCAL_TTS_LOAD_JOIN",
+                        "Model load worker panicked or exited",
+                    ),
+                );
+            }
+        };
+        let sample_rate = loaded.sample_rate;
+        let num_speakers = loaded.num_speakers;
+        let family = loaded.family.as_str().to_owned();
+        if let Ok(mut snap) = self.snapshot.lock() {
+            *snap = ModelSnapshot {
+                loaded: true,
+                pack_id: pack_id.clone(),
+                family: family.clone(),
+                sample_rate,
+                num_speakers,
+            };
+        }
+        *guard = Some(loaded);
+        LocalTtsLoadResult {
+            ok: true,
+            pack_id,
+            family,
+            sample_rate,
+            num_speakers,
+            manifest_sid,
+            manifest_sample_rate,
+            failure: None,
+        }
+    }
+
+    pub(crate) async fn unload_model_direct(&self) -> LocalTtsModelStatus {
+        self.active_generation.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.engine.clone().lock_owned().await;
+        if let Some(previous) = guard.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(previous)).await;
+        }
+        if let Ok(mut snap) = self.snapshot.lock() {
+            *snap = ModelSnapshot::default();
+        }
+        LocalTtsModelStatus {
+            loaded: false,
+            pack_id: String::new(),
+            family: String::new(),
+            sample_rate: 0,
+            num_speakers: 0,
+            speaking: self.speaking.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) async fn synthesize_direct(
+        &self,
+        text: String,
+        sid: i32,
+        speed: f64,
+        lang: Option<String>,
+        num_steps: Option<i32>,
+        silence_scale: Option<f64>,
+    ) -> LocalTtsSynthResult {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return empty_synth_error(TtsError::new(
+                "local_tts.engine.synthesize",
+                "ERR_LOCAL_TTS_EMPTY_TEXT",
+                "Cannot synthesize empty text",
+            ));
+        }
+        let my_generation = self.active_generation.load(Ordering::Acquire);
+        let guard = self.engine.clone().lock_owned().await;
+        if self.active_generation.load(Ordering::Acquire) != my_generation {
+            return LocalTtsSynthResult {
+                ok: true,
+                cancelled: true,
+                pcm24k: Vec::new(),
+                sample_rate: PLAYBACK_RATE,
+                native_sample_rate: 0,
+                duration_ms: 0.0,
+                synth_ms: 0.0,
+                rtf: 0.0,
+                failure: None,
+            };
+        }
+        if guard.is_none() {
+            return empty_synth_error(TtsError::new(
+                "local_tts.engine.synthesize",
+                "ERR_LOCAL_TTS_NOT_LOADED",
+                "No local TTS model is currently loaded",
+            ));
+        }
+        self.speaking.store(true, Ordering::Release);
+        let reset = SpeakingReset(self.speaking.clone());
+        let active_gen_worker = self.active_generation.clone();
+        let steps = num_steps.unwrap_or(0);
+        let silence = silence_scale.unwrap_or(0.2) as f32;
+        let speed_f32 = speed as f32;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _reset = reset;
+            let engine_ref = guard.as_ref().expect("checked loaded");
+            engine_ref.generate(
+                &trimmed,
+                sid,
+                speed_f32,
+                lang.as_deref(),
+                steps,
+                silence,
+                &active_gen_worker,
+                my_generation,
+            )
+        })
+        .await;
         match outcome {
             Ok(Ok(generated)) => LocalTtsSynthResult {
                 ok: true,
