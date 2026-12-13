@@ -795,7 +795,7 @@ test("CascadedVoiceSession routes localAsrModel (whisper-small / whisper-turbo /
   }
 });
 
-test("runCascadedLlmTurn falls back to manager resolveTierPlan('main') when envelope.tiers.main is unset, and emitCascadedSessionFailure localizes ERR_LLM_UNCONFIGURED", async () => {
+test("runCascadedLlmTurn falls back to manager resolveTierPlan('main') when envelope.tiers.main is unset, and emitCascadedSessionFailure localizes unconfigured and interrupted errors", async () => {
   await withMockServer(async (req, res) => {
     for await (const _ of req) {}
     res.writeHead(200, { "Content-Type": "text/event-stream" });
