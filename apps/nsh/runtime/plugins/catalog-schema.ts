@@ -5,9 +5,9 @@ import type { PluginManifest } from "./contracts.js";
 export const PLUGIN_CATALOG_TAG = "plugins-catalog";
 export const PLUGIN_CATALOG_ASSET_NAME = "catalog.json";
 export const PLUGIN_CATALOG_URL =
-  `https://github.com/GrinZero/super-looi/releases/download/${PLUGIN_CATALOG_TAG}/${PLUGIN_CATALOG_ASSET_NAME}`;
+  `https://github.com/yizhang-unifr/super-looi/releases/download/${PLUGIN_CATALOG_TAG}/${PLUGIN_CATALOG_ASSET_NAME}`;
 export const PLUGIN_CATALOG_RELEASE_HTML_URL =
-  `https://github.com/GrinZero/super-looi/releases/tag/${PLUGIN_CATALOG_TAG}`;
+  `https://github.com/yizhang-unifr/super-looi/releases/tag/${PLUGIN_CATALOG_TAG}`;
 export const PLUGIN_CATALOG_SCHEMA_VERSION = 1 as const;
 
 export type PluginCatalogSourceTrust = "official" | "community" | "third_party";
@@ -24,7 +24,7 @@ export interface PluginCatalogSourceMetadata {
 export const OFFICIAL_PLUGIN_CATALOG_SOURCE: PluginCatalogSourceMetadata = {
   id: "official",
   name: "Super LOOI Official Plugins",
-  homepage: "https://github.com/GrinZero/super-looi",
+  homepage: "https://github.com/yizhang-unifr/super-looi",
   maintainer: "Super LOOI",
   trust: "official",
 };

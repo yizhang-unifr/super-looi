@@ -295,13 +295,20 @@ mod imp {
             }
         }
     }
+    fn optimal_asr_threads() -> i32 {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        (cores / 2).clamp(2, 4) as i32
+    }
+
     pub fn load_sensevoice(dir: &Path) -> Result<Box<dyn SenseVoiceBackend>, String> {
         let mut cfg: OfflineRecognizerConfig = unsafe { std::mem::zeroed() };
         cfg.feat_config = FeatureConfig {
             sample_rate: 16000,
             feature_dim: 80,
         };
-        cfg.model_config.num_threads = 2;
+        cfg.model_config.num_threads = optimal_asr_threads();
         cfg.model_config.provider = c"cpu".as_ptr();
         cfg.decoding_method = c"greedy_search".as_ptr();
 
@@ -378,8 +385,13 @@ mod imp {
                     samples.as_ptr(),
                     samples.len() as i32,
                 );
+                let mut decoded_any = false;
                 while SherpaOnnxIsOnlineStreamReady(self.recognizer, self.stream) != 0 {
                     SherpaOnnxDecodeOnlineStream(self.recognizer, self.stream);
+                    decoded_any = true;
+                }
+                if !decoded_any {
+                    return Ok(None);
                 }
                 let r = SherpaOnnxGetOnlineStreamResult(self.recognizer, self.stream);
                 let txt = if !r.is_null() && !(*r).text.is_null() {
@@ -438,7 +450,7 @@ mod imp {
         cfg.decoding_method = c"greedy_search".as_ptr();
         cfg.enable_endpoint = 1;
         cfg.r1 = 2.4;
-        cfg.r2 = 1.2;
+        cfg.r2 = 0.5;
         cfg.r3 = 20.0;
         let rec = unsafe { SherpaOnnxCreateOnlineRecognizer(&cfg) };
         if rec.is_null() {

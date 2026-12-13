@@ -39,7 +39,7 @@ import { compareSemVer } from "../runtime/plugins/semver.js";
 import type { PluginManifest } from "../runtime/plugins/shared-types.js";
 
 const STABLE_SEMVER_RE = /^\d+\.\d+\.\d+$/;
-const REPO_HTML_BASE = "https://github.com/GrinZero/super-looi";
+const REPO_HTML_BASE = "https://github.com/yizhang-unifr/super-looi";
 
 export interface PluginReleasePlanItem {
   readonly id: string;

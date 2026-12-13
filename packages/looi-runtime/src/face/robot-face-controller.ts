@@ -133,6 +133,33 @@ export class RobotFaceController {
     };
   }
 
+  public getPluginLayerSummary(): {
+    foreground: { expression: FaceExpression | null; gaze: EyeGaze | null };
+    background: { expression: FaceExpression | null; gaze: EyeGaze | null };
+  } {
+    const pickLayer = (priority: FacePriorityLevel) => {
+      let bestExpr: InternalFaceLease | null = null;
+      let bestGaze: InternalFaceLease | null = null;
+      for (const lease of this.leases.values()) {
+        if (lease.released || lease.priority !== priority) continue;
+        if (lease.expression !== null && (!bestExpr || lease.seq > bestExpr.seq)) {
+          bestExpr = lease;
+        }
+        if (lease.gaze !== null && (!bestGaze || lease.seq > bestGaze.seq)) {
+          bestGaze = lease;
+        }
+      }
+      return {
+        expression: bestExpr ? bestExpr.expression : null,
+        gaze: bestGaze?.gaze ? { ...bestGaze.gaze } : null,
+      };
+    };
+    return {
+      foreground: pickLayer(FACE_PRIORITY.PLUGIN_FOREGROUND),
+      background: pickLayer(FACE_PRIORITY.PLUGIN_BACKGROUND),
+    };
+  }
+
   public setBodyState(state: BodySupervisorState): void {
     this.bodyState = state;
   }

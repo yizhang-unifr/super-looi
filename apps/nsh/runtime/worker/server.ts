@@ -146,7 +146,7 @@ export class WorkerRuntimeServer {
     this.pluginFaceDriver = new RobotFaceController({
       onStateChange: () => {
         emitEvent(
-          { type: "face.plugin_lease", lease: this.pluginFaceDriver.getState() },
+          { type: "face.plugin_lease", lease: this.pluginFaceDriver.getPluginLayerSummary() },
           { urgent: false, coalesceKey: "face.plugin_lease" },
         );
       },
@@ -367,6 +367,18 @@ export class WorkerRuntimeServer {
       audio: this.audio,
       connect: connectWorkerWebSocket as any,
       tracer: this.runtime.tracer,
+      llmModelManager: () => this.runtime.agent.models,
+      canAutoStandby: () => {
+        const mediaStatus = this.runtime.plugins.mediaPlaybackPresence()?.status;
+        return (
+          this.uiContext.lifecycle === "active" &&
+          (this.uiContext.activeSpace === "face" || this.uiContext.activeSpace === "voice") &&
+          !this.uiContext.homeLoggingIn &&
+          !this.uiContext.oauthRunning &&
+          mediaStatus !== "playing" &&
+          mediaStatus !== "buffering"
+        );
+      },
       cascadedModelsDir: "/home/voice-models",
       wakeAckCacheDir: "/home/voice-wake-ack",
       conversationId: () => this.runtime.agent.voiceConversationId(),
@@ -441,6 +453,11 @@ export class WorkerRuntimeServer {
       assembleVoiceTurn: (text: string) => this.runtime.plugins.assembleVoiceTurn(text),
       onState: (state: VoiceState) => {
         this.voiceState = state;
+        const voiceNeedsDucking =
+          state.phase === "connecting" ||
+          state.phase === "listening" ||
+          state.phase === "speaking";
+        this.runtime.plugins.setMediaAudioFocus(voiceNeedsDucking ? "ducked" : "full");
         emitEvent(
           {
             type: "voice.state",
@@ -846,6 +863,7 @@ export class WorkerRuntimeServer {
       cascadedModels: this.voice.cascadedModelsStatus(),
       appUpdate: this.runtime.updates.snapshot(),
       mediaPlayback: this.runtime.plugins.mediaPlaybackPresence(),
+      pluginFaceLease: this.pluginFaceDriver.getPluginLayerSummary(),
       localTts: this.localTts.snapshot(),
       videoLogin: this.videoLogin,
       videoAuth: this.videoAuth,

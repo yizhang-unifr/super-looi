@@ -110,7 +110,7 @@ try {
     define["process.env.LOOI_CODEX_HELPER_URL"] = JSON.stringify(
       isDevelopment
         ? `file:/workspace/.looi-plugin-tools/${digest}`
-        : `https://github.com/GrinZero/super-looi/releases/download/${PLUGIN_CATALOG_TAG}/${helperName}`,
+        : `https://github.com/yizhang-unifr/super-looi/releases/download/${PLUGIN_CATALOG_TAG}/${helperName}`,
     );
     define["process.env.LOOI_CODEX_HELPER_SHA256"] = JSON.stringify(digest);
   }

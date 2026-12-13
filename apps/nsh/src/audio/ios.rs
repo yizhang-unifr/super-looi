@@ -184,13 +184,13 @@ impl Audio {
                 interrupted: Arc::new(AtomicBool::new(false)),
                 observers: Vec::new(),
             };
-            let wake_doa_enabled = audio
+            let use_stereo_doa = audio
                 .shared
                 .lock()
-                .map(|s| s.wake_doa_enabled)
-                .unwrap_or(true);
+                .map(|s| s.wake_doa_enabled && s.mode == super::CaptureMode::KwsStandby)
+                .unwrap_or(false);
             let policy =
-                super::ios_policy::resolve_ios_capture_policy(mode, capture, wake_doa_enabled);
+                super::ios_policy::resolve_ios_capture_policy(mode, capture, use_stereo_doa);
             let mut ios_stereo = None;
             if policy.stereo_session {
                 let stereo_info = ios_doa::configure_stereo_session(true)?;
