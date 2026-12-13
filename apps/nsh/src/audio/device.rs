@@ -49,6 +49,15 @@ impl VoiceAudio {
     }
 
     fn start_device(&mut self, capture: bool, resume_focus: bool) -> Result<(), String> {
+        self.start_device_with_mode(capture, resume_focus, CaptureMode::RealtimeCapture)
+    }
+
+    fn start_device_with_mode(
+        &mut self,
+        capture: bool,
+        resume_focus: bool,
+        initial_mode: CaptureMode,
+    ) -> Result<(), String> {
         if !resume_focus
             && AUDIO_OWNER
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -61,6 +70,7 @@ impl VoiceAudio {
         // they can never decrement a subsequent session's playback counters.
         let mut init_buffers = AudioBuffers::default();
         init_buffers.wake_doa_enabled = self.wake_doa_enabled;
+        init_buffers.switch_mode(initial_mode);
         self.shared = Arc::new(Mutex::new(init_buffers));
         if let Ok(mut active) = self.active_shared.lock() {
             *active = self.shared.clone();
@@ -74,7 +84,15 @@ impl VoiceAudio {
             Ok(native) => {
                 self.native = Some(native);
                 self.capture = capture;
-                self.device_wake_doa_enabled = self.wake_doa_enabled;
+                #[cfg(target_os = "ios")]
+                {
+                    self.device_wake_doa_enabled =
+                        self.wake_doa_enabled && initial_mode == CaptureMode::KwsStandby;
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    self.device_wake_doa_enabled = self.wake_doa_enabled;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -136,19 +154,27 @@ impl VoiceAudio {
     }
 
     pub(super) fn restart_standby_device(&mut self) -> Result<(), String> {
+        self.restart_device_for_mode(CaptureMode::KwsStandby)
+    }
+
+    fn restart_device_for_mode(
+        &mut self,
+        target_mode: CaptureMode,
+    ) -> Result<(), String> {
         let old_shared = self.shared.clone();
         self.native.take();
         let mut init_buffers = AudioBuffers::default();
         init_buffers.wake_doa_enabled = self.wake_doa_enabled;
-        init_buffers.switch_mode(CaptureMode::KwsStandby);
-        self.shared = Arc::new(Mutex::new(init_buffers));
-        if let Ok(mut active) = self.active_shared.lock() {
-            *active = self.shared.clone();
-        }
         if let Ok(mut prev) = old_shared.lock() {
+            init_buffers.preserve_wake_detection_from(&mut prev);
             prev.retired = true;
             prev.kws_notify.notify_all();
             prev.gate_notify.notify_all();
+        }
+        init_buffers.switch_mode(target_mode);
+        self.shared = Arc::new(Mutex::new(init_buffers));
+        if let Ok(mut active) = self.active_shared.lock() {
+            *active = self.shared.clone();
         }
         #[cfg(target_os = "android")]
         let started = platform::Audio::start(self.shared.clone(), self.aec_mode, true, false);
@@ -158,7 +184,15 @@ impl VoiceAudio {
             Ok(native) => {
                 self.native = Some(native);
                 self.capture = true;
-                self.device_wake_doa_enabled = self.wake_doa_enabled;
+                #[cfg(target_os = "ios")]
+                {
+                    self.device_wake_doa_enabled =
+                        self.wake_doa_enabled && target_mode == CaptureMode::KwsStandby;
+                }
+                #[cfg(not(target_os = "ios"))]
+                {
+                    self.device_wake_doa_enabled = self.wake_doa_enabled;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -170,6 +204,9 @@ impl VoiceAudio {
                     buffers.sync_wake_ring_flags();
                 }
                 if let Some(mut worker) = self.kws_worker.take() {
+                    worker.stop(&self.shared);
+                }
+                if let Some(mut worker) = self.gate_worker.take() {
                     worker.stop(&self.shared);
                 }
                 self.release_owner();

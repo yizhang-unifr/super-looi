@@ -96,6 +96,7 @@ export interface RuntimeHydrationPayload {
   readonly cascadedModels: unknown;
   readonly appUpdate: unknown;
   readonly mediaPlayback?: unknown;
+  readonly pluginFaceLease?: unknown;
   readonly localTts?: unknown;
   readonly videoLogin: unknown;
   readonly videoAuth: unknown;

@@ -100,6 +100,14 @@ impl Default for AudioBuffers {
     allow(dead_code)
 )]
 impl AudioBuffers {
+    pub(super) fn preserve_wake_detection_from(&mut self, prev: &mut AudioBuffers) {
+        self.wake_seq = prev.wake_seq;
+        self.detected_wake_word = prev.detected_wake_word.take();
+        self.detected_wake_seq = prev.detected_wake_seq.take();
+        self.detected_wake_doa = prev.detected_wake_doa.take();
+        self.detected_wake_doa_seq = prev.detected_wake_doa_seq.take();
+    }
+
     pub(super) fn sync_wake_ring_flags(&self) {
         let rec = self.wake_doa_enabled
             && self.doa_available

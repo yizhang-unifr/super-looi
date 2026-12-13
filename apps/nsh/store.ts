@@ -74,6 +74,7 @@ import {
   type RuntimeClient,
   type RemoteRuntimeBridge,
   RobotFaceController,
+  FACE_PRIORITY,
   isWithinQuietHours,
   type BodyConfiguration,
   type BodyControlAction,
@@ -1009,6 +1010,14 @@ export function createAppStore() {
   const driver = new RobotFaceController({
     onStateChange: () => syncFaceVisualState(),
   });
+  const pluginFgFaceLease = driver.acquireLayerLease(FACE_PRIORITY.PLUGIN_FOREGROUND);
+  const pluginBgFaceLease = driver.acquireLayerLease(FACE_PRIORITY.PLUGIN_BACKGROUND);
+  const applyPluginFaceLease = (lease: any) => {
+    pluginFgFaceLease.setExpression(lease?.foreground?.expression ?? null);
+    pluginFgFaceLease.setGaze(lease?.foreground?.gaze ?? null);
+    pluginBgFaceLease.setExpression(lease?.background?.expression ?? null);
+    pluginBgFaceLease.setGaze(lease?.background?.gaze ?? null);
+  };
   driver.attachRecipeSyncBridge((id, recipe) => {
     if (recipe) {
       registerDynamicFaceRecipe(id, recipe);
@@ -1748,6 +1757,9 @@ export function createAppStore() {
             clearDynamicFaceRecipe(expressionId as `plugin:${string}:${string}`);
           }
         },
+        onFacePluginLease: (lease) => {
+          if (alive) applyPluginFaceLease(lease);
+        },
         onProactiveVisual: (title, body) => {
           if (!alive || lifecycle() !== "active") return;
           flashScheduleExpression("task_verified", 2200);
@@ -1798,6 +1810,9 @@ export function createAppStore() {
       voice = bridge.voice as VoiceRuntime;
       localTts = bridge.localTts;
       mediaPlayback.set(opened.plugins.mediaPlaybackPresence());
+      if (initial.pluginFaceLease) {
+        applyPluginFaceLease(initial.pluginFaceLease);
+      }
       if (bridge.localTts?.snapshot()) {
         localTtsState.set(bridge.localTts.snapshot());
       }
@@ -1986,6 +2001,8 @@ export function createAppStore() {
     if (taskActivityCoalesceTimer) clearTimeout(taskActivityCoalesceTimer);
     homeLogin?.cancel();
     driver.attachRecipeSyncBridge(undefined);
+    pluginFgFaceLease.release();
+    pluginBgFaceLease.release();
     driver.dispose();
     // Detach UI subscriptions only: process-global Runtime VM #2 keeps running background tasks.
     runtimeClient?.detach();
