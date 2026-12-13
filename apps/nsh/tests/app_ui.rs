@@ -411,6 +411,7 @@ fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() 
     app.press("local-tts-read-replies-toggle")?;
     app.press("local-tts-language-select")?;
     app.press("English")?;
+    app.wait_for_gone("日本語", Duration::from_secs(2))?;
     app.wait_until(
         "local tts preferences saved",
         Duration::from_secs(5),

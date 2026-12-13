@@ -168,12 +168,12 @@ export function VoiceSpaceView(props: {
                 </View>
               </If>
             </View>
+
+            {/* Section 4: On-device Local TTS Engine */}
+            <LocalTtsSection store={props.store} />
           </View>
         </Scroll>
       </View>
-
-      {/* Section 4: On-device Local TTS Engine */}
-      <LocalTtsSection store={props.store} />
     </View>
   );
 }
