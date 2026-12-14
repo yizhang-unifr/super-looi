@@ -140,6 +140,12 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("looi_media_web_player");
+        println!("cargo:rerun-if-changed=native/ios/WorkspaceShare.m");
+        cc::Build::new()
+            .file("native/ios/WorkspaceShare.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("looi_workspace_share");
         for framework in [
             "UIKit",
             "WebKit",

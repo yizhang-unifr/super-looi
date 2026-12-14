@@ -96,6 +96,8 @@ UISupportedInterfaceOrientations = [
   "UIInterfaceOrientationLandscapeRight",
 ]
 UIRequiresFullScreen = true
+UIFileSharingEnabled = true
+LSSupportsOpeningDocumentsInPlace = true
 
 [package.metadata.nsh.android]
 permissions = [

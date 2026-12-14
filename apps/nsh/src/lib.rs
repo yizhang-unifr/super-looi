@@ -26,6 +26,7 @@ mod oauth_safari;
 mod runtime_host;
 mod schedule_native;
 mod url_opener;
+mod workspace_files;
 use app_update::AppUpdateHost;
 use audio::VoiceAudio;
 use ble::LooiBle;
@@ -37,6 +38,7 @@ use login_browser::MiotLoginBrowser;
 use media_web_player::MediaWebPlayerHost;
 use schedule_native::ScheduleHost;
 use url_opener::UrlOpener;
+use workspace_files::WorkspaceFileHost;
 
 /// Returns a monotonic clock timestamp in milliseconds shared across camera and IMU pipelines.
 pub(crate) fn host_monotonic_ms() -> f64 {
@@ -81,6 +83,7 @@ fn native(registry: &mut Registry) {
         .class::<CalendarHost>()
         .class::<AppUpdateHost>()
         .class::<MediaWebPlayerHost>()
+        .class::<WorkspaceFileHost>()
         .class::<runtime_host::LooiRuntimeHost>();
 }
 

@@ -46,6 +46,7 @@ import {
 import {
   LooiRuntimeHost,
   MiotLoginBrowser,
+  WorkspaceFileHost,
 } from "super-looi/native";
 import {
   appendTaskShellOutput,
@@ -132,7 +133,28 @@ import {
 import { buildWorkItemAdvancePrompt } from "./ui/work-item-view-model";
 type TraceContext = { traceId: string; parentSpanId?: string; traceName: string; sessionId?: string };
 
-export type TasksSubView = "checklist" | "sessions";
+export type TasksSubView = "checklist" | "sessions" | "files";
+export interface WorkspaceFileListItem {
+  readonly virtualPath: string;
+  readonly name: string;
+  readonly root: string;
+  readonly sizeBytes: number;
+  readonly modifiedAtMs: number;
+  readonly isText: boolean;
+}
+export interface WorkspaceFilePreviewItem {
+  readonly virtualPath: string;
+  readonly name: string;
+  readonly content: string;
+  readonly sizeBytes: number;
+  readonly truncated: boolean;
+  readonly isBinary: boolean;
+}
+export interface WorkspaceFileSyncInfo {
+  readonly supported: boolean;
+  readonly syncedCount: number;
+  readonly destinationLabel: string;
+}
 
 export type TraceExportUiFeedback = {
   readonly kind: "success" | "warning" | "error";
@@ -943,6 +965,22 @@ export function createAppStore() {
   let bodyDriveOperation = 0;
   let bodyConnectionOperation = 0;
   const tasksSubView = signal<TasksSubView>("checklist");
+  const workspaceFiles = signal<WorkspaceFileListItem[]>([]);
+  const selectedWorkspaceFile = signal<WorkspaceFilePreviewItem | null>(null);
+  const workspaceFilesLoading = signal(false);
+  const workspaceFileSharing = signal(false);
+  const workspaceFilesSyncInfo = signal<WorkspaceFileSyncInfo | null>(null);
+  let workspaceFileHost: WorkspaceFileHost | undefined;
+  const ensureWorkspaceFileHost = (): WorkspaceFileHost | undefined => {
+    if (workspaceFileHost) return workspaceFileHost;
+    try {
+      workspaceFileHost = new WorkspaceFileHost();
+      return workspaceFileHost;
+    } catch (error) {
+      notify(nativeErrorReason(error));
+      return undefined;
+    }
+  };
   const workItems = signal<WorkItemSummary[]>([]);
   const selectedWorkItemId = signal<string | undefined>(undefined);
   const selectedWorkItem = signal<WorkItem | undefined>(undefined);
@@ -4635,6 +4673,12 @@ export function createAppStore() {
         notify(feedback.title);
         return feedback;
       }
+      try {
+        const synced = ensureWorkspaceFileHost()?.syncToFilesApp();
+        if (synced) workspaceFilesSyncInfo.set(synced);
+      } catch (error) {
+        notify(nativeErrorReason(error));
+      }
       const feedback: TraceExportUiFeedback = {
         kind: "success",
         title: t("traceExportedFileTitle"),
@@ -4647,11 +4691,95 @@ export function createAppStore() {
       notify(feedback.title);
       return feedback;
     },
+    workspaceFiles: () => workspaceFiles(),
+    selectedWorkspaceFile: () => selectedWorkspaceFile(),
+    workspaceFilesLoading: () => workspaceFilesLoading(),
+    workspaceFileSharing: () => workspaceFileSharing(),
+    workspaceFilesSyncInfo: () => workspaceFilesSyncInfo(),
+    refreshWorkspaceFiles(syncFilesApp = true) {
+      const host = ensureWorkspaceFileHost();
+      if (!host) return;
+      workspaceFilesLoading.set(true);
+      try {
+        if (syncFilesApp) {
+          try {
+            workspaceFilesSyncInfo.set(host.syncToFilesApp());
+          } catch (error) {
+            notify(nativeErrorReason(error));
+          }
+        }
+        const entries = host.list();
+        workspaceFiles.set(entries);
+        const currentPath = selectedWorkspaceFile()?.virtualPath;
+        const nextPath =
+          currentPath && entries.some((entry) => entry.virtualPath === currentPath)
+            ? currentPath
+            : entries[0]?.virtualPath;
+        if (nextPath) {
+          try {
+            selectedWorkspaceFile.set(host.readPreview(nextPath));
+          } catch (error) {
+            selectedWorkspaceFile.set(null);
+            notify(nativeErrorReason(error));
+          }
+        } else {
+          selectedWorkspaceFile.set(null);
+        }
+      } catch (error) {
+        notify(nativeErrorReason(error));
+      } finally {
+        workspaceFilesLoading.set(false);
+      }
+    },
+    selectWorkspaceFile(virtualPath: string) {
+      const host = ensureWorkspaceFileHost();
+      if (!host) return;
+      try {
+        selectedWorkspaceFile.set(host.readPreview(virtualPath));
+      } catch (error) {
+        notify(nativeErrorReason(error));
+      }
+    },
+    async shareWorkspaceFile(virtualPath: string) {
+      const host = ensureWorkspaceFileHost();
+      if (!host || workspaceFileSharing()) return;
+      workspaceFileSharing.set(true);
+      try {
+        const result = await host.shareFile(virtualPath);
+        if (result.shared) {
+          notify(t("workspaceFileSharedToast"));
+        } else if (result.failure) {
+          notify(
+            t("workspaceFileShareFailedToast", {
+              reason: `[${result.failure.stage} ${result.failure.code}] ${result.failure.reason}`,
+            }),
+          );
+        }
+      } catch (error) {
+        notify(t("workspaceFileShareFailedToast", { reason: nativeErrorReason(error) }));
+      } finally {
+        workspaceFileSharing.set(false);
+      }
+    },
+    async copyWorkspaceFileContent() {
+      const preview = selectedWorkspaceFile();
+      if (!preview || preview.isBinary || !preview.content) return;
+      try {
+        const status = await Clipboard.writeText(preview.content);
+        if (status !== "failed") {
+          notify(t("workspaceFileCopiedToast"));
+        }
+      } catch (error) {
+        notify(nativeErrorReason(error));
+      }
+    },
     tasksSubView: () => tasksSubView(),
     setTasksSubView(view: TasksSubView) {
       tasksSubView.set(view);
       if (view === "sessions" && ready()) {
         api.refreshTasks(tasks().offset);
+      } else if (view === "files") {
+        api.refreshWorkspaceFiles(true);
       }
     },
     workItems: () => workItems(),
