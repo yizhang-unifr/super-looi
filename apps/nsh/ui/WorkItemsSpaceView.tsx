@@ -41,6 +41,11 @@ export function TasksContextBar(props: { store: ReturnType<typeof createAppStore
       showDot: runningSessions() > 0,
       ready: !sessionsWaitingUser(),
     },
+    {
+      value: "files" as const,
+      label: t("workspaceFilesTab"),
+      testID: "tasks-tab-files",
+    },
   ];
 
   return (
@@ -58,8 +63,18 @@ export function TasksContextBar(props: { store: ReturnType<typeof createAppStore
             icon="refresh"
             label={t("refresh")}
             testID="refresh-tasks-btn"
-            disabled={!props.store.ready()}
-            onPress={() => props.store.refreshTasks(props.store.tasks().offset)}
+            disabled={
+              props.store.tasksSubView() === "files"
+                ? props.store.workspaceFilesLoading()
+                : !props.store.ready()
+            }
+            onPress={() => {
+              if (props.store.tasksSubView() === "files") {
+                props.store.refreshWorkspaceFiles(true);
+              } else {
+                props.store.refreshTasks(props.store.tasks().offset);
+              }
+            }}
           />
         }
       >
