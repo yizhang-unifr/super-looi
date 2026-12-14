@@ -1348,8 +1348,11 @@ export class PiTaskRunner {
       this.session?.dispose();
       this.interactionGate.cancelPending();
       delete task.interaction;
-      host.updateTask(task);
-      host.onFinished(task.id);
+      try {
+        host.updateTask(task);
+      } finally {
+        host.onFinished(task.id);
+      }
     }
   }
 }

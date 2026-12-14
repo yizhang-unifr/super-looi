@@ -4526,6 +4526,12 @@ export function createAppStore() {
         }
         const stopped = await runtime.agent.cancelTask(taskId, cancelReason);
         if (alive) {
+          if (["succeeded", "failed", "cancelled"].includes(stopped.state) || stopped.confirmed) {
+            activeTasks.update((items) => items.filter((item) => item.id !== taskId));
+            if (status() === "@looi:runtimeAgentIsThinking") {
+              status.set("@looi:runtimeTaskStopped");
+            }
+          }
           refreshTaskActivity(true);
           syncScheduleSync();
           if (stopped.confirmed) notify(t("taskLiveCancelledNotice"));
@@ -5697,6 +5703,12 @@ export function createAppStore() {
       } finally {
         if (alive) {
           textTaskRunning.set(false);
+          if (activeSendTaskId) {
+            activeTasks.update((items) => items.filter((item) => item.id !== activeSendTaskId));
+          }
+          if (status() === "@looi:runtimeAgentIsThinking") {
+            status.set("@looi:runtimeStandingBy");
+          }
           voiceTaskCoordinator?.notifyExternalIdle();
           if (activeSendTaskId) clearInteractionsForTask(activeSendTaskId);
           else if (activeVoiceTaskCount() === 0) clearInteractionsBySource("foreground");
