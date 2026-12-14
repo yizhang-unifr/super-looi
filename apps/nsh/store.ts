@@ -4564,7 +4564,7 @@ export function createAppStore() {
           detail: "[stage=trace.export.clipboard code=ERR_RUNTIME_UNAVAILABLE] Runtime is not ready",
         };
       }
-      const prepared = runtime.traceExport.prepareClipboardExport(taskId);
+      const prepared = await Promise.resolve(runtime.traceExport.prepareClipboardExport(taskId));
       if (!prepared.ok) {
         if (prepared.code === "ERR_TRACE_CLIPBOARD_TOO_LARGE") {
           const feedback: TraceExportUiFeedback = {
@@ -4625,7 +4625,7 @@ export function createAppStore() {
           detail: "[stage=trace.export.write code=ERR_RUNTIME_UNAVAILABLE] Runtime is not ready",
         };
       }
-      const written = runtime.traceExport.writeWorkspaceExport(taskId);
+      const written = await Promise.resolve(runtime.traceExport.writeWorkspaceExport(taskId));
       if (!written.ok) {
         const feedback: TraceExportUiFeedback = {
           kind: "error",
