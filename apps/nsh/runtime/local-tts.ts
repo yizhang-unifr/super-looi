@@ -718,6 +718,10 @@ export class LocalTtsRuntime {
   private disposed = false;
   private downloadPollTimer?: ReturnType<typeof setInterval>;
   private cascadedSynthQueue: Promise<unknown> = Promise.resolve();
+  private lastAutoLatinLang: {
+    readonly lang: "de" | "fr" | "it" | "en";
+    readonly ts: number;
+  } | null = null;
 
   constructor(options: LocalTtsRuntimeOptions) {
     this.host = options.host;
@@ -1154,7 +1158,7 @@ export class LocalTtsRuntime {
         const synthLang =
           voice.supertonicLang ??
           (voice.packId === "looi-vits-zh"
-            ? (options.language ?? detectLocalTtsLanguage(trimmed, voice.language))
+            ? (options.language ?? this.detectChunkLanguage(trimmed, voice.language))
             : undefined);
         const synthRes = await this.host.synthesize(
           trimmed,
@@ -1406,7 +1410,7 @@ export class LocalTtsRuntime {
         const synthLang =
           voice.supertonicLang ??
           (voice.packId === "looi-vits-zh"
-            ? (options.language ?? detectLocalTtsLanguage(sentence, voice.language))
+            ? (options.language ?? this.detectChunkLanguage(sentence, voice.language))
             : undefined);
         const synthRes = await this.host.synthesize(
           sentence,
@@ -1540,6 +1544,34 @@ export class LocalTtsRuntime {
   }
 
   /**
+   * Detects the language of a chunk while carrying over the most recent Latin language
+   * within a 20 s window so ambiguous chunks (e.g. spelled-out letters or proper nouns)
+   * stay in the active turn's language instead of flipping to English.
+   */
+  private detectChunkLanguage(
+    text: string,
+    preferredFallback: LocalTtsLanguageCode,
+  ): LocalTtsLanguageCode {
+    const now = Date.now();
+    const fallback: LocalTtsLanguageCode =
+      preferredFallback === "de" ||
+      preferredFallback === "fr" ||
+      preferredFallback === "it" ||
+      preferredFallback === "en"
+        ? preferredFallback
+        : this.lastAutoLatinLang && now - this.lastAutoLatinLang.ts < 20_000
+          ? this.lastAutoLatinLang.lang
+          : preferredFallback;
+    const detected = detectLocalTtsLanguage(text, fallback);
+    if (detected === "de" || detected === "fr" || detected === "it" || detected === "en") {
+      this.lastAutoLatinLang = { lang: detected, ts: now };
+    } else {
+      this.lastAutoLatinLang = null;
+    }
+    return detected;
+  }
+
+  /**
    * Selects the best voice preset for `text`.
    * When `preferences.autoLanguage` is enabled and the caller did not pin a voice/language,
    * detects the text language and routes to the matching installed pack, falling back cleanly
@@ -1552,7 +1584,7 @@ export class LocalTtsRuntime {
     if (options.voiceId || options.language || !this.preferences.autoLanguage) {
       return this.resolveVoice(options);
     }
-    const detectedLang = detectLocalTtsLanguage(text, this.preferences.language);
+    const detectedLang = this.detectChunkLanguage(text, this.preferences.language);
     // If the user explicitly selected the student voice (`looi-vits-zh`) and its manifest
     // declares support for `detectedLang` (e.g., multilingual 7-lang student pack), keep it.
     const configured = this.resolveVoice({});

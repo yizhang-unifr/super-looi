@@ -224,7 +224,7 @@ fn encode_latin_hybrid(
         };
         if !namespaced.is_empty() && known_ipa_words.contains(&namespaced) {
             out.push(namespaced);
-        } else if known_ipa_words.contains(&lower) {
+        } else if lower.is_ascii() && known_ipa_words.contains(&lower) {
             out.push(lower);
         } else {
             let mut toks = Vec::new();
@@ -1119,6 +1119,15 @@ ipa_ː 174\nipa_̃ 175\n";
         assert!(
             fr.contains("frxsynthese"),
             "accented French word should fold to ASCII frxsynthese: {fr}"
+        );
+        // Bare non-ASCII headwords (e.g. old lexicon without dex<folded>) must NOT pass through
+        // verbatim because MeloTtsLexicon splits on non-ASCII letters like 'ü'.
+        let old_known = collect_known_ipa_words("spüle ipa_ʃ ipa_p ipa_y ipa_l ipa_ə 0 0 0 0 0\n");
+        let fallback_umlaut =
+            encode_multilingual_text("spüle", "de", &aliases, &old_known).unwrap();
+        assert!(
+            fallback_umlaut.is_ascii() && fallback_umlaut.contains("zxipa"),
+            "bare non-ASCII entry must fall back to ASCII IPA aliases: {fallback_umlaut}"
         );
         assert!(
             !de.chars().any(|c| c.is_ascii_digit()),

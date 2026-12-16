@@ -877,5 +877,15 @@ test("student pack persists HF private repo URL and Vault bearer token and route
   assert.equal(host.calls.filter((c) => c.startsWith("load:")).at(-1), "load:looi-vits-zh");
   assert.equal(host.synthCalls.at(-1)?.lang, "de");
 
+  // Ambiguous spelled-out chunks immediately after a German chunk inherit "de" instead of flipping to "en".
+  const spelledRes = await runtime.synthesizePcm24k("E N T S C H E I D E T, Komma, Leerzeichen");
+  assert.equal(spelledRes.ok, true);
+  assert.equal(host.synthCalls.at(-1)?.lang, "de");
+
+  // Subsequent Chinese chunk resets Latin carryover and routes cleanly to "zh".
+  const zhRes = await runtime.synthesizePcm24k("现在切回中文继续播报。");
+  assert.equal(zhRes.ok, true);
+  assert.equal(host.synthCalls.at(-1)?.lang, "zh");
+
   runtime.dispose();
 });
