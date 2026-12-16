@@ -376,7 +376,7 @@ mod ios {
                     config.model.vits.tokens = kept_strings[1].as_ptr();
                     config.model.vits.lexicon = kept_strings[2].as_ptr();
                     config.model.vits.noise_scale = 0.667;
-                    config.model.vits.noise_scale_w = 0.8;
+                    config.model.vits.noise_scale_w = if is_student { 0.55 } else { 0.8 };
                     config.model.vits.length_scale = 1.0;
                     if is_student {
                         config.silence_scale = 0.35;
@@ -509,10 +509,19 @@ mod ios {
             } else {
                 default_silence
             };
-            let safe_speed = if speed.is_finite() {
+            let base_speed = if speed.is_finite() {
                 speed.clamp(0.5, 2.0)
             } else {
                 1.0
+            };
+            let is_latin_ipa = self.pack_id == PACK_LOOI_VITS_ZH
+                && lang.is_some_and(|l| {
+                    matches!(l.trim().to_ascii_lowercase().as_str(), "de" | "fr" | "it")
+                });
+            let safe_speed = if is_latin_ipa {
+                (base_speed * 0.94).clamp(0.5, 2.0)
+            } else {
+                base_speed
             };
 
             let mut gen_cfg: SherpaOnnxGenerationConfig = unsafe { mem::zeroed() };

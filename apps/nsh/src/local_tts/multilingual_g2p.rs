@@ -149,7 +149,13 @@ pub fn encode_multilingual_text(
         _ => return None,
     }
 
-    while out.last() == sp_alias.as_ref() && sp_alias.is_some() {
+    // Keep trailing SP as an end-of-utterance cushion for VITS so final light syllables
+    // (e.g. German "-er" / "-en") are not clipped; only trim an orphan SP after `.!?` at EOF.
+    if let Some(sp) = sp_alias.as_ref()
+        && out.len() >= 2
+        && out.last() == Some(sp)
+        && matches!(out[out.len() - 2].as_str(), "." | "!" | "?")
+    {
         out.pop();
     }
     if out.is_empty() {
@@ -237,10 +243,11 @@ fn encode_latin_hybrid(
     for ch in text.chars() {
         if let Some(p) = map_punct(ch) {
             flush_word(&mut current, out);
+            if matches!(p, "." | "!" | "?") {
+                push_sp(out, sp_alias);
+            }
             out.push(p.to_owned());
-            if matches!(p, "." | "!" | "?")
-                && let Some(sp) = sp_alias
-            {
+            if let Some(sp) = sp_alias {
                 out.push(sp.clone());
             }
         } else if ch.is_alphabetic() {
@@ -253,6 +260,7 @@ fn encode_latin_hybrid(
         }
     }
     flush_word(&mut current, out);
+    push_sp(out, sp_alias);
 }
 
 fn encode_korean_hybrid(
@@ -1111,9 +1119,10 @@ ipa_ː 174\nipa_̃ 175\n";
 
         let de = encode_multilingual_text("Hallo, Morgen!", "de", &aliases, &known).unwrap();
         let sp = &aliases["SP"];
-        assert!(
-            de.starts_with(&format!("{sp} hallo , dexmorgen !")),
-            "namespaced dexmorgen and leading SP should be emitted: {de}"
+        assert_eq!(
+            de,
+            format!("{sp} hallo , {sp} dexmorgen {sp} !"),
+            "namespaced dexmorgen with symmetric SP padding around punctuation should be emitted: {de}"
         );
         let fr = encode_multilingual_text("Synthèse!", "fr", &aliases, &known).unwrap();
         assert!(
