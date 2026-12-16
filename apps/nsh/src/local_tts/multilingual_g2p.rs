@@ -1151,14 +1151,512 @@ fn zh_read_integer(n: u64, out: &mut String) {
     }
 }
 
-/// Normalize ASCII numbers (integers, decimals, percentages, signed values, years, and
-/// comma-grouped numbers) into spoken Mandarin Chinese so `MeloTtsLexicon` without `rule_fsts`
-/// never drops digits as OOV (`Ignore OOV '119'`).
+fn en_read_under_1000(n: u64, out: &mut Vec<String>) {
+    const ONES: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    let h = (n / 100) as usize;
+    let rem = (n % 100) as usize;
+    if h > 0 {
+        out.push(ONES[h].to_owned());
+        out.push("hundred".to_owned());
+    }
+    if rem >= 20 {
+        out.push(TENS[rem / 10].to_owned());
+        if rem % 10 > 0 {
+            out.push(ONES[rem % 10].to_owned());
+        }
+    } else if rem > 0 {
+        out.push(ONES[rem].to_owned());
+    }
+}
+
+fn en_read_integer(n: u64) -> String {
+    if n == 0 {
+        return "zero".to_owned();
+    }
+    let mut parts = Vec::new();
+    for (div, label) in [
+        (1_000_000_000, "billion"),
+        (1_000_000, "million"),
+        (1_000, "thousand"),
+    ] {
+        let q = (n / div) % 1000;
+        if q > 0 {
+            en_read_under_1000(q, &mut parts);
+            parts.push(label.to_owned());
+        }
+    }
+    let rest = n % 1000;
+    if rest > 0 {
+        en_read_under_1000(rest, &mut parts);
+    }
+    parts.join(" ")
+}
+
+fn en_read_digits(digits: &str) -> String {
+    const DIGITS: [&str; 10] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    ];
+    digits
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| DIGITS[(b - b'0') as usize])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn de_read_under_1000(n: u64, standalone: bool) -> String {
+    const ONES: [&str; 20] = [
+        "null",
+        "eins",
+        "zwei",
+        "drei",
+        "vier",
+        "fünf",
+        "sechs",
+        "sieben",
+        "acht",
+        "neun",
+        "zehn",
+        "elf",
+        "zwölf",
+        "dreizehn",
+        "vierzehn",
+        "fünfzehn",
+        "sechzehn",
+        "siebzehn",
+        "achtzehn",
+        "neunzehn",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "zwanzig", "dreißig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig",
+        "neunzig",
+    ];
+    let mut out = String::new();
+    let h = (n / 100) as usize;
+    let rem = (n % 100) as usize;
+    if h > 0 {
+        if h == 1 {
+            out.push_str("einhundert");
+        } else {
+            out.push_str(ONES[h]);
+            out.push_str("hundert");
+        }
+    }
+    if rem >= 20 {
+        let ones = rem % 10;
+        let tens = rem / 10;
+        if ones == 0 {
+            out.push_str(TENS[tens]);
+        } else {
+            out.push_str(if ones == 1 { "ein" } else { ONES[ones] });
+            out.push_str("und");
+            out.push_str(TENS[tens]);
+        }
+    } else if rem > 0 {
+        if rem == 1 && !standalone {
+            out.push_str("ein");
+        } else {
+            out.push_str(ONES[rem]);
+        }
+    }
+    out
+}
+
+fn de_read_integer(n: u64) -> String {
+    if n == 0 {
+        return "null".to_owned();
+    }
+    let mut parts = Vec::new();
+    let billions = (n / 1_000_000_000) % 1000;
+    if billions > 0 {
+        if billions == 1 {
+            parts.push("eine Milliarde".to_owned());
+        } else {
+            parts.push(format!(
+                "{} Milliarden",
+                de_read_under_1000(billions, false)
+            ));
+        }
+    }
+    let millions = (n / 1_000_000) % 1000;
+    if millions > 0 {
+        if millions == 1 {
+            parts.push("eine Million".to_owned());
+        } else {
+            parts.push(format!("{} Millionen", de_read_under_1000(millions, false)));
+        }
+    }
+    let thousands = (n / 1_000) % 1000;
+    let rest = n % 1000;
+    let mut tail = String::new();
+    if thousands > 0 {
+        if thousands == 1 {
+            tail.push_str("eintausend");
+        } else {
+            tail.push_str(&de_read_under_1000(thousands, false));
+            tail.push_str("tausend");
+        }
+    }
+    if rest > 0 {
+        tail.push_str(&de_read_under_1000(rest, true));
+    }
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts.join(" ")
+}
+
+fn de_read_digits(digits: &str) -> String {
+    const DIGITS: [&str; 10] = [
+        "null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun",
+    ];
+    digits
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| DIGITS[(b - b'0') as usize])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fr_read_under_100(n: usize) -> String {
+    const ONES: [&str; 20] = [
+        "zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix",
+        "onze", "douze", "treize", "quatorze", "quinze", "seize", "dix-sept", "dix-huit",
+        "dix-neuf",
+    ];
+    const TENS: [&str; 10] = [
+        "",
+        "",
+        "vingt",
+        "trente",
+        "quarante",
+        "cinquante",
+        "soixante",
+        "soixante",
+        "quatre-vingt",
+        "quatre-vingt",
+    ];
+    if n < 20 {
+        return ONES[n].to_owned();
+    }
+    let tens = n / 10;
+    let ones = n % 10;
+    match tens {
+        7 => {
+            if ones == 1 {
+                "soixante et onze".to_owned()
+            } else {
+                format!("soixante-{}", ONES[10 + ones])
+            }
+        }
+        8 => {
+            if ones == 0 {
+                "quatre-vingts".to_owned()
+            } else {
+                format!("quatre-vingt-{}", ONES[ones])
+            }
+        }
+        9 => format!("quatre-vingt-{}", ONES[10 + ones]),
+        _ => {
+            if ones == 0 {
+                TENS[tens].to_owned()
+            } else if ones == 1 {
+                format!("{} et un", TENS[tens])
+            } else {
+                format!("{}-{}", TENS[tens], ONES[ones])
+            }
+        }
+    }
+}
+
+fn fr_read_under_1000(n: u64) -> String {
+    let h = (n / 100) as usize;
+    let rem = (n % 100) as usize;
+    let mut parts = Vec::new();
+    if h == 1 {
+        parts.push("cent".to_owned());
+    } else if h > 1 {
+        parts.push(fr_read_under_100(h));
+        parts.push(if rem == 0 { "cents" } else { "cent" }.to_owned());
+    }
+    if rem > 0 {
+        parts.push(fr_read_under_100(rem));
+    }
+    parts.join(" ")
+}
+
+fn fr_read_integer(n: u64) -> String {
+    if n == 0 {
+        return "zéro".to_owned();
+    }
+    let mut parts = Vec::new();
+    let billions = (n / 1_000_000_000) % 1000;
+    if billions > 0 {
+        parts.push(fr_read_under_1000(billions));
+        parts.push(
+            if billions == 1 {
+                "milliard"
+            } else {
+                "milliards"
+            }
+            .to_owned(),
+        );
+    }
+    let millions = (n / 1_000_000) % 1000;
+    if millions > 0 {
+        parts.push(fr_read_under_1000(millions));
+        parts.push(if millions == 1 { "million" } else { "millions" }.to_owned());
+    }
+    let thousands = (n / 1_000) % 1000;
+    if thousands == 1 {
+        parts.push("mille".to_owned());
+    } else if thousands > 1 {
+        parts.push(fr_read_under_1000(thousands));
+        parts.push("mille".to_owned());
+    }
+    let rest = n % 1000;
+    if rest > 0 {
+        parts.push(fr_read_under_1000(rest));
+    }
+    parts.join(" ")
+}
+
+fn fr_read_digits(digits: &str) -> String {
+    const DIGITS: [&str; 10] = [
+        "zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf",
+    ];
+    digits
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| DIGITS[(b - b'0') as usize])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn it_read_under_1000(n: u64) -> String {
+    const ONES: [&str; 20] = [
+        "zero",
+        "uno",
+        "due",
+        "tre",
+        "quattro",
+        "cinque",
+        "sei",
+        "sette",
+        "otto",
+        "nove",
+        "dieci",
+        "undici",
+        "dodici",
+        "tredici",
+        "quattordici",
+        "quindici",
+        "sedici",
+        "diciassette",
+        "diciotto",
+        "diciannove",
+    ];
+    const TENS: [&str; 10] = [
+        "",
+        "",
+        "venti",
+        "trenta",
+        "quaranta",
+        "cinquanta",
+        "sessanta",
+        "settanta",
+        "ottanta",
+        "novanta",
+    ];
+    let mut out = String::new();
+    let h = (n / 100) as usize;
+    let rem = (n % 100) as usize;
+    if h == 1 {
+        out.push_str("cento");
+    } else if h > 1 {
+        out.push_str(ONES[h]);
+        out.push_str("cento");
+    }
+    if rem >= 20 {
+        let t = TENS[rem / 10];
+        let o = rem % 10;
+        if o == 1 || o == 8 {
+            out.push_str(&t[..t.len() - 1]);
+        } else {
+            out.push_str(t);
+        }
+        if o > 0 {
+            out.push_str(ONES[o]);
+        }
+    } else if rem > 0 {
+        out.push_str(ONES[rem]);
+    }
+    out
+}
+
+fn it_read_integer(n: u64) -> String {
+    if n == 0 {
+        return "zero".to_owned();
+    }
+    let mut parts = Vec::new();
+    let billions = (n / 1_000_000_000) % 1000;
+    if billions == 1 {
+        parts.push("un miliardo".to_owned());
+    } else if billions > 1 {
+        parts.push(format!("{} miliardi", it_read_under_1000(billions)));
+    }
+    let millions = (n / 1_000_000) % 1000;
+    if millions == 1 {
+        parts.push("un milione".to_owned());
+    } else if millions > 1 {
+        parts.push(format!("{} milioni", it_read_under_1000(millions)));
+    }
+    let thousands = (n / 1_000) % 1000;
+    if thousands == 1 {
+        parts.push("mille".to_owned());
+    } else if thousands > 1 {
+        parts.push(format!("{}mila", it_read_under_1000(thousands)));
+    }
+    let rest = n % 1000;
+    if rest > 0 {
+        parts.push(it_read_under_1000(rest));
+    }
+    parts.join(" ")
+}
+
+fn it_read_digits(digits: &str) -> String {
+    const DIGITS: [&str; 10] = [
+        "zero", "uno", "due", "tre", "quattro", "cinque", "sei", "sette", "otto", "nove",
+    ];
+    digits
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .map(|b| DIGITS[(b - b'0') as usize])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ko_read_digits(digits: &str, out: &mut String) {
+    const DIGITS: [char; 10] = ['영', '일', '이', '삼', '사', '오', '육', '칠', '팔', '구'];
+    for b in digits.bytes() {
+        if b.is_ascii_digit() {
+            out.push(DIGITS[(b - b'0') as usize]);
+        }
+    }
+}
+
+fn ko_read_under_10000(n: u64, out: &mut String) {
+    const DIGITS: [char; 10] = ['영', '일', '이', '삼', '사', '오', '육', '칠', '팔', '구'];
+    let units = [(1000, '천'), (100, '백'), (10, '십'), (1, '\0')];
+    let mut rem = n;
+    for (div, unit) in units {
+        let d = (rem / div) as usize;
+        rem %= div;
+        if d > 0 {
+            if !(d == 1 && unit != '\0') {
+                out.push(DIGITS[d]);
+            }
+            if unit != '\0' {
+                out.push(unit);
+            }
+        }
+    }
+}
+
+fn ko_read_integer(n: u64, out: &mut String) {
+    if n == 0 {
+        out.push('영');
+        return;
+    }
+    let eok = n / 100_000_000;
+    let man = (n % 100_000_000) / 10_000;
+    let rest = n % 10_000;
+    if eok > 0 {
+        ko_read_under_10000(eok, out);
+        out.push('억');
+    }
+    if man > 0 {
+        if man > 1 {
+            ko_read_under_10000(man, out);
+        }
+        out.push('만');
+    }
+    if rest > 0 {
+        ko_read_under_10000(rest, out);
+    }
+}
+
+/// Infer which language should read the number starting at `num_start` by inspecting the nearest
+/// preceding alphabetic/script character (falling back to `default_lang` at sentence start).
+fn detect_number_language(chars: &[char], num_start: usize, default_lang: &str) -> &'static str {
+    let norm_default = match default_lang.trim().to_ascii_lowercase().as_str() {
+        "zh" => "zh",
+        "en" => "en",
+        "de" => "de",
+        "fr" => "fr",
+        "it" => "it",
+        "ja" => "ja",
+        "ko" => "ko",
+        _ => "zh",
+    };
+    let mut idx = num_start;
+    while idx > 0 {
+        idx -= 1;
+        let c = chars[idx];
+        if ('\u{3040}'..='\u{30ff}').contains(&c) {
+            return "ja";
+        }
+        if ('\u{ac00}'..='\u{d7af}').contains(&c) || ('\u{1100}'..='\u{11ff}').contains(&c) {
+            return "ko";
+        }
+        if ('\u{4e00}'..='\u{9fff}').contains(&c) {
+            return if norm_default == "ja" { "ja" } else { "zh" };
+        }
+        if c.is_alphabetic() {
+            // Latin letter immediately before the number: keep DE/FR/IT when the sentence itself
+            // is in that language, otherwise read as English (e.g. "iPhone 16" or "GPT-4" in ZH).
+            return match norm_default {
+                "de" => "de",
+                "fr" => "fr",
+                "it" => "it",
+                _ => "en",
+            };
+        }
+    }
+    norm_default
+}
+
+/// Normalize ASCII numbers into spoken words matching the language immediately preceding each
+/// number (or `default_lang` at sentence start) across all 7 student TTS languages.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-pub fn normalize_zh_numbers(text: &str) -> String {
+pub fn normalize_numbers_by_context(text: &str, default_lang: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
-    let mut out = String::with_capacity(text.len() + 16);
+    let mut out = String::with_capacity(text.len() + 24);
     let mut i = 0;
 
     while i < n {
@@ -1174,6 +1672,10 @@ pub fn normalize_zh_numbers(text: &str) -> String {
             continue;
         }
 
+        let num_start = i;
+        let num_lang = detect_number_language(&chars, num_start, default_lang);
+        let euro_decimal_comma = matches!(num_lang, "de" | "fr" | "it");
+
         let sign = if is_signed_start {
             i += 1;
             Some(ch)
@@ -1188,7 +1690,8 @@ pub fn normalize_zh_numbers(text: &str) -> String {
             if chars[i].is_ascii_digit() {
                 int_digits.push(chars[i]);
                 i += 1;
-            } else if chars[i] == ','
+            } else if !euro_decimal_comma
+                && chars[i] == ','
                 && !int_digits.is_empty()
                 && i + 3 < n
                 && chars[i + 1].is_ascii_digit()
@@ -1203,9 +1706,12 @@ pub fn normalize_zh_numbers(text: &str) -> String {
             }
         }
 
-        // Parse optional decimal part.
+        // Parse optional decimal part (`.` in all languages, plus `,` in DE/FR/IT).
         let mut frac_digits = String::new();
-        if i + 1 < n && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+        if i + 1 < n
+            && (chars[i] == '.' || (euro_decimal_comma && chars[i] == ','))
+            && chars[i + 1].is_ascii_digit()
+        {
             i += 1;
             while i < n && chars[i].is_ascii_digit() {
                 frac_digits.push(chars[i]);
@@ -1213,7 +1719,6 @@ pub fn normalize_zh_numbers(text: &str) -> String {
             }
         }
 
-        // Check trailing percentage or 4-digit year.
         let is_percent = i < n && (chars[i] == '%' || chars[i] == '％');
         if is_percent {
             i += 1;
@@ -1226,31 +1731,163 @@ pub fn normalize_zh_numbers(text: &str) -> String {
             && i < n
             && chars[i] == '年';
 
-        if let Some(s) = sign {
-            out.push(if s == '-' { '负' } else { '正' });
-        }
-        if is_percent {
-            out.push_str("百分之");
-        }
-
-        if is_year
+        let digit_by_digit = is_year
             || (int_digits.len() > 1 && int_digits.starts_with('0'))
-            || int_digits.len() >= 13
-        {
-            zh_read_digits(&int_digits, &mut out);
-        } else if let Ok(val) = int_digits.parse::<u64>() {
-            zh_read_integer(val, &mut out);
-        } else {
-            zh_read_digits(&int_digits, &mut out);
+            || int_digits.len() >= 13;
+
+        let mut spoken = String::new();
+        match num_lang {
+            "zh" | "ja" => {
+                if let Some(s) = sign {
+                    if num_lang == "ja" {
+                        spoken.push_str(if s == '-' {
+                            "マイナス"
+                        } else {
+                            "プラス"
+                        });
+                    } else {
+                        spoken.push(if s == '-' { '负' } else { '正' });
+                    }
+                }
+                if is_percent && num_lang == "zh" {
+                    spoken.push_str("百分之");
+                }
+                if digit_by_digit {
+                    zh_read_digits(&int_digits, &mut spoken);
+                } else if let Ok(val) = int_digits.parse::<u64>() {
+                    zh_read_integer(val, &mut spoken);
+                } else {
+                    zh_read_digits(&int_digits, &mut spoken);
+                }
+                if !frac_digits.is_empty() {
+                    spoken.push('点');
+                    zh_read_digits(&frac_digits, &mut spoken);
+                }
+                if is_percent && num_lang == "ja" {
+                    spoken.push_str("パーセント");
+                }
+            }
+            "ko" => {
+                if let Some(s) = sign {
+                    spoken.push_str(if s == '-' {
+                        "마이너스 "
+                    } else {
+                        "플러스 "
+                    });
+                }
+                if digit_by_digit {
+                    ko_read_digits(&int_digits, &mut spoken);
+                } else if let Ok(val) = int_digits.parse::<u64>() {
+                    ko_read_integer(val, &mut spoken);
+                } else {
+                    ko_read_digits(&int_digits, &mut spoken);
+                }
+                if !frac_digits.is_empty() {
+                    spoken.push('점');
+                    ko_read_digits(&frac_digits, &mut spoken);
+                }
+                if is_percent {
+                    spoken.push_str("퍼센트");
+                }
+            }
+            "de" => {
+                if let Some(s) = sign {
+                    spoken.push_str(if s == '-' { "minus " } else { "plus " });
+                }
+                if digit_by_digit {
+                    spoken.push_str(&de_read_digits(&int_digits));
+                } else if let Ok(val) = int_digits.parse::<u64>() {
+                    spoken.push_str(&de_read_integer(val));
+                } else {
+                    spoken.push_str(&de_read_digits(&int_digits));
+                }
+                if !frac_digits.is_empty() {
+                    spoken.push_str(" Komma ");
+                    spoken.push_str(&de_read_digits(&frac_digits));
+                }
+                if is_percent {
+                    spoken.push_str(" Prozent");
+                }
+            }
+            "fr" => {
+                if let Some(s) = sign {
+                    spoken.push_str(if s == '-' { "moins " } else { "plus " });
+                }
+                if digit_by_digit {
+                    spoken.push_str(&fr_read_digits(&int_digits));
+                } else if let Ok(val) = int_digits.parse::<u64>() {
+                    spoken.push_str(&fr_read_integer(val));
+                } else {
+                    spoken.push_str(&fr_read_digits(&int_digits));
+                }
+                if !frac_digits.is_empty() {
+                    spoken.push_str(" virgule ");
+                    spoken.push_str(&fr_read_digits(&frac_digits));
+                }
+                if is_percent {
+                    spoken.push_str(" pour cent");
+                }
+            }
+            "it" => {
+                if let Some(s) = sign {
+                    spoken.push_str(if s == '-' { "meno " } else { "più " });
+                }
+                if digit_by_digit {
+                    spoken.push_str(&it_read_digits(&int_digits));
+                } else if let Ok(val) = int_digits.parse::<u64>() {
+                    spoken.push_str(&it_read_integer(val));
+                } else {
+                    spoken.push_str(&it_read_digits(&int_digits));
+                }
+                if !frac_digits.is_empty() {
+                    spoken.push_str(" virgola ");
+                    spoken.push_str(&it_read_digits(&frac_digits));
+                }
+                if is_percent {
+                    spoken.push_str(" per cento");
+                }
+            }
+            _ => {
+                if let Some(s) = sign {
+                    spoken.push_str(if s == '-' { "minus " } else { "plus " });
+                }
+                if digit_by_digit {
+                    spoken.push_str(&en_read_digits(&int_digits));
+                } else if let Ok(val) = int_digits.parse::<u64>() {
+                    spoken.push_str(&en_read_integer(val));
+                } else {
+                    spoken.push_str(&en_read_digits(&int_digits));
+                }
+                if !frac_digits.is_empty() {
+                    spoken.push_str(" point ");
+                    spoken.push_str(&en_read_digits(&frac_digits));
+                }
+                if is_percent {
+                    spoken.push_str(" percent");
+                }
+            }
         }
 
-        if !frac_digits.is_empty() {
-            out.push('点');
-            zh_read_digits(&frac_digits, &mut out);
+        // Pad spaces around Latin number words if immediately glued to ASCII letters.
+        let is_latin_spoken = matches!(num_lang, "en" | "de" | "fr" | "it");
+        if is_latin_spoken && out.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
+            out.push(' ');
+        }
+        out.push_str(&spoken);
+        if is_latin_spoken && i < n && chars[i].is_ascii_alphabetic() {
+            out.push(' ');
         }
     }
 
     out
+}
+
+/// Normalize ASCII numbers (integers, decimals, percentages, signed values, years, and
+/// comma-grouped numbers) into spoken Mandarin Chinese so `MeloTtsLexicon` without `rule_fsts`
+/// never drops digits as OOV (`Ignore OOV '119'`).
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub fn normalize_zh_numbers(text: &str) -> String {
+    normalize_numbers_by_context(text, "zh")
 }
 
 #[cfg(test)]
@@ -1345,7 +1982,28 @@ ipa_ː 174\nipa_̃ 175\n";
         );
         assert_eq!(
             normalize_zh_numbers("客服热线10086，编号007，GPT-4，共105项，10个，15个，120000元。"),
-            "客服热线一万零八十六，编号零零七，GPT-四，共一百零五项，十个，十五个，十二万元。"
+            "客服热线一万零八十六，编号零零七，GPT-four，共一百零五项，十个，十五个，十二万元。"
+        );
+        // Context-aware multilingual numbers: language preceding each number decides how it's read.
+        assert_eq!(
+            normalize_numbers_by_context("我买了iPhone 16，今天涨了16%。", "zh"),
+            "我买了iPhone sixteen，今天涨了百分之十六。"
+        );
+        assert_eq!(
+            normalize_numbers_by_context("NVDA is at 119.22, up +4%.", "en"),
+            "NVDA is at one hundred nineteen point two two, up plus four percent."
+        );
+        assert_eq!(
+            normalize_numbers_by_context("Heute sind es 19,5 Grad und 4% Regen.", "de"),
+            "Heute sind es neunzehn Komma fünf Grad und vier Prozent Regen."
+        );
+        assert_eq!(
+            normalize_numbers_by_context("Il est 21 heures, -3,5%.", "fr"),
+            "Il est vingt et un heures, moins trois virgule cinq pour cent."
+        );
+        assert_eq!(
+            normalize_numbers_by_context("Costa 28,5 euro, +10%.", "it"),
+            "Costa ventotto virgola cinque euro, più dieci per cento."
         );
     }
 }
