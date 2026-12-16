@@ -778,7 +778,10 @@ export class WorkerRuntimeServer {
       try {
         page = this.runtime.agent.history.page(this.uiContext.taskPageOffset);
       } catch (error) {
-        console.error("[looi-runtime-vm] tasks.activity history.page failed:", error);
+        console.error(
+          "[looi-runtime-vm] tasks.activity history.page failed:",
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        );
       }
     }
     let selectedTask: unknown;
@@ -786,7 +789,10 @@ export class WorkerRuntimeServer {
       try {
         selectedTask = this.runtime.agent.history.details(this.uiContext.selectedTaskId);
       } catch (error) {
-        console.error("[looi-runtime-vm] tasks.activity history.details failed:", error);
+        console.error(
+          "[looi-runtime-vm] tasks.activity history.details failed:",
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        );
       }
     }
     emitEvent(
