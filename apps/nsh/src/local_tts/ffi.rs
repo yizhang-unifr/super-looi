@@ -25,40 +25,70 @@ fn encode_sample(sample: f32) -> [u8; 2] {
     value.to_le_bytes()
 }
 
-/// Resample mono `[-1.0, 1.0]` f32 audio into mono PCM16LE bytes at `output_rate`.
+/// Resample mono `[-1.0, 1.0]` f32 audio into mono PCM16LE bytes at `output_rate` using a
+/// Blackman-windowed sinc anti-aliasing filter (prevents 44.1 kHz -> 24 kHz high-frequency aliasing).
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub(crate) fn resample_to_pcm16(samples: &[f32], input_rate: u32, output_rate: u32) -> Vec<u8> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let step = input_rate.max(1) as f64 / output_rate.max(1) as f64;
-    let estimated_samples = ((samples.len() as f64) * (output_rate.max(1) as f64)
-        / (input_rate.max(1) as f64))
-        .ceil() as usize
-        + 4;
-    let mut output = Vec::with_capacity(estimated_samples * 2);
-    let mut previous: Option<f32> = None;
-    let mut next_output = 0.0_f64;
-    for (position, &sample) in samples.iter().enumerate() {
-        let current = if sample.is_finite() {
-            sample.clamp(-1.0, 1.0)
+    let in_rate = input_rate.max(1) as f64;
+    let out_rate = output_rate.max(1) as f64;
+    if input_rate == output_rate {
+        let mut output = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            output.extend_from_slice(&encode_sample(s));
+        }
+        return output;
+    }
+    let step = in_rate / out_rate;
+    let out_len = ((samples.len() as f64) / step).ceil() as usize;
+    let mut output = Vec::with_capacity(out_len * 2);
+    // Low-pass cutoff at 0.92 * Nyquist of the lower sample rate (half-width 8 taps).
+    let cutoff = if step > 1.0 { 0.92 / step } else { 0.92 };
+    let half_taps: isize = 8;
+    let len_isize = samples.len() as isize;
+    let pi = std::f64::consts::PI;
+
+    for out_idx in 0..out_len {
+        let center = out_idx as f64 * step;
+        let center_floor = center.floor() as isize;
+        let mut acc = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+        for k in (center_floor - half_taps + 1)..=(center_floor + half_taps) {
+            if k < 0 || k >= len_isize {
+                continue;
+            }
+            let x = center - k as f64;
+            let sinc = if x.abs() < 1e-9 {
+                1.0
+            } else {
+                let pix = pi * cutoff * x;
+                pix.sin() / pix
+            };
+            // Blackman window over [-half_taps, +half_taps]
+            let u = (x / half_taps as f64 + 1.0) * 0.5;
+            let window = if (0.0..=1.0).contains(&u) {
+                0.42 - 0.5 * (2.0 * pi * u).cos() + 0.08 * (4.0 * pi * u).cos()
+            } else {
+                0.0
+            };
+            let w = sinc * window;
+            let raw = samples[k as usize];
+            let s = if raw.is_finite() {
+                raw.clamp(-1.0, 1.0) as f64
+            } else {
+                0.0
+            };
+            acc += s * w;
+            weight_sum += w;
+        }
+        let sample = if weight_sum > 1e-9 {
+            (acc / weight_sum) as f32
         } else {
             0.0
         };
-        match previous {
-            None => {
-                output.extend_from_slice(&encode_sample(current));
-                next_output = step;
-            }
-            Some(prev) => {
-                while next_output <= position as f64 {
-                    let fraction = (next_output - (position - 1) as f64) as f32;
-                    output.extend_from_slice(&encode_sample(prev + (current - prev) * fraction));
-                    next_output += step;
-                }
-            }
-        }
-        previous = Some(current);
+        output.extend_from_slice(&encode_sample(sample));
     }
     output
 }
@@ -66,13 +96,18 @@ pub(crate) fn resample_to_pcm16(samples: &[f32], input_rate: u32, output_rate: u
 #[cfg(target_os = "ios")]
 mod ios {
     use super::{
-        super::pack::{ModelFamily, ResolvedPack, ResolvedPackFiles, TtsError},
+        super::multilingual_g2p::{
+            build_ipa_alias_map, collect_known_ipa_words, encode_multilingual_text,
+            format_augmented_lexicon_entries,
+        },
+        super::pack::{ModelFamily, PACK_LOOI_VITS_ZH, ResolvedPack, ResolvedPackFiles, TtsError},
         GeneratedPcm, PLAYBACK_RATE, resample_to_pcm16,
     };
     use serde_json::json;
     use std::{
+        collections::{HashMap, HashSet},
         ffi::{CString, c_char, c_void},
-        mem,
+        fs, mem,
         path::Path,
         ptr, slice,
         sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -270,6 +305,8 @@ mod ios {
         pub family: ModelFamily,
         pub sample_rate: u32,
         pub num_speakers: u32,
+        ipa_aliases: HashMap<String, String>,
+        known_ipa_words: HashSet<String>,
     }
 
     unsafe impl Send for OfflineTtsEngine {}
@@ -278,12 +315,14 @@ mod ios {
         pub fn load(pack: &ResolvedPack) -> Result<Self, TtsError> {
             let mut kept_strings: Vec<CString> = Vec::new();
             let mut config: SherpaOnnxOfflineTtsConfig = unsafe { mem::zeroed() };
-            config.model.num_threads = 2;
+            config.model.num_threads = 4;
             config.model.debug = 0;
             config.model.provider = c"cpu".as_ptr();
             config.max_num_sentences = 1;
             config.silence_scale = 0.2;
 
+            let mut ipa_aliases: HashMap<String, String> = HashMap::new();
+            let mut known_ipa_words: HashSet<String> = HashSet::new();
             match &pack.files {
                 ResolvedPackFiles::Vits {
                     model,
@@ -292,9 +331,31 @@ mod ios {
                     rule_fsts,
                     ..
                 } => {
+                    let is_student = pack.id == PACK_LOOI_VITS_ZH;
+                    let mut effective_lexicon = lexicon.clone();
+                    if is_student && let Ok(tokens_raw) = fs::read_to_string(tokens) {
+                        let aliases = build_ipa_alias_map(&tokens_raw);
+                        if !aliases.is_empty()
+                            && let Some(parent) = lexicon.parent()
+                            && let Ok(orig_lex) = fs::read_to_string(lexicon)
+                        {
+                            known_ipa_words = collect_known_ipa_words(&orig_lex);
+                            let aug_path = parent.join(".lexicon.ipa.txt");
+                            let mut combined = orig_lex;
+                            if !combined.ends_with('\n') {
+                                combined.push('\n');
+                            }
+                            combined.push_str(&format_augmented_lexicon_entries(&aliases));
+                            if fs::write(&aug_path, combined).is_ok() {
+                                effective_lexicon = aug_path;
+                                ipa_aliases = aliases;
+                            }
+                        }
+                    }
+
                     kept_strings.push(path_cstring(model)?);
                     kept_strings.push(path_cstring(tokens)?);
-                    kept_strings.push(path_cstring(lexicon)?);
+                    kept_strings.push(path_cstring(&effective_lexicon)?);
                     let has_fsts = !rule_fsts.is_empty();
                     if has_fsts {
                         let joined = rule_fsts
@@ -315,8 +376,11 @@ mod ios {
                     config.model.vits.tokens = kept_strings[1].as_ptr();
                     config.model.vits.lexicon = kept_strings[2].as_ptr();
                     config.model.vits.noise_scale = 0.667;
-                    config.model.vits.noise_scale_w = 0.8;
+                    config.model.vits.noise_scale_w = if is_student { 0.55 } else { 0.8 };
                     config.model.vits.length_scale = 1.0;
+                    if is_student {
+                        config.silence_scale = 0.35;
+                    }
                     if has_fsts {
                         config.rule_fsts = kept_strings[3].as_ptr();
                     }
@@ -371,6 +435,8 @@ mod ios {
                 family: pack.family,
                 sample_rate,
                 num_speakers,
+                ipa_aliases,
+                known_ipa_words,
             })
         }
 
@@ -396,17 +462,28 @@ mod ios {
                     rtf: 0.0,
                 });
             }
-            let c_text = CString::new(text.as_bytes()).map_err(|_| {
+            let encoded_ipa = if self.pack_id == PACK_LOOI_VITS_ZH && !self.ipa_aliases.is_empty() {
+                lang.and_then(|l| {
+                    encode_multilingual_text(text, l, &self.ipa_aliases, &self.known_ipa_words)
+                })
+            } else {
+                None
+            };
+            let effective_text = encoded_ipa.as_deref().unwrap_or(text);
+            let c_text = CString::new(effective_text.as_bytes()).map_err(|_| {
                 TtsError::new(
                     "local_tts.engine.synthesize",
                     "ERR_LOCAL_TTS_INVALID_TEXT",
                     "Input text contains interior NUL byte",
                 )
             })?;
-            let extra_json = lang
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|code| json!({ "lang": code }).to_string());
+            let extra_json = if self.family == ModelFamily::Supertonic {
+                lang.map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|code| json!({ "lang": code }).to_string())
+            } else {
+                None
+            };
             let c_extra = match extra_json {
                 Some(raw) => Some(CString::new(raw.as_bytes()).map_err(|_| {
                     TtsError::new(
@@ -418,15 +495,33 @@ mod ios {
                 None => None,
             };
 
-            let safe_silence = if silence_scale.is_finite() {
-                silence_scale.clamp(0.0, 2.0)
+            let default_silence = if self.pack_id == PACK_LOOI_VITS_ZH {
+                0.35
             } else {
                 0.2
             };
-            let safe_speed = if speed.is_finite() {
+            let safe_silence = if silence_scale.is_finite() && silence_scale > 0.0 {
+                if self.pack_id == PACK_LOOI_VITS_ZH && (silence_scale - 0.2).abs() < 1e-4 {
+                    default_silence
+                } else {
+                    silence_scale.clamp(0.0, 2.0)
+                }
+            } else {
+                default_silence
+            };
+            let base_speed = if speed.is_finite() {
                 speed.clamp(0.5, 2.0)
             } else {
                 1.0
+            };
+            let is_latin_ipa = self.pack_id == PACK_LOOI_VITS_ZH
+                && lang.is_some_and(|l| {
+                    matches!(l.trim().to_ascii_lowercase().as_str(), "de" | "fr" | "it")
+                });
+            let safe_speed = if is_latin_ipa {
+                (base_speed * 0.94).clamp(0.5, 2.0)
+            } else {
+                base_speed
             };
 
             let mut gen_cfg: SherpaOnnxGenerationConfig = unsafe { mem::zeroed() };
@@ -508,6 +603,14 @@ mod ios {
             } else {
                 0.0
             };
+            eprintln!(
+                "[local-tts] synth pack={} lang={} dur={:.0}ms synth={:.0}ms rtf={:.2}",
+                self.pack_id,
+                lang.unwrap_or("-"),
+                duration_ms,
+                synth_ms,
+                rtf,
+            );
             Ok(GeneratedPcm {
                 cancelled: false,
                 pcm24k,

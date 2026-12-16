@@ -29,6 +29,9 @@ export function LocalTtsSection(props: {
   store: ReturnType<typeof createAppStore>;
 }) {
   const customSidDraft = signal<string | null>(null);
+  const studentConfigOpen = signal(false);
+  const studentUrlDraft = signal<string | null>(null);
+  const studentTokenDraft = signal("");
   const tts = () => props.store.localTtsState();
   const prefs = () => tts().preferences;
   const active = () => tts().phase === "loading" || tts().phase === "speaking";
@@ -72,7 +75,10 @@ export function LocalTtsSection(props: {
       if (current?.manifestError) return current.manifestError;
       if (current?.installed && current.complete) {
         const name = current.manifestName || "looi-vits-zh";
-        return `${name} · ${formatMegabytes(current.bytesOnDisk)}`;
+        const langs = current.manifestLanguages?.length
+          ? ` · ${current.manifestLanguages.map((l) => l.toUpperCase()).join("/")}`
+          : "";
+        return `${name}${langs} · ${formatMegabytes(current.bytesOnDisk)}`;
       }
       return t("localTtsPackStudentHint");
     }
@@ -116,6 +122,22 @@ export function LocalTtsSection(props: {
     }
     props.store.configureLocalTts({ customZhSid: parsed });
     customSidDraft.set(null);
+  };
+
+  const downloadStudentPack = () => {
+    if (!props.store.ready() || tts().download.active) return;
+    const rawUrl = (studentUrlDraft() ?? prefs().studentPackUrl ?? "").trim();
+    if (!rawUrl || !(rawUrl.startsWith("https://") || rawUrl.startsWith("http://"))) {
+      props.store.notify(t("localTtsStudentUrlInvalid"));
+      return;
+    }
+    const rawToken = studentTokenDraft().trim();
+    studentUrlDraft.set(null);
+    studentTokenDraft.set("");
+    void props.store.installLocalTtsPack("looi-vits-zh", {
+      url: rawUrl,
+      ...(rawToken ? { bearerToken: rawToken } : {}),
+    });
   };
 
   return (
@@ -209,10 +231,16 @@ export function LocalTtsSection(props: {
             accessibilityLabel={t("localTtsVoiceLabel")}
             compact={true}
             disabled={!props.store.ready()}
-            items={localTtsVoicesForLanguage(prefs().language).map((voice) => ({
-              value: voice.id,
-              title: voice.label,
-            }))}
+            items={localTtsVoicesForLanguage(prefs().language).map((voice) => {
+              const studentName =
+                voice.packId === "looi-vits-zh"
+                  ? tts().packs.find((p) => p.id === "looi-vits-zh")?.manifestName
+                  : null;
+              return {
+                value: voice.id,
+                title: studentName || voice.label,
+              };
+            })}
             value={prefs().voiceId}
             onChange={(value) => {
               props.store.configureLocalTts({ voiceId: value });
@@ -334,90 +362,150 @@ export function LocalTtsSection(props: {
           return (
             <View
               testID={`local-tts-pack-${spec.id}`}
-              class={
-                index === 0
-                  ? "px-3 py-2 flex-row items-center justify-between gap-2"
-                  : "px-3 py-2 border-t border-border flex-row items-center justify-between gap-2"
-              }
+              class={index === 0 ? "px-3 py-2 gap-2" : "px-3 py-2 border-t border-border gap-2"}
             >
-              <View class="flex-1 min-w-0 gap-0.5">
-                <Text
-                  class="text-foreground text-xs font-semibold"
-                  style={{ numberOfLines: 1 }}
-                >
-                  {packTitle(spec.id)}
-                </Text>
-                <Text
-                  class={
-                    spec.id === "looi-vits-zh" && !isDownloadingThis() && !isInstalled()
-                      ? "text-muted-foreground text-xs"
-                      : "text-muted-foreground text-xs font-mono"
-                  }
-                  style={{ numberOfLines: 1 }}
-                >
-                  {isDownloadingThis()
-                    ? downloadProgressText(spec.id)
-                    : packSubtitle(spec.id)}
-                </Text>
-              </View>
+              <View class="flex-row items-center justify-between gap-2">
+                <View class="flex-1 min-w-0 gap-0.5">
+                  <Text
+                    class="text-foreground text-xs font-semibold"
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {packTitle(spec.id)}
+                  </Text>
+                  <Text
+                    class={
+                      spec.id === "looi-vits-zh" && !isDownloadingThis() && !isInstalled()
+                        ? "text-muted-foreground text-xs"
+                        : "text-muted-foreground text-xs font-mono"
+                    }
+                    style={{ numberOfLines: 1 }}
+                  >
+                    {isDownloadingThis()
+                      ? downloadProgressText(spec.id)
+                      : packSubtitle(spec.id)}
+                  </Text>
+                </View>
 
-              <If
-                when={isDownloadingThis()}
-                else={
-                  <If
-                    when={isInstalled()}
-                    else={
-                      <If
-                        when={Boolean(spec.downloadUrl)}
-                        else={
-                          <ActionButton
-                            testID="local-tts-refresh-packs"
-                            label={t("localTtsRefreshBtn")}
-                            compact={true}
-                            disabled={!props.store.ready()}
-                            onPress={() => props.store.refreshLocalTts()}
-                          />
-                        }
-                      >
-                        <ActionButton
-                          testID={`local-tts-download-${spec.id}`}
-                          label={t("localTtsDownloadBtn")}
-                          compact={true}
-                          disabled={
-                            !props.store.ready() || tts().download.active
+                <If
+                  when={isDownloadingThis()}
+                  else={
+                    <If
+                      when={isInstalled()}
+                      else={
+                        <If
+                          when={Boolean(spec.downloadUrl)}
+                          else={
+                            <View class="flex-row items-center gap-1.5 shrink-0">
+                              <ActionButton
+                                testID="local-tts-student-config-toggle"
+                                label={t("localTtsStudentSourceBtn")}
+                                compact={true}
+                                disabled={!props.store.ready() || tts().download.active}
+                                onPress={() => studentConfigOpen.set(!studentConfigOpen())}
+                              />
+                              <ActionButton
+                                testID="local-tts-refresh-packs"
+                                label={t("localTtsRefreshBtn")}
+                                compact={true}
+                                disabled={!props.store.ready()}
+                                onPress={() => props.store.refreshLocalTts()}
+                              />
+                            </View>
                           }
+                        >
+                          <ActionButton
+                            testID={`local-tts-download-${spec.id}`}
+                            label={t("localTtsDownloadBtn")}
+                            compact={true}
+                            disabled={
+                              !props.store.ready() || tts().download.active
+                            }
+                            onPress={() =>
+                              void props.store.installLocalTtsPack(spec.id)
+                            }
+                          />
+                        </If>
+                      }
+                    >
+                      <View class="flex-row items-center gap-2 shrink-0">
+                        <Text class="text-verified text-xs font-medium">
+                          {t("localTtsInstalledBadge")}
+                        </Text>
+                        <If when={spec.id === "looi-vits-zh"}>
+                          <ActionButton
+                            testID="local-tts-student-config-toggle"
+                            label={t("localTtsStudentSourceBtn")}
+                            compact={true}
+                            disabled={!props.store.ready() || tts().download.active}
+                            onPress={() => studentConfigOpen.set(!studentConfigOpen())}
+                          />
+                        </If>
+                        <ActionButton
+                          testID={`local-tts-remove-${spec.id}`}
+                          label={t("localTtsRemoveBtn")}
+                          kind="danger"
+                          compact={true}
+                          disabled={!props.store.ready() || tts().download.active}
                           onPress={() =>
-                            void props.store.installLocalTtsPack(spec.id)
+                            void props.store.removeLocalTtsPack(spec.id)
                           }
                         />
-                      </If>
-                    }
-                  >
-                    <View class="flex-row items-center gap-2 shrink-0">
-                      <Text class="text-verified text-xs font-medium">
-                        {t("localTtsInstalledBadge")}
-                      </Text>
-                      <ActionButton
-                        testID={`local-tts-remove-${spec.id}`}
-                        label={t("localTtsRemoveBtn")}
-                        kind="danger"
-                        compact={true}
-                        disabled={!props.store.ready() || tts().download.active}
-                        onPress={() =>
-                          void props.store.removeLocalTtsPack(spec.id)
-                        }
-                      />
-                    </View>
-                  </If>
-                }
-              >
-                <ActionButton
-                  testID="local-tts-cancel-download"
-                  label={t("cancel")}
-                  kind="danger"
-                  compact={true}
-                  onPress={() => props.store.cancelLocalTtsDownload()}
-                />
+                      </View>
+                    </If>
+                  }
+                >
+                  <ActionButton
+                    testID="local-tts-cancel-download"
+                    label={t("cancel")}
+                    kind="danger"
+                    compact={true}
+                    onPress={() => props.store.cancelLocalTtsDownload()}
+                  />
+                </If>
+              </View>
+
+              <If when={spec.id === "looi-vits-zh" && studentConfigOpen()}>
+                <View
+                  testID="local-tts-student-config"
+                  class="gap-1.5 pt-1 border-t border-border"
+                >
+                  <Input
+                    testID="local-tts-student-url"
+                    accessibilityLabel={t("localTtsStudentUrlPlaceholder")}
+                    value={studentUrlDraft() ?? prefs().studentPackUrl ?? ""}
+                    onChange={(e) => studentUrlDraft.set(e.value)}
+                    placeholder={t("localTtsStudentUrlPlaceholder")}
+                    autoCorrect={false}
+                    autoCapitalize="none"
+                    onSubmit={downloadStudentPack}
+                    class="min-h-11 py-2 rounded-xl border border-input bg-card px-3 text-foreground text-xs font-mono focus:border-ring focus-visible:ring-2 focus-visible:ring-ring"
+                  />
+                  <View class="flex-row items-center gap-2">
+                    <Input
+                      testID="local-tts-student-token"
+                      accessibilityLabel={t("localTtsStudentTokenPlaceholder")}
+                      value={studentTokenDraft()}
+                      onChange={(e) => studentTokenDraft.set(e.value)}
+                      masked={true}
+                      placeholder={
+                        tts().studentPackHasToken
+                          ? t("localTtsStudentTokenSavedPlaceholder")
+                          : t("localTtsStudentTokenPlaceholder")
+                      }
+                      autoCorrect={false}
+                      autoCapitalize="none"
+                      onSubmit={downloadStudentPack}
+                      class="flex-1 min-h-11 py-2 rounded-xl border border-input bg-card px-3 text-foreground text-xs font-mono focus:border-ring focus-visible:ring-2 focus-visible:ring-ring"
+                    />
+                    <ActionButton
+                      testID="local-tts-download-looi-vits-zh"
+                      label={isInstalled() ? t("localTtsUpdateBtn") : t("localTtsDownloadBtn")}
+                      compact={true}
+                      disabled={!props.store.ready() || tts().download.active}
+                      onPress={downloadStudentPack}
+                    />
+                  </View>
+                </View>
               </If>
             </View>
           );

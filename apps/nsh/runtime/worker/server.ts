@@ -212,9 +212,11 @@ export class WorkerRuntimeServer {
 
     const localTtsPrefsPath = "/home/agent/local-tts-prefs.json";
     let lastLocalTtsReady = false;
+    let lastLocalTtsVoiceSig = "";
     this.localTts = new LocalTtsRuntime({
       host: this.localTtsHost as any,
       audio: this.audio as any,
+      secretStore: this.vault,
       storage: {
         get: () => {
           try {
@@ -238,14 +240,21 @@ export class WorkerRuntimeServer {
           { urgent: false, coalesceKey: "localTts.changed" },
         );
         const nowReady = this.localTts?.isReadyForSynthesis() ?? false;
-        if (nowReady !== lastLocalTtsReady) {
+        const nowVoiceSig = this.localTts?.asCascadedTtsPort().voiceSignature() ?? "";
+        const readyChanged = nowReady !== lastLocalTtsReady;
+        const voiceChanged = nowVoiceSig !== lastLocalTtsVoiceSig;
+        if (readyChanged || voiceChanged) {
           lastLocalTtsReady = nowReady;
+          lastLocalTtsVoiceSig = nowVoiceSig;
           if (this.voice) {
-            const refreshed = this.voice.refreshCredentials(false);
-            emitEvent(
-              { type: "voice.state", state: this.voice.snapshot(), config: refreshed },
-              { urgent: true, coalesceKey: "voice.state" },
-            );
+            if (readyChanged) {
+              const refreshed = this.voice.refreshCredentials(false);
+              emitEvent(
+                { type: "voice.state", state: this.voice.snapshot(), config: refreshed },
+                { urgent: true, coalesceKey: "voice.state" },
+              );
+            }
+            this.voice.refreshWakeAck();
           }
         }
       },
@@ -769,7 +778,10 @@ export class WorkerRuntimeServer {
       try {
         page = this.runtime.agent.history.page(this.uiContext.taskPageOffset);
       } catch (error) {
-        console.error("[looi-runtime-vm] tasks.activity history.page failed:", error);
+        console.error(
+          "[looi-runtime-vm] tasks.activity history.page failed:",
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        );
       }
     }
     let selectedTask: unknown;
@@ -777,7 +789,10 @@ export class WorkerRuntimeServer {
       try {
         selectedTask = this.runtime.agent.history.details(this.uiContext.selectedTaskId);
       } catch (error) {
-        console.error("[looi-runtime-vm] tasks.activity history.details failed:", error);
+        console.error(
+          "[looi-runtime-vm] tasks.activity history.details failed:",
+          error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        );
       }
     }
     emitEvent(

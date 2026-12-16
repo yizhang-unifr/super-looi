@@ -3,6 +3,7 @@ use bzip2::bufread::MultiBzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     future::{Future, poll_fn},
     io::{self, BufReader, BufWriter, Read, Write},
@@ -104,6 +105,8 @@ pub struct StudentManifest {
     pub sample_rate: Option<u32>,
     pub name: Option<String>,
     pub version: Option<String>,
+    pub languages: Option<Vec<String>>,
+    pub sha256: Option<HashMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +117,8 @@ struct RawStudentManifest {
     sample_rate: Option<u32>,
     name: Option<String>,
     version: Option<String>,
+    languages: Option<Vec<String>>,
+    sha256: Option<HashMap<String, String>>,
 }
 
 pub fn parse_student_manifest(raw: &str) -> Result<StudentManifest, TtsError> {
@@ -141,11 +146,46 @@ pub fn parse_student_manifest(raw: &str) -> Result<StudentManifest, TtsError> {
             format!("Unsupported sample_rate in manifest.json: {rate}"),
         ));
     }
+    let languages = parsed.languages.and_then(|list| {
+        let mut normalized = Vec::new();
+        for item in list {
+            let trimmed = item.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !normalized.contains(&trimmed) {
+                normalized.push(trimmed);
+            }
+        }
+        if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        }
+    });
+    let sha256 = parsed.sha256.and_then(|map| {
+        let normalized: HashMap<String, String> = map
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim().to_owned();
+                let val = v.trim().to_ascii_lowercase();
+                if key.is_empty() || val.is_empty() {
+                    None
+                } else {
+                    Some((key, val))
+                }
+            })
+            .collect();
+        if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        }
+    });
     Ok(StudentManifest {
         sid,
         sample_rate: parsed.sample_rate,
         name: parsed.name.filter(|value| !value.trim().is_empty()),
         version: parsed.version.filter(|value| !value.trim().is_empty()),
+        languages,
+        sha256,
     })
 }
 
@@ -731,13 +771,236 @@ pub fn update_progress(
     }
 }
 
-/// Stream-download a `.tar.bz2` model pack, verify SHA256 (when provided), and extract into a
-/// verified staging directory without touching the active installed pack yet.
+/// Returns `Some(base_url)` when `trimmed_url` points to a raw-file repo/directory (such as a
+/// Hugging Face model repo `https://huggingface.co/<owner>/<repo>`), or `None` for `.tar.bz2`.
+pub fn normalize_raw_files_base_url(trimmed_url: &str) -> Option<String> {
+    let without_query = trimmed_url.split(['?', '#']).next().unwrap_or(trimmed_url);
+    let cleaned = without_query.trim_end_matches('/');
+    if cleaned.to_ascii_lowercase().ends_with(".tar.bz2") {
+        return None;
+    }
+    let without_manifest = cleaned.strip_suffix("/manifest.json").unwrap_or(cleaned);
+    if let Some(rest) = without_manifest.strip_prefix("https://huggingface.co/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 {
+            return Some(format!(
+                "https://huggingface.co/{}/{}/resolve/main",
+                parts[0], parts[1]
+            ));
+        }
+        if parts.len() >= 4 && parts[2] == "tree" {
+            let tail = parts[3..].join("/");
+            return Some(format!(
+                "https://huggingface.co/{}/{}/resolve/{}",
+                parts[0], parts[1], tail
+            ));
+        }
+    }
+    Some(without_manifest.to_owned())
+}
+
+async fn download_single_file(
+    client: &reqwest::Client,
+    url: &str,
+    auth_token: Option<&str>,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    progress: &Arc<Mutex<DownloadProgress>>,
+    base_downloaded: u64,
+    cancel: &Arc<AtomicBool>,
+    cancel_notify: &Arc<Notify>,
+) -> Result<u64, TtsError> {
+    let mut request = client.get(url);
+    if let Some(token) = auth_token {
+        request = request.bearer_auth(token);
+    }
+    let mut response = race_cancel(request.send(), cancel, cancel_notify)
+        .await?
+        .map_err(|error| {
+            let code = if error.is_timeout() {
+                "ERR_LOCAL_TTS_DOWNLOAD_TIMEOUT"
+            } else {
+                "ERR_LOCAL_TTS_DOWNLOAD_NETWORK"
+            };
+            TtsError::new(
+                "local_tts.pack.download",
+                code,
+                format!("Model pack download request failed: {error}"),
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(TtsError::new(
+            "local_tts.pack.download",
+            &format!("HTTP_{}", status.as_u16()),
+            format!("Model pack download returned HTTP {}", status.as_u16()),
+        ));
+    }
+    let file_total = response.content_length().unwrap_or(0);
+    if file_total > 0 {
+        update_progress(progress, |p| {
+            p.total_bytes = base_downloaded.saturating_add(file_total);
+        });
+    }
+    let mut file = BufWriter::with_capacity(
+        256 * 1024,
+        File::create(dest).map_err(|error| {
+            TtsError::new(
+                "local_tts.pack.download",
+                "ERR_LOCAL_TTS_DOWNLOAD_WRITE",
+                format!("Cannot create model file {}: {error}", dest.display()),
+            )
+        })?,
+    );
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    loop {
+        let maybe_chunk = race_cancel(response.chunk(), cancel, cancel_notify)
+            .await?
+            .map_err(|error| {
+                let code = if error.is_timeout() {
+                    "ERR_LOCAL_TTS_DOWNLOAD_TIMEOUT"
+                } else {
+                    "ERR_LOCAL_TTS_DOWNLOAD_STREAM"
+                };
+                TtsError::new(
+                    "local_tts.pack.download",
+                    code,
+                    format!("Model pack stream failed after {downloaded} bytes: {error}"),
+                )
+            })?;
+        let Some(chunk) = maybe_chunk else {
+            break;
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(TtsError::new(
+                "local_tts.pack.download",
+                "ERR_LOCAL_TTS_CANCELLED",
+                "Model pack download cancelled",
+            ));
+        }
+        file.write_all(&chunk).map_err(|error| {
+            TtsError::new(
+                "local_tts.pack.download",
+                "ERR_LOCAL_TTS_DOWNLOAD_WRITE",
+                format!("Failed writing model file: {error}"),
+            )
+        })?;
+        hasher.update(&chunk);
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        update_progress(progress, |p| {
+            p.downloaded_bytes = base_downloaded.saturating_add(downloaded);
+        });
+    }
+    file.flush().map_err(|error| {
+        TtsError::new(
+            "local_tts.pack.download",
+            "ERR_LOCAL_TTS_DOWNLOAD_WRITE",
+            format!("Failed flushing model file: {error}"),
+        )
+    })?;
+    if let Some(expected) = expected_sha256 {
+        let actual = hex_encode(&hasher.finalize());
+        if actual != expected {
+            return Err(TtsError::new(
+                "local_tts.pack.verify",
+                "ERR_LOCAL_TTS_SHA256_MISMATCH",
+                format!(
+                    "SHA256 mismatch for {}: expected {expected}, got {actual}",
+                    dest.display()
+                ),
+            ));
+        }
+    }
+    Ok(downloaded)
+}
+
+async fn download_and_stage_raw_files(
+    client: &reqwest::Client,
+    tts_dir: PathBuf,
+    spec: PackSpec,
+    base_url: String,
+    auth_token: Option<&str>,
+    progress: Arc<Mutex<DownloadProgress>>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+) -> Result<StagedPack, TtsError> {
+    let staging = tts_dir.join(format!(".{}.staging", spec.id));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|error| {
+        TtsError::new(
+            "local_tts.pack.download",
+            "ERR_LOCAL_TTS_STORAGE_INIT",
+            format!("Cannot create staging directory: {error}"),
+        )
+    })?;
+    let cleanup = DirCleanupGuard(staging.clone());
+
+    let mut ordered_files: Vec<&'static str> = Vec::with_capacity(spec.required_files.len());
+    if spec.required_files.contains(&"manifest.json") {
+        ordered_files.push("manifest.json");
+    }
+    for &file_name in spec.required_files {
+        if file_name != "manifest.json" && file_name != "model.onnx" {
+            ordered_files.push(file_name);
+        }
+    }
+    if spec.required_files.contains(&"model.onnx") {
+        ordered_files.push("model.onnx");
+    }
+
+    let mut cumulative_bytes: u64 = 0;
+    let mut file_hashes: HashMap<String, String> = HashMap::new();
+
+    for file_name in ordered_files {
+        let file_url = format!("{base_url}/{file_name}");
+        let dest = staging.join(file_name);
+        let expected_sha = file_hashes.get(file_name).map(String::as_str);
+        let written = download_single_file(
+            client,
+            &file_url,
+            auth_token,
+            &dest,
+            expected_sha,
+            &progress,
+            cumulative_bytes,
+            &cancel,
+            &cancel_notify,
+        )
+        .await?;
+        cumulative_bytes = cumulative_bytes.saturating_add(written);
+
+        if spec.id == PACK_LOOI_VITS_ZH && file_name == "manifest.json" {
+            let raw = fs::read_to_string(&dest).map_err(|error| {
+                TtsError::new(
+                    "local_tts.pack.manifest",
+                    "ERR_LOCAL_TTS_INVALID_MANIFEST",
+                    format!("Cannot read downloaded manifest.json: {error}"),
+                )
+            })?;
+            let parsed = parse_student_manifest(&raw)?;
+            if let Some(map) = parsed.sha256 {
+                file_hashes = map;
+            }
+        }
+    }
+
+    Ok(StagedPack {
+        tts_dir,
+        pack_id: spec.id,
+        candidate: staging,
+        _cleanup: cleanup,
+    })
+}
+
+/// Stream-download a `.tar.bz2` archive OR a raw-file repo (such as a Hugging Face repo),
+/// verify SHA256 (when provided), and stage into a verified directory without touching the active pack.
 pub async fn download_and_stage_pack(
     tts_dir: PathBuf,
     pack_id: String,
     url: String,
     expected_sha256: Option<String>,
+    bearer_token: Option<String>,
     progress: Arc<Mutex<DownloadProgress>>,
     cancel: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
@@ -755,6 +1018,17 @@ pub async fn download_and_stage_pack(
             "local_tts.pack.download",
             "ERR_LOCAL_TTS_INVALID_URL",
             "Model pack URL must start with https:// or http://",
+        ));
+    }
+    let auth_token = bearer_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if auth_token.is_some() && !trimmed_url.starts_with("https://") {
+        return Err(TtsError::new(
+            "local_tts.pack.download",
+            "ERR_LOCAL_TTS_INSECURE_AUTH_URL",
+            "Bearer authentication requires an https:// model pack URL",
         ));
     }
     let expected_sha = expected_sha256
@@ -778,9 +1052,6 @@ pub async fn download_and_stage_pack(
             format!("Cannot create TTS storage directory: {error}"),
         )
     })?;
-    let tmp_archive = tts_dir.join(format!(".{}.download.tmp", spec.id));
-    let _ = fs::remove_file(&tmp_archive);
-
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(30))
@@ -793,7 +1064,29 @@ pub async fn download_and_stage_pack(
             )
         })?;
 
-    let mut response = race_cancel(client.get(trimmed_url).send(), &cancel, &cancel_notify)
+    if let Some(raw_base_url) = normalize_raw_files_base_url(trimmed_url) {
+        return download_and_stage_raw_files(
+            &client,
+            tts_dir,
+            spec,
+            raw_base_url,
+            auth_token,
+            progress,
+            cancel,
+            cancel_notify,
+        )
+        .await;
+    }
+
+    let tmp_archive = tts_dir.join(format!(".{}.download.tmp", spec.id));
+    let _ = fs::remove_file(&tmp_archive);
+
+    let mut request = client.get(trimmed_url);
+    if let Some(token) = auth_token {
+        request = request.bearer_auth(token);
+    }
+
+    let mut response = race_cancel(request.send(), &cancel, &cancel_notify)
         .await?
         .map_err(|error| {
             let code = if error.is_timeout() {

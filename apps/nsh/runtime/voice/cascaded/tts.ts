@@ -29,6 +29,7 @@ export type ResolvedTtsChannel = "local" | "mimo" | "minimax" | "openai" | "cust
 
 export interface CascadedLocalTtsPort {
   isReady(): boolean;
+  voiceSignature?(): string;
   synthesizePcm24k(
     text: string,
     options: { readonly lang?: string; readonly signal: AbortSignal },
@@ -160,6 +161,7 @@ interface CachedTtsTargetEntry {
   readonly ttsCustomApiKey: string;
   readonly ttsCustomModel: string;
   readonly localTtsReady: boolean;
+  readonly localTtsVoiceSig: string;
   readonly target: ResolvedTtsTarget;
 }
 
@@ -195,6 +197,7 @@ export class TtsBackend {
     const rawModel = this.options.vault.get("model");
     const rawVoice = this.options.vault.get("voice");
     const localTtsReady = Boolean(this.options.localTts?.isReady());
+    const localTtsVoiceSig = this.options.localTts?.voiceSignature?.() ?? "";
     const cached = this.cachedTarget;
     if (
       cached &&
@@ -205,7 +208,8 @@ export class TtsBackend {
       cached.ttsCustomBaseUrl === cfg.ttsCustomBaseUrl &&
       cached.ttsCustomApiKey === cfg.ttsCustomApiKey &&
       cached.ttsCustomModel === cfg.ttsCustomModel &&
-      cached.localTtsReady === localTtsReady
+      cached.localTtsReady === localTtsReady &&
+      cached.localTtsVoiceSig === localTtsVoiceSig
     ) {
       return cached.target;
     }
@@ -304,7 +308,7 @@ export class TtsBackend {
         baseUrl: "",
         apiKey: "",
         model: "local",
-        voiceId,
+        voiceId: localTtsVoiceSig || voiceId,
       };
     };
 
@@ -345,6 +349,7 @@ export class TtsBackend {
       ttsCustomApiKey: cfg.ttsCustomApiKey,
       ttsCustomModel: cfg.ttsCustomModel,
       localTtsReady,
+      localTtsVoiceSig,
       target,
     };
     return target;

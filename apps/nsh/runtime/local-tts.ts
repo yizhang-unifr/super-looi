@@ -3,6 +3,7 @@ export const LOCAL_TTS_CHUNK_MS = 200;
 export const LOCAL_TTS_CHUNK_BYTES = (LOCAL_TTS_SAMPLE_RATE * LOCAL_TTS_CHUNK_MS * 2) / 1000; // 9,600 bytes
 export const LOCAL_TTS_HIGH_WATER_MS = 3_600;
 export const LOCAL_TTS_PREFS_STORAGE_KEY = "local-tts-preferences-v1";
+export const LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY = "local_tts";
 const DEFAULT_POLL_INTERVAL_MS = 60;
 const MAX_FULL_QUEUE_RETRIES = 40;
 const MAX_DRAIN_WAIT_MS = 30_000;
@@ -29,6 +30,7 @@ export interface LocalTtsPackStatus {
   readonly manifestSampleRate?: number | null;
   readonly manifestName?: string | null;
   readonly manifestVersion?: string | null;
+  readonly manifestLanguages?: readonly string[] | null;
   readonly manifestError?: string | null;
 }
 
@@ -89,6 +91,7 @@ export interface LocalTtsNativePort {
     packId: string,
     url: string,
     expectedSha256?: string | null,
+    bearerToken?: string | null,
   ): Promise<LocalTtsOpResult>;
   removePack(packId: string): Promise<LocalTtsOpResult>;
   modelStatus(): LocalTtsModelStatus;
@@ -123,6 +126,13 @@ export interface LocalTtsStoragePort {
   set(key: string, value: string): void;
 }
 
+/** Secure key-value secret store (backed by `CredentialVault`) for private model repo Bearer tokens. */
+export interface LocalTtsSecretPort {
+  get(key: string): string | null | undefined;
+  set(key: string, value: string): void;
+  remove(key: string): void;
+}
+
 export interface LocalTtsPackSpec {
   readonly id: LocalTtsPackId;
   readonly family: "vits" | "supertonic";
@@ -154,7 +164,7 @@ export const LOCAL_TTS_PACKS: readonly LocalTtsPackSpec[] = Object.freeze([
   {
     id: "looi-vits-zh",
     family: "vits",
-    languages: ["zh"],
+    languages: ["zh", "en", "de", "fr", "ja", "it", "ko"],
     approxBytes: 0,
     externalOnly: true,
   },
@@ -265,6 +275,19 @@ function createSupertonicVoices(
   ];
 }
 
+function createStudentVoice(
+  language: LocalTtsLanguageCode,
+): LocalTtsVoicePreset {
+  return {
+    id: `looi-${language}-student`,
+    language,
+    packId: "looi-vits-zh",
+    sid: 0,
+    gender: "custom",
+    label: "LOOI Student (looi-vits-zh)",
+  };
+}
+
 export const LOCAL_TTS_VOICES: readonly LocalTtsVoicePreset[] = Object.freeze([
   {
     id: "zh-f1",
@@ -298,20 +321,19 @@ export const LOCAL_TTS_VOICES: readonly LocalTtsVoicePreset[] = Object.freeze([
     gender: "male",
     label: "Theresa #20 (M2)",
   },
-  {
-    id: "looi-zh-student",
-    language: "zh",
-    packId: "looi-vits-zh",
-    sid: 0,
-    gender: "custom",
-    label: "LOOI Student (looi-vits-zh)",
-  },
+  createStudentVoice("zh"),
   ...createSupertonicVoices("en"),
+  createStudentVoice("en"),
   ...createSupertonicVoices("de"),
+  createStudentVoice("de"),
   ...createSupertonicVoices("fr"),
+  createStudentVoice("fr"),
   ...createSupertonicVoices("ja"),
+  createStudentVoice("ja"),
   ...createSupertonicVoices("it"),
+  createStudentVoice("it"),
   ...createSupertonicVoices("ko"),
+  createStudentVoice("ko"),
 ]);
 
 export function localTtsVoicesForLanguage(
@@ -545,6 +567,7 @@ export interface LocalTtsPreferences {
   readonly voiceId: string;
   readonly customZhSid: number | null;
   readonly speed: number;
+  readonly studentPackUrl?: string;
 }
 
 export type LocalTtsPhase = "idle" | "loading" | "speaking" | "error";
@@ -558,6 +581,7 @@ export interface LocalTtsSnapshot {
   readonly packs: readonly LocalTtsPackStatus[];
   readonly download: LocalTtsDownloadStatus;
   readonly model: LocalTtsModelStatus;
+  readonly studentPackHasToken?: boolean;
   readonly lastFirstChunkMs: number | null;
   readonly lastSynthMs: number | null;
   readonly lastRtf: number | null;
@@ -585,6 +609,7 @@ export interface LocalTtsRuntimeOptions {
   readonly host: LocalTtsNativePort;
   readonly audio: LocalTtsAudioPort;
   readonly storage?: LocalTtsStoragePort;
+  readonly secretStore?: LocalTtsSecretPort;
   readonly onState?: (snapshot: LocalTtsSnapshot) => void;
   readonly beforeStartAudio?: () => void;
   readonly pollIntervalMs?: number;
@@ -641,6 +666,9 @@ function loadPreferencesFromStorage(storage?: LocalTtsStoragePort): LocalTtsPref
       voiceId,
       customZhSid: clampZhSid(parsed.customZhSid),
       speed: clampSpeed(parsed.speed, DEFAULT_PREFERENCES.speed),
+      ...(typeof parsed.studentPackUrl === "string" && parsed.studentPackUrl.trim()
+        ? { studentPackUrl: parsed.studentPackUrl.trim() }
+        : {}),
     };
   } catch {
     return DEFAULT_PREFERENCES;
@@ -651,11 +679,20 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function sameUrlOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
 /** Coordinates on-device TTS pack management, single-model switching, and 24 kHz VoiceAudio playback. */
 export class LocalTtsRuntime {
   private readonly host: LocalTtsNativePort;
   private readonly audio: LocalTtsAudioPort;
   private readonly storage?: LocalTtsStoragePort;
+  private readonly secretStore?: LocalTtsSecretPort;
   private readonly onState?: (snapshot: LocalTtsSnapshot) => void;
   private readonly beforeStartAudio?: () => void;
   private readonly pollIntervalMs: number;
@@ -681,11 +718,16 @@ export class LocalTtsRuntime {
   private disposed = false;
   private downloadPollTimer?: ReturnType<typeof setInterval>;
   private cascadedSynthQueue: Promise<unknown> = Promise.resolve();
+  private lastAutoLatinLang: {
+    readonly lang: "de" | "fr" | "it" | "en";
+    readonly ts: number;
+  } | null = null;
 
   constructor(options: LocalTtsRuntimeOptions) {
     this.host = options.host;
     this.audio = options.audio;
     this.storage = options.storage;
+    this.secretStore = options.secretStore;
     this.onState = options.onState;
     this.beforeStartAudio = options.beforeStartAudio;
     this.pollIntervalMs = Math.max(1, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
@@ -711,6 +753,7 @@ export class LocalTtsRuntime {
       })),
       download: { ...this.download },
       model: { ...this.model },
+      studentPackHasToken: this.hasStoredStudentToken(),
       lastFirstChunkMs: this.lastFirstChunkMs,
       lastSynthMs: this.lastSynthMs,
       lastRtf: this.lastRtf,
@@ -762,15 +805,58 @@ export class LocalTtsRuntime {
         patch.speed !== undefined
           ? clampSpeed(patch.speed, this.preferences.speed)
           : this.preferences.speed,
+      ...(patch.studentPackUrl !== undefined
+        ? patch.studentPackUrl.trim()
+          ? { studentPackUrl: patch.studentPackUrl.trim() }
+          : {}
+        : this.preferences.studentPackUrl
+          ? { studentPackUrl: this.preferences.studentPackUrl }
+          : {}),
     };
     this.storage?.set(LOCAL_TTS_PREFS_STORAGE_KEY, JSON.stringify(this.preferences));
     this.emit();
     return this.snapshot();
   }
 
+  private hasStoredStudentToken(): boolean {
+    try {
+      const value = this.secretStore?.get(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY);
+      return typeof value === "string" && value.trim().length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveAndPersistStudentToken(
+    targetUrl: string,
+    previousUrl: string | undefined,
+    explicit?: string,
+  ): string | undefined {
+    if (explicit !== undefined) {
+      const trimmed = explicit.trim();
+      try {
+        if (trimmed) {
+          this.secretStore?.set(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY, trimmed);
+        } else {
+          this.secretStore?.remove(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY);
+        }
+      } catch {}
+      return trimmed || undefined;
+    }
+    if (!previousUrl || !sameUrlOrigin(targetUrl, previousUrl)) {
+      return undefined;
+    }
+    try {
+      const stored = this.secretStore?.get(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY)?.trim();
+      return stored || undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async installPack(
     packId: LocalTtsPackId,
-    options: { url?: string; sha256?: string } = {},
+    options: { url?: string; sha256?: string; bearerToken?: string } = {},
   ): Promise<LocalTtsOpResult> {
     if (this.disposed) {
       return {
@@ -783,7 +869,9 @@ export class LocalTtsRuntime {
       };
     }
     const spec = localTtsPackById(packId);
-    const url = options.url?.trim() || spec?.downloadUrl;
+    const previousStudentUrl =
+      packId === "looi-vits-zh" ? this.preferences.studentPackUrl?.trim() : undefined;
+    const url = options.url?.trim() || previousStudentUrl || spec?.downloadUrl;
     if (!spec || !url) {
       const failure: LocalTtsFailure = {
         stage: "local_tts.pack.download",
@@ -793,6 +881,17 @@ export class LocalTtsRuntime {
       this.error = failure;
       this.emit();
       return { ok: false, failure };
+    }
+    const bearerToken =
+      packId === "looi-vits-zh"
+        ? this.resolveAndPersistStudentToken(url, previousStudentUrl, options.bearerToken)
+        : options.bearerToken?.trim() || undefined;
+    if (packId === "looi-vits-zh" && options.url?.trim()) {
+      const trimmedUrl = options.url.trim();
+      if (this.preferences.studentPackUrl !== trimmedUrl) {
+        this.preferences = { ...this.preferences, studentPackUrl: trimmedUrl };
+        this.storage?.set(LOCAL_TTS_PREFS_STORAGE_KEY, JSON.stringify(this.preferences));
+      }
     }
     const sha = options.sha256 ?? spec.expectedSha256;
     this.error = null;
@@ -805,7 +904,9 @@ export class LocalTtsRuntime {
     }
 
     try {
-      const opPromise = this.host.installPack(packId, url, sha);
+      const opPromise = bearerToken
+        ? this.host.installPack(packId, url, sha, bearerToken)
+        : this.host.installPack(packId, url, sha);
       this.pollDownloadStatus();
       const result = await opPromise;
       if (!this.disposed) {
@@ -1054,11 +1155,16 @@ export class LocalTtsRuntime {
       options.signal?.addEventListener("abort", onAbort, { once: true });
       this.activeCascadedSynth += 1;
       try {
+        const synthLang =
+          voice.supertonicLang ??
+          (voice.packId === "looi-vits-zh"
+            ? (options.language ?? this.detectChunkLanguage(trimmed, voice.language))
+            : undefined);
         const synthRes = await this.host.synthesize(
           trimmed,
           effectiveSid,
           speed,
-          voice.supertonicLang,
+          synthLang,
         );
         if (this.disposed || options.signal?.aborted || synthRes.cancelled) {
           return { ok: false, cancelled: true };
@@ -1095,6 +1201,20 @@ export class LocalTtsRuntime {
   asCascadedTtsPort() {
     return {
       isReady: () => this.isReadyForSynthesis(),
+      voiceSignature: () => {
+        const studentPack = this.packs.find((p) => p.id === "looi-vits-zh");
+        const studentMeta =
+          studentPack?.installed && studentPack.complete
+            ? `${studentPack.manifestName ?? ""}:${studentPack.manifestVersion ?? ""}:${studentPack.manifestSid ?? ""}`
+            : "";
+        return [
+          this.preferences.voiceId,
+          this.preferences.autoLanguage ? "auto" : this.preferences.language,
+          this.preferences.customZhSid ?? "",
+          this.preferences.speed,
+          studentMeta,
+        ].join("|");
+      },
       synthesizePcm24k: (
         text: string,
         opts: { readonly lang?: string; readonly signal: AbortSignal },
@@ -1287,11 +1407,16 @@ export class LocalTtsRuntime {
         if (this.disposed || this.generation !== myGen) {
           return this.cancelledResult(sentencesSpoken, firstChunkMs, totalSynthMs, totalAudioMs);
         }
+        const synthLang =
+          voice.supertonicLang ??
+          (voice.packId === "looi-vits-zh"
+            ? (options.language ?? this.detectChunkLanguage(sentence, voice.language))
+            : undefined);
         const synthRes = await this.host.synthesize(
           sentence,
           effectiveSid,
           speed,
-          voice.supertonicLang,
+          synthLang,
         );
         if (this.disposed || this.generation !== myGen || synthRes.cancelled) {
           return this.cancelledResult(sentencesSpoken, firstChunkMs, totalSynthMs, totalAudioMs);
@@ -1419,6 +1544,34 @@ export class LocalTtsRuntime {
   }
 
   /**
+   * Detects the language of a chunk while carrying over the most recent Latin language
+   * within a 20 s window so ambiguous chunks (e.g. spelled-out letters or proper nouns)
+   * stay in the active turn's language instead of flipping to English.
+   */
+  private detectChunkLanguage(
+    text: string,
+    preferredFallback: LocalTtsLanguageCode,
+  ): LocalTtsLanguageCode {
+    const now = Date.now();
+    const fallback: LocalTtsLanguageCode =
+      preferredFallback === "de" ||
+      preferredFallback === "fr" ||
+      preferredFallback === "it" ||
+      preferredFallback === "en"
+        ? preferredFallback
+        : this.lastAutoLatinLang && now - this.lastAutoLatinLang.ts < 20_000
+          ? this.lastAutoLatinLang.lang
+          : preferredFallback;
+    const detected = detectLocalTtsLanguage(text, fallback);
+    if (detected === "de" || detected === "fr" || detected === "it" || detected === "en") {
+      this.lastAutoLatinLang = { lang: detected, ts: now };
+    } else {
+      this.lastAutoLatinLang = null;
+    }
+    return detected;
+  }
+
+  /**
    * Selects the best voice preset for `text`.
    * When `preferences.autoLanguage` is enabled and the caller did not pin a voice/language,
    * detects the text language and routes to the matching installed pack, falling back cleanly
@@ -1431,13 +1584,25 @@ export class LocalTtsRuntime {
     if (options.voiceId || options.language || !this.preferences.autoLanguage) {
       return this.resolveVoice(options);
     }
-    const detectedLang = detectLocalTtsLanguage(text, this.preferences.language);
+    const detectedLang = this.detectChunkLanguage(text, this.preferences.language);
+    // If the user explicitly selected the student voice (`looi-vits-zh`) and its manifest
+    // declares support for `detectedLang` (e.g., multilingual 7-lang student pack), keep it.
+    const configured = this.resolveVoice({});
+    if (configured.packId === "looi-vits-zh" && this.isPackReady("looi-vits-zh")) {
+      const studentPack = this.packs.find((p) => p.id === "looi-vits-zh");
+      const declared = studentPack?.manifestLanguages;
+      if (
+        Array.isArray(declared) &&
+        declared.some((lang) => lang.toLowerCase() === detectedLang)
+      ) {
+        return configured;
+      }
+    }
     const preferred = this.pickVoiceForLanguage(detectedLang);
     if (this.isPackReady(preferred.packId)) {
       return preferred;
     }
     // Fall back to user's configured default voice if its pack is ready.
-    const configured = this.resolveVoice({});
     if (configured.packId !== preferred.packId && this.isPackReady(configured.packId)) {
       return configured;
     }

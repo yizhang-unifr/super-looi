@@ -38,6 +38,33 @@ const MAX_NOTICE_QUEUE = 8;
 const USER_SPEAKING_WATCHDOG_MS = 25_000;
 const MAX_DRAIN_WAIT_MS = 25_000;
 const NOTICE_DRAIN_RETRY_MS = 250;
+const SELF_ECHO_WINDOW_MS = 2_000;
+
+function normalizeForEchoCheck(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, "")
+    .trim();
+}
+
+function isLikelySelfEcho(candidate: string, assistantSpoken: string): boolean {
+  const normCand = normalizeForEchoCheck(candidate);
+  const normRef = normalizeForEchoCheck(assistantSpoken);
+  if (normCand.length < 2 || normRef.length < 2) return false;
+  if (normRef.includes(normCand)) return true;
+  if (normCand.length < 4) return false;
+  // Bigram overlap check handles minor ASR transcription differences on leaked speaker echo.
+  const refBigrams = new Set<string>();
+  for (let i = 0; i < normRef.length - 1; i += 1) {
+    refBigrams.add(normRef.slice(i, i + 2));
+  }
+  let hits = 0;
+  const total = normCand.length - 1;
+  for (let i = 0; i < total; i += 1) {
+    if (refBigrams.has(normCand.slice(i, i + 2))) hits += 1;
+  }
+  return hits / total >= 0.6;
+}
 
 /** Owns the full lifecycle, two-stage barge-in, ASR->LLM->TTS pipelining, and truncation writeback for cascaded voice. */
 export class CascadedVoiceSession implements VoiceSession {
@@ -82,6 +109,8 @@ export class CascadedVoiceSession implements VoiceSession {
   private idleTimer?: ReturnType<typeof setTimeout>;
   private userSpeakingTimer?: ReturnType<typeof setTimeout>;
   private drainStartedAt = 0;
+  private lastAssistantSpokenText = "";
+  private lastPlaybackEndedAt = 0;
   private disposed = false;
 
   constructor(private readonly options: CascadedVoiceSessionOptions) {
@@ -603,6 +632,21 @@ export class CascadedVoiceSession implements VoiceSession {
       this.silenceSince = Date.now(); this.resumeWaiting();
       return;
     }
+    const recentAssistantText = `${this.lastAssistantSpokenText} ${this.transcript}`.trim();
+    const nearPlayback =
+      Boolean(snapshot) ||
+      this.isPlaybackActive() ||
+      (this.lastPlaybackEndedAt > 0 && Date.now() - this.lastPlaybackEndedAt < SELF_ECHO_WINDOW_MS);
+    if (nearPlayback && isLikelySelfEcho(text, recentAssistantText)) {
+      this.preemptive.cancel();
+      turnSpan?.end({ "langfuse.observation.output": text, "langfuse.observation.metadata.droppedSelfEcho": true });
+      this.bargeIn.restoreGainIfIdle();
+      if (!this.activeTurn && !this.isPlaybackActive()) {
+        this.silenceSince = Date.now();
+        this.resumeWaiting();
+      }
+      return;
+    }
     const decision = this.bargeIn.classifyTranscribedUtterance(snapshot, text, event.durationMs, Boolean(this.activeTurn));
     if (decision.action === "resume_playback") {
       this.preemptive.cancel();
@@ -648,6 +692,10 @@ export class CascadedVoiceSession implements VoiceSession {
 
   private finishActiveTurnPlayback(): void {
     const turn = this.activeTurn;
+    if (this.transcript.trim()) {
+      this.lastAssistantSpokenText = this.transcript.trim().slice(-512);
+      this.lastPlaybackEndedAt = Date.now();
+    }
     if (!turn) return;
     this.activeTurn = undefined;
     this.drainStartedAt = 0;

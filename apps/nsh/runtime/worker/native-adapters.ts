@@ -493,8 +493,18 @@ export function createWorkerLocalTtsHost() {
     listPacks: () => callSync<any[]>("local_tts", "listPacks"),
     downloadStatus: () => callSync<any>("local_tts", "downloadStatus"),
     cancelDownload: () => callSync<void>("local_tts", "cancelDownload"),
-    installPack: (packId: string, url: string, expectedSha256?: string) =>
-      callAsync<any>("local_tts", "installPack", { packId, url, expectedSha256 }),
+    installPack: (
+      packId: string,
+      url: string,
+      expectedSha256?: string,
+      bearerToken?: string | null,
+    ) =>
+      callAsync<any>("local_tts", "installPack", {
+        packId,
+        url,
+        expectedSha256,
+        ...(bearerToken ? { bearerToken } : {}),
+      }),
     removePack: (packId: string) => callAsync<any>("local_tts", "removePack", { packId }),
     modelStatus: () => callSync<any>("local_tts", "modelStatus"),
     loadModel: (packId: string) => callAsync<any>("local_tts", "loadModel", { packId }),
