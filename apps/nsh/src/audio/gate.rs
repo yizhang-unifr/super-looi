@@ -16,7 +16,11 @@ pub const VAD_FRAME_SAMPLES: usize = 512; // 32 ms at 16 kHz
 pub const SETTLE_MS: u32 = 400;
 pub const PRE_ROLL_MS: u32 = 300;
 const IDLE_ONSET_MS: u32 = 120;
-const SPEAKING_ONSET_MS: u32 = 200;
+const SPEAKING_ONSET_MS: u32 = 320;
+/// Minimum microphone RMS energy required to trigger barge-in while AI audio is playing.
+/// Hardware VPIO suppresses most speaker bleed but Silero VAD is scale-invariant and can still
+/// score quiet residual echo above 0.72 without an energy floor.
+const SPEAKING_BARGE_MIN_RMS: f32 = 0.045;
 const SMART_TURN_PROBE_MS: u32 = 200;
 const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 30;
 #[cfg_attr(
@@ -79,7 +83,7 @@ impl Default for GateConfig {
         Self {
             pause_preset: PausePreset::Balanced,
             vad_threshold_idle: 0.50,
-            vad_threshold_speaking: 0.72,
+            vad_threshold_speaking: 0.85,
             settle_ms: SETTLE_MS,
             pre_roll_ms: PRE_ROLL_MS,
             emit_wav: true,
@@ -722,6 +726,14 @@ impl NeuralGate {
         {
             match vad.speech_prob(frame_f32) {
                 Ok(prob) => {
+                    if ai_speaking && !self.in_speech && !frame_f32.is_empty() {
+                        let rms = (frame_f32.iter().map(|&s| s * s).sum::<f32>()
+                            / frame_f32.len() as f32)
+                            .sqrt();
+                        if rms < SPEAKING_BARGE_MIN_RMS {
+                            return false;
+                        }
+                    }
                     let base = if ai_speaking {
                         self.config.vad_threshold_speaking
                     } else {

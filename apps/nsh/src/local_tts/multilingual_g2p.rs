@@ -1,0 +1,1147 @@
+//! Lightweight offline 5-language (DE / FR / IT / JA / KO) grapheme-to-IPA frontend targeting the
+//! 64 `ipa_*` tokens trained into `looi-vits-zh` (`melo-7lang`).
+//!
+//! Chinese (`zh`) and English (`en`) continue to use `sherpa-onnx`'s native `MeloTtsLexicon`
+//! (preserving Mandarin tones 1-5 and English stress 7-10). For DE/FR/IT/JA/KO, this module emits
+//! space-separated ASCII aliases (`zxipa<id>`) that map 1-to-1 to `ipa_*` tokens in an augmented
+//! lexicon with tone `0`, eliminating OOV silence and English-fallback pronunciation.
+use std::collections::{HashMap, HashSet};
+
+pub const ALIAS_PREFIX: &str = "zxipa";
+
+/// Collect every lexicon headword whose first phoneme is an `ipa_*` token (real `espeak-ng` IPA
+/// entries rather than English CMUdict entries).
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub fn collect_known_ipa_words(lexicon_txt: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for line in lexicon_txt.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(word) = parts.next() else {
+            continue;
+        };
+        let Some(first_phone) = parts.next() else {
+            continue;
+        };
+        if first_phone.starts_with("ipa_") {
+            set.insert(word.to_owned());
+        }
+    }
+    set
+}
+
+/// Encode a numeric token ID into a pure lowercase ASCII suffix (base-26, zero digits)
+/// because `sherpa-onnx`'s `MeloTtsLexicon` splits digits out of alphabetic words.
+fn encode_alpha_id(id: u32) -> String {
+    let a = (b'a' + ((id / 26) % 26) as u8) as char;
+    let b = (b'a' + (id % 26) as u8) as char;
+    format!("{ALIAS_PREFIX}{a}{b}")
+}
+
+/// Build a deterministic pure-letter ASCII alias table (`token_str -> "zxipa<aa>"`) for every
+/// `ipa_*` token present in `tokens.txt`.
+pub fn build_ipa_alias_map(tokens_txt: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in tokens_txt.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(tok) = parts.next() else {
+            continue;
+        };
+        let Some(id_str) = parts.next() else {
+            continue;
+        };
+        if let Ok(id) = id_str.parse::<u32>()
+            && (tok.starts_with("ipa_") || tok == "SP")
+        {
+            map.insert(tok.to_owned(), encode_alpha_id(id));
+        }
+    }
+    map
+}
+
+/// Format extra lexicon lines (`<alias> <token> 0`) for every entry in `alias_map`.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub fn format_augmented_lexicon_entries(alias_map: &HashMap<String, String>) -> String {
+    let mut entries: Vec<(&String, &String)> = alias_map.iter().collect();
+    entries.sort_by(|a, b| a.1.cmp(b.1));
+    let mut out = String::new();
+    for (tok, alias) in entries {
+        out.push_str(alias);
+        out.push(' ');
+        out.push_str(tok);
+        out.push_str(" 0\n");
+    }
+    out
+}
+
+/// Fold accented Latin letters to pure lowercase ASCII `[a-z]` so namespaced lexicon keys
+/// (`dex...`, `frx...`, `itx...`) are never split by `sherpa-onnx`'s `MeloTtsLexicon` tokenizer.
+pub fn ascii_fold_latin(word: &str) -> String {
+    let mut out = String::with_capacity(word.len() + 2);
+    for ch in word.to_lowercase().chars() {
+        match ch {
+            'a'..='z' => out.push(ch),
+            'ß' => out.push_str("ss"),
+            'ä' => out.push_str("ae"),
+            'ö' => out.push_str("oe"),
+            'ü' => out.push_str("ue"),
+            'œ' => out.push_str("oe"),
+            'æ' => out.push_str("ae"),
+            'à' | 'á' | 'â' | 'ã' | 'å' => out.push('a'),
+            'ç' => out.push('c'),
+            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'ñ' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' => out.push('o'),
+            'ù' | 'ú' | 'û' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Convert a DE/FR/IT/JA/KO sentence into a space-separated `MeloTtsLexicon` input string.
+/// Words already present in `known_ipa_words` (preferring language-namespaced ASCII-folded keys
+/// `dex<word>` / `frx<word>` / `itx<word>`, then bare `ipa_*` entries) are preserved verbatim;
+/// only OOV or English-colliding words fall back to the built-in Rust G2P using `alias_map`.
+/// Emits a leading `SP` and inter-word `SP` aliases to prevent frame-0 consonant clipping and
+/// word run-on.
+pub fn encode_multilingual_text(
+    text: &str,
+    lang: &str,
+    alias_map: &HashMap<String, String>,
+    known_ipa_words: &HashSet<String>,
+) -> Option<String> {
+    let normalized_lang = lang.trim().to_ascii_lowercase();
+    let sp_alias = alias_map.get("SP").cloned();
+    let mut out: Vec<String> = Vec::new();
+
+    match normalized_lang.as_str() {
+        "de" => encode_latin_hybrid(
+            text,
+            "dex",
+            german_word_to_ipa,
+            alias_map,
+            known_ipa_words,
+            &sp_alias,
+            &mut out,
+        ),
+        "fr" => encode_latin_hybrid(
+            text,
+            "frx",
+            french_word_to_ipa,
+            alias_map,
+            known_ipa_words,
+            &sp_alias,
+            &mut out,
+        ),
+        "it" => encode_latin_hybrid(
+            text,
+            "itx",
+            italian_word_to_ipa,
+            alias_map,
+            known_ipa_words,
+            &sp_alias,
+            &mut out,
+        ),
+        "ko" => encode_korean_hybrid(text, alias_map, known_ipa_words, &sp_alias, &mut out),
+        "ja" => encode_japanese_hybrid(text, alias_map, known_ipa_words, &sp_alias, &mut out),
+        _ => return None,
+    }
+
+    while out.last() == sp_alias.as_ref() && sp_alias.is_some() {
+        out.pop();
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join(" "))
+    }
+}
+
+fn push_sp(out: &mut Vec<String>, sp_alias: &Option<String>) {
+    if let Some(sp) = sp_alias
+        && !out.is_empty()
+        && out.last().map(String::as_str) != Some(sp.as_str())
+        && !matches!(out.last().map(String::as_str), Some("," | "." | "!" | "?"))
+    {
+        out.push(sp.clone());
+    }
+}
+
+fn emit_ipa_tokens(
+    tokens: Vec<String>,
+    alias_map: &HashMap<String, String>,
+    out: &mut Vec<String>,
+) {
+    for tok in tokens {
+        match tok.as_str() {
+            "," | "." | "!" | "?" => out.push(tok),
+            "SP" => {
+                if let Some(alias) = alias_map.get("SP")
+                    && out.last().map(String::as_str) != Some(alias.as_str())
+                {
+                    out.push(alias.clone());
+                }
+            }
+            _ => {
+                let key = if tok.starts_with("ipa_") {
+                    tok
+                } else {
+                    format!("ipa_{tok}")
+                };
+                if let Some(alias) = alias_map.get(&key) {
+                    out.push(alias.clone());
+                }
+            }
+        }
+    }
+}
+
+fn encode_latin_hybrid(
+    text: &str,
+    lang_prefix: &str,
+    word_fn: fn(&str, &mut Vec<String>),
+    alias_map: &HashMap<String, String>,
+    known_ipa_words: &HashSet<String>,
+    sp_alias: &Option<String>,
+    out: &mut Vec<String>,
+) {
+    if let Some(sp) = sp_alias {
+        out.push(sp.clone());
+    }
+    let mut current = String::new();
+    let flush_word = |word: &mut String, out: &mut Vec<String>| {
+        if word.is_empty() {
+            return;
+        }
+        let lower = word.to_lowercase();
+        let folded = ascii_fold_latin(&lower);
+        let namespaced = if folded.is_empty() {
+            String::new()
+        } else {
+            format!("{lang_prefix}{folded}")
+        };
+        if !namespaced.is_empty() && known_ipa_words.contains(&namespaced) {
+            out.push(namespaced);
+        } else if known_ipa_words.contains(&lower) {
+            out.push(lower);
+        } else {
+            let mut toks = Vec::new();
+            word_fn(&lower, &mut toks);
+            emit_ipa_tokens(toks, alias_map, out);
+        }
+        word.clear();
+    };
+
+    for ch in text.chars() {
+        if let Some(p) = map_punct(ch) {
+            flush_word(&mut current, out);
+            out.push(p.to_owned());
+            if matches!(p, "." | "!" | "?")
+                && let Some(sp) = sp_alias
+            {
+                out.push(sp.clone());
+            }
+        } else if ch.is_alphabetic() {
+            current.push(ch);
+        } else {
+            if !current.is_empty() {
+                flush_word(&mut current, out);
+                push_sp(out, sp_alias);
+            }
+        }
+    }
+    flush_word(&mut current, out);
+}
+
+fn encode_korean_hybrid(
+    text: &str,
+    alias_map: &HashMap<String, String>,
+    known_ipa_words: &HashSet<String>,
+    sp_alias: &Option<String>,
+    out: &mut Vec<String>,
+) {
+    let mut current = String::new();
+    let flush_word = |word: &mut String, out: &mut Vec<String>| {
+        if word.is_empty() {
+            return;
+        }
+        let lower = word.to_lowercase();
+        if known_ipa_words.contains(&lower) {
+            out.push(lower);
+        } else {
+            let all_syllables_known = lower
+                .chars()
+                .all(|c| known_ipa_words.contains(&c.to_string()));
+            if all_syllables_known {
+                for c in lower.chars() {
+                    out.push(c.to_string());
+                }
+            } else {
+                let toks = korean_to_ipa(&lower);
+                emit_ipa_tokens(toks, alias_map, out);
+            }
+        }
+        word.clear();
+    };
+
+    for ch in text.chars() {
+        if let Some(p) = map_punct(ch) {
+            flush_word(&mut current, out);
+            out.push(p.to_owned());
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                flush_word(&mut current, out);
+                push_sp(out, sp_alias);
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    flush_word(&mut current, out);
+}
+
+fn encode_japanese_hybrid(
+    text: &str,
+    alias_map: &HashMap<String, String>,
+    known_ipa_words: &HashSet<String>,
+    sp_alias: &Option<String>,
+    out: &mut Vec<String>,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        let ch = chars[i];
+        if let Some(p) = map_punct(ch) {
+            out.push(p.to_owned());
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            push_sp(out, sp_alias);
+            i += 1;
+            continue;
+        }
+        // Greedy longest-match against real espeak-ng IPA entries in lexicon.txt (up to 12 chars).
+        let max_len = (n - i).min(12);
+        let mut matched_len = 0;
+        for len in (1..=max_len).rev() {
+            let slice: String = chars[i..i + len].iter().collect();
+            if known_ipa_words.contains(&slice) {
+                out.push(slice);
+                matched_len = len;
+                break;
+            }
+        }
+        if matched_len > 0 {
+            i += matched_len;
+            continue;
+        }
+        // Fallback: collect maximal contiguous unmatched span and phonemize via Kana+Kanji G2P.
+        let start = i;
+        i += 1;
+        while i < n && map_punct(chars[i]).is_none() && !chars[i].is_whitespace() {
+            let probe_max = (n - i).min(12);
+            let has_match = (2..=probe_max).rev().any(|len| {
+                let slice: String = chars[i..i + len].iter().collect();
+                known_ipa_words.contains(&slice)
+            });
+            if has_match {
+                break;
+            }
+            i += 1;
+        }
+        let span: String = chars[start..i].iter().collect();
+        let toks = japanese_to_ipa(&span);
+        emit_ipa_tokens(toks, alias_map, out);
+    }
+}
+
+fn push_ipa_chars(out: &mut Vec<String>, ipa: &str) {
+    for ch in ipa.chars() {
+        if !ch.is_whitespace() {
+            out.push(format!("ipa_{ch}"));
+        }
+    }
+}
+
+fn map_punct(ch: char) -> Option<&'static str> {
+    match ch {
+        ',' | '，' | '、' | ';' | '；' | ':' | '：' => Some(","),
+        '.' | '。' => Some("."),
+        '!' | '！' => Some("!"),
+        '?' | '？' => Some("?"),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Korean (Hangul -> Jamo -> IPA): 100% deterministic syllable decomposition
+// ---------------------------------------------------------------------------
+fn korean_to_ipa(text: &str) -> Vec<String> {
+    // Choseong (19 initials): ㄱ ㄲ ㄴ ㄷ ㄸ ㄹ ㅁ ㅂ ㅃ ㅅ ㅆ ㅇ ㅈ ㅉ ㅊ ㅋ ㅌ ㅍ ㅎ
+    const CHOSEONG: [&str; 19] = [
+        "k", "k", "n", "t", "t", "ɾ", "m", "p", "p", "s", "s", "", "tɕ", "tɕ", "tɕh", "kh", "th",
+        "ph", "h",
+    ];
+    // Jungseong (21 vowels): ㅏ ㅐ ㅑ ㅒ ㅓ ㅔ ㅕ ㅖ ㅗ ㅘ ㅙ ㅚ ㅛ ㅜ ㅝ ㅞ ㅟ ㅠ ㅡ ㅢ ㅣ
+    const JUNGSEONG: [&str; 21] = [
+        "a", "ɛ", "ja", "jɛ", "ʌ", "e", "jʌ", "je", "o", "wa", "wɛ", "we", "jo", "u", "wʌ", "we",
+        "wi", "ju", "ɯ", "ɯi", "i",
+    ];
+    // Jongseong (28 codas, 0 = none)
+    const JONGSEONG: [&str; 28] = [
+        "", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "p", "l", "l", "l", "l", "m", "p",
+        "p", "t", "t", "ŋ", "t", "t", "k", "t", "p", "t",
+    ];
+
+    let mut out = Vec::new();
+    let mut in_word = false;
+    let chars: Vec<char> = text.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if let Some(p) = map_punct(ch) {
+            out.push(p.to_owned());
+            in_word = false;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if in_word {
+                out.push("SP".to_owned());
+                in_word = false;
+            }
+            continue;
+        }
+        let code = ch as u32;
+        if (0xAC00..=0xD7A3).contains(&code) {
+            let s = code - 0xAC00;
+            let cho = (s / 588) as usize;
+            let jung = ((s % 588) / 28) as usize;
+            let jong = (s % 28) as usize;
+
+            // Intervocalic voicing of lenis stops (ㄱ->ɡ, ㄷ->d, ㅂ->b, ㅈ->dʑ) after vowel/sonorant.
+            let prev_sonorant = in_word
+                && idx > 0
+                && matches!(chars[idx - 1] as u32, 0xAC00..=0xD7A3)
+                && matches!((chars[idx - 1] as u32 - 0xAC00) % 28, 0 | 4 | 8 | 16 | 21);
+            let onset = if prev_sonorant {
+                match cho {
+                    0 => "ɡ",
+                    3 => "d",
+                    7 => "b",
+                    12 => "dʑ",
+                    _ => CHOSEONG[cho],
+                }
+            } else {
+                CHOSEONG[cho]
+            };
+            push_ipa_chars(&mut out, onset);
+            push_ipa_chars(&mut out, JUNGSEONG[jung]);
+            push_ipa_chars(&mut out, JONGSEONG[jong]);
+            in_word = true;
+        } else if ch.is_ascii_alphabetic() {
+            push_ipa_chars(&mut out, &ch.to_ascii_lowercase().to_string());
+            in_word = true;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Japanese (Common Kanji -> Hiragana + Full Kana mora table -> IPA)
+// ---------------------------------------------------------------------------
+fn katakana_to_hiragana(ch: char) -> char {
+    let code = ch as u32;
+    if (0x30A1..=0x30F6).contains(&code) {
+        char::from_u32(code - 0x60).unwrap_or(ch)
+    } else {
+        ch
+    }
+}
+
+fn replace_common_ja_kanji(text: &str) -> String {
+    // Longest-match common conversational Kanji -> Hiragana readings.
+    const TABLE: &[(&str, &str)] = &[
+        ("こんにちは", "こんにちは"),
+        ("こんばんは", "こんばんは"),
+        ("おはよう", "おはよう"),
+        ("ありがとう", "ありがとう"),
+        ("ございます", "ございます"),
+        ("大丈夫", "だいじょうぶ"),
+        ("日本語", "にほんご"),
+        ("中国語", "ちゅうごくご"),
+        ("ドイツ語", "どいつご"),
+        ("フランス語", "ふらんすご"),
+        ("イタリア語", "いたりあご"),
+        ("韓国語", "かんこくご"),
+        ("英語", "えいご"),
+        ("音声合成", "おんせいごうせい"),
+        ("準備完了", "じゅんびかんりょう"),
+        ("準備", "じゅんび"),
+        ("完了", "かんりょう"),
+        ("今日", "きょう"),
+        ("明日", "あした"),
+        ("昨日", "きのう"),
+        ("毎日", "まいにち"),
+        ("天気", "てんき"),
+        ("元気", "げんき"),
+        ("音楽", "おんがく"),
+        ("時間", "じかん"),
+        ("問題", "もんだい"),
+        ("確認", "かくにん"),
+        ("設定", "せってい"),
+        ("再生", "さいせい"),
+        ("停止", "ていし"),
+        ("音量", "おんりょう"),
+        ("本当", "ほんとう"),
+        ("素敵", "すてき"),
+        ("簡単", "かんたん"),
+        ("便利", "べんり"),
+        ("必要", "ひつよう"),
+        ("仕事", "しごと"),
+        ("勉強", "べんきょう"),
+        ("研究", "けんきゅう"),
+        ("論文", "ろんぶん"),
+        ("資料", "しりょう"),
+        ("予定", "よてい"),
+        ("会議", "かいぎ"),
+        ("名前", "なまえ"),
+        ("世界", "せかい"),
+        ("一緒", "いっしょ"),
+        ("少し", "すこし"),
+        ("多い", "おおい"),
+        ("新しい", "あたらしい"),
+        ("高い", "たかい"),
+        ("良い", "よい"),
+        ("私", "わたし"),
+        ("僕", "ぼく"),
+        ("今", "いま"),
+        ("何", "なに"),
+        ("人", "ひと"),
+        ("日", "ひ"),
+        ("時", "じ"),
+        ("分", "ふん"),
+        ("年", "ねん"),
+        ("月", "つき"),
+        ("朝", "あさ"),
+        ("昼", "ひる"),
+        ("夜", "よる"),
+        ("雨", "あめ"),
+        ("雪", "ゆき"),
+        ("風", "かぜ"),
+        ("声", "こえ"),
+        ("音", "おと"),
+        ("歌", "うた"),
+        ("曲", "きょく"),
+        ("家", "いえ"),
+        ("部屋", "へや"),
+        ("電話", "でんわ"),
+        ("画面", "がめん"),
+        ("一", "いち"),
+        ("二", "に"),
+        ("三", "さん"),
+        ("四", "よん"),
+        ("五", "ご"),
+        ("六", "ろく"),
+        ("七", "なな"),
+        ("八", "はち"),
+        ("九", "きゅう"),
+        ("十", "じゅう"),
+    ];
+    let mut s = text.to_owned();
+    for &(kanji, hira) in TABLE {
+        if s.contains(kanji) {
+            s = s.replace(kanji, hira);
+        }
+    }
+    s
+}
+
+fn ja_mora_to_ipa(mora: &str) -> Option<&'static str> {
+    Some(match mora {
+        // Digraphs (youon)
+        "きゃ" => "kʲa",
+        "きゅ" => "kʲɯ",
+        "きょ" => "kʲo",
+        "ぎゃ" => "ɡʲa",
+        "ぎゅ" => "ɡʲɯ",
+        "ぎょ" => "ɡʲo",
+        "しゃ" => "ɕa",
+        "しゅ" => "ɕɯ",
+        "しょ" => "ɕo",
+        "じゃ" => "dʑa",
+        "じゅ" => "dʑɯ",
+        "じょ" => "dʑo",
+        "ちゃ" => "tɕa",
+        "ちゅ" => "tɕɯ",
+        "ちょ" => "tɕo",
+        "にゃ" => "ɲa",
+        "にゅ" => "ɲɯ",
+        "にょ" => "ɲo",
+        "ひゃ" => "hʲa",
+        "ひゅ" => "hʲɯ",
+        "ひょ" => "hʲo",
+        "びゃ" => "bʲa",
+        "びゅ" => "bʲɯ",
+        "びょ" => "bʲo",
+        "ぴゃ" => "pʲa",
+        "ぴゅ" => "pʲɯ",
+        "ぴょ" => "pʲo",
+        "みゃ" => "mʲa",
+        "みゅ" => "mʲɯ",
+        "みょ" => "mʲo",
+        "りゃ" => "ɾʲa",
+        "りゅ" => "ɾʲɯ",
+        "りょ" => "ɾʲo",
+        "ふぁ" => "ɸa",
+        "ふぃ" => "ɸi",
+        "ふぇ" => "ɸe",
+        "ふぉ" => "ɸo",
+        "てぃ" => "ti",
+        "でぃ" => "di",
+        "ちぇ" => "tɕe",
+        "しぇ" => "ɕe",
+        "じぇ" => "dʑe",
+        // Basic Hiragana
+        "あ" | "ぁ" => "a",
+        "い" | "ぃ" => "i",
+        "う" | "ぅ" => "ɯ",
+        "え" | "ぇ" => "e",
+        "お" | "ぉ" => "o",
+        "か" => "ka",
+        "き" => "ki",
+        "く" => "kɯ",
+        "け" => "ke",
+        "こ" => "ko",
+        "が" => "ɡa",
+        "ぎ" => "ɡi",
+        "ぐ" => "ɡɯ",
+        "げ" => "ɡe",
+        "ご" => "ɡo",
+        "さ" => "sa",
+        "し" => "ɕi",
+        "す" => "sɯ",
+        "せ" => "se",
+        "そ" => "so",
+        "ざ" => "za",
+        "じ" => "dʑi",
+        "ず" => "zɯ",
+        "ぜ" => "ze",
+        "ぞ" => "zo",
+        "た" => "ta",
+        "ち" => "tɕi",
+        "つ" => "tsɯ",
+        "て" => "te",
+        "と" => "to",
+        "だ" => "da",
+        "ぢ" => "dʑi",
+        "づ" => "zɯ",
+        "で" => "de",
+        "ど" => "do",
+        "な" => "na",
+        "に" => "ɲi",
+        "ぬ" => "nɯ",
+        "ね" => "ne",
+        "の" => "no",
+        "は" => "ha",
+        "ひ" => "hi",
+        "ふ" => "ɸɯ",
+        "へ" => "he",
+        "ほ" => "ho",
+        "ば" => "ba",
+        "び" => "bi",
+        "ぶ" => "bɯ",
+        "べ" => "be",
+        "ぼ" => "bo",
+        "ぱ" => "pa",
+        "ぴ" => "pi",
+        "ぷ" => "pɯ",
+        "ぺ" => "pe",
+        "ぽ" => "po",
+        "ま" => "ma",
+        "み" => "mi",
+        "む" => "mɯ",
+        "め" => "me",
+        "も" => "mo",
+        "や" | "ゃ" => "ja",
+        "ゆ" | "ゅ" => "jɯ",
+        "よ" | "ょ" => "jo",
+        "ら" => "ɾa",
+        "り" => "ɾi",
+        "る" => "ɾɯ",
+        "れ" => "ɾe",
+        "ろ" => "ɾo",
+        "わ" => "wa",
+        "を" => "o",
+        "ん" => "ɴ",
+        "ー" => "ː",
+        _ => return None,
+    })
+}
+
+fn japanese_to_ipa(text: &str) -> Vec<String> {
+    let normalized = replace_common_ja_kanji(text);
+    let chars: Vec<char> = normalized.chars().map(katakana_to_hiragana).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(p) = map_punct(ch) {
+            out.push(p.to_owned());
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                out.push("SP".to_owned());
+            }
+            i += 1;
+            continue;
+        }
+        if ch == 'っ' {
+            // Geminate the onset of the following mora.
+            if i + 1 < chars.len() {
+                let next_str = chars[i + 1].to_string();
+                if let Some(ipa) = ja_mora_to_ipa(&next_str)
+                    && let Some(first) = ipa.chars().next()
+                {
+                    out.push(format!("ipa_{first}"));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len() {
+            let pair: String = [ch, chars[i + 1]].iter().collect();
+            if let Some(ipa) = ja_mora_to_ipa(&pair) {
+                push_ipa_chars(&mut out, ipa);
+                i += 2;
+                continue;
+            }
+        }
+        let single = ch.to_string();
+        if let Some(ipa) = ja_mora_to_ipa(&single) {
+            push_ipa_chars(&mut out, ipa);
+        } else if ch.is_ascii_alphabetic() {
+            push_ipa_chars(&mut out, &ch.to_ascii_lowercase().to_string());
+        }
+        i += 1;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// German (DE) orthography -> IPA
+// ---------------------------------------------------------------------------
+fn german_word_to_ipa(word: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = word.to_lowercase().chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        let rem: String = chars[i..].iter().collect();
+        if rem.starts_with("tsch") {
+            push_ipa_chars(out, "tʃ");
+            i += 4;
+        } else if rem.starts_with("sch") {
+            push_ipa_chars(out, "ʃ");
+            i += 3;
+        } else if rem.starts_with("chs") {
+            push_ipa_chars(out, "ks");
+            i += 3;
+        } else if rem.starts_with("ch") {
+            let back_vowel = i > 0 && matches!(chars[i - 1], 'a' | 'o' | 'u');
+            push_ipa_chars(out, if back_vowel { "x" } else { "ç" });
+            i += 2;
+        } else if rem.starts_with("ck") {
+            push_ipa_chars(out, "k");
+            i += 2;
+        } else if rem.starts_with("tz") {
+            push_ipa_chars(out, "ts");
+            i += 2;
+        } else if rem.starts_with("pf") {
+            push_ipa_chars(out, "pf");
+            i += 2;
+        } else if rem.starts_with("qu") {
+            push_ipa_chars(out, "kv");
+            i += 2;
+        } else if rem.starts_with("ng") {
+            push_ipa_chars(out, "ŋ");
+            i += 2;
+        } else if rem.starts_with("ei") || rem.starts_with("ai") {
+            push_ipa_chars(out, "aɪ");
+            i += 2;
+        } else if rem.starts_with("eu") || rem.starts_with("äu") {
+            push_ipa_chars(out, "ɔʏ");
+            i += 2;
+        } else if rem.starts_with("au") {
+            push_ipa_chars(out, "aʊ");
+            i += 2;
+        } else if rem.starts_with("ie") {
+            push_ipa_chars(out, "iː");
+            i += 2;
+        } else if i == 0 && (rem.starts_with("st") || rem.starts_with("sp")) {
+            push_ipa_chars(out, "ʃ");
+            i += 1;
+        } else if rem.starts_with("er") && i + 2 == n {
+            push_ipa_chars(out, "ɐ");
+            i += 2;
+        } else {
+            let ch = chars[i];
+            let at_end = i + 1 == n;
+            let ipa = match ch {
+                'a' => "a",
+                'ä' => "ɛ",
+                'e' => {
+                    if at_end && n > 2 {
+                        "ə"
+                    } else {
+                        "e"
+                    }
+                }
+                'i' => "ɪ",
+                'o' => "o",
+                'ö' => "ø",
+                'u' => "u",
+                'ü' => "y",
+                'y' => "y",
+                'ß' => "s",
+                'b' => {
+                    if at_end {
+                        "p"
+                    } else {
+                        "b"
+                    }
+                }
+                'd' => {
+                    if at_end {
+                        "t"
+                    } else {
+                        "d"
+                    }
+                }
+                'g' => {
+                    if at_end {
+                        "k"
+                    } else {
+                        "ɡ"
+                    }
+                }
+                'c' => "k",
+                'f' | 'v' => "f",
+                'h' => {
+                    if i == 0
+                        || !matches!(chars[i - 1], 'a' | 'e' | 'i' | 'o' | 'u' | 'ä' | 'ö' | 'ü')
+                    {
+                        "h"
+                    } else {
+                        "ː"
+                    }
+                }
+                'j' => "j",
+                'k' => "k",
+                'l' => "l",
+                'm' => "m",
+                'n' => "n",
+                'p' => "p",
+                'r' => "ʁ",
+                's' => {
+                    let prev_v = i > 0
+                        && matches!(chars[i - 1], 'a' | 'e' | 'i' | 'o' | 'u' | 'ä' | 'ö' | 'ü');
+                    let next_v = i + 1 < n
+                        && matches!(chars[i + 1], 'a' | 'e' | 'i' | 'o' | 'u' | 'ä' | 'ö' | 'ü');
+                    if (i == 0 && next_v) || (prev_v && next_v) {
+                        "z"
+                    } else {
+                        "s"
+                    }
+                }
+                't' => "t",
+                'w' => "v",
+                'x' => "ks",
+                'z' => "ts",
+                _ => "",
+            };
+            push_ipa_chars(out, ipa);
+            i += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// French (FR) orthography -> IPA
+// ---------------------------------------------------------------------------
+fn french_word_to_ipa(word: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = word.to_lowercase().chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        let rem: String = chars[i..].iter().collect();
+        let next_is_vowel = |offset: usize| {
+            i + offset < n
+                && matches!(
+                    chars[i + offset],
+                    'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'é' | 'è' | 'ê' | 'à' | 'ô' | 'î' | 'û'
+                )
+        };
+        if rem.starts_with("eau") {
+            push_ipa_chars(out, "o");
+            i += 3;
+        } else if rem.starts_with("ain") || rem.starts_with("ein") {
+            if !next_is_vowel(3) {
+                push_ipa_chars(out, "ɛ̃");
+                i += 3;
+            } else {
+                push_ipa_chars(out, "ɛ");
+                i += 2;
+            }
+        } else if rem.starts_with("ch") {
+            push_ipa_chars(out, "ʃ");
+            i += 2;
+        } else if rem.starts_with("gn") {
+            push_ipa_chars(out, "ɲ");
+            i += 2;
+        } else if rem.starts_with("ph") {
+            push_ipa_chars(out, "f");
+            i += 2;
+        } else if rem.starts_with("qu") {
+            push_ipa_chars(out, "k");
+            i += 2;
+        } else if rem.starts_with("ou") || rem.starts_with("où") {
+            push_ipa_chars(out, "u");
+            i += 2;
+        } else if rem.starts_with("au") {
+            push_ipa_chars(out, "o");
+            i += 2;
+        } else if rem.starts_with("ai") || rem.starts_with("ei") {
+            push_ipa_chars(out, "ɛ");
+            i += 2;
+        } else if rem.starts_with("eu") || rem.starts_with("œu") {
+            push_ipa_chars(out, "ø");
+            i += 2;
+        } else if rem.starts_with("oi") {
+            push_ipa_chars(out, "wa");
+            i += 2;
+        } else if (rem.starts_with("an")
+            || rem.starts_with("am")
+            || rem.starts_with("en")
+            || rem.starts_with("em"))
+            && !next_is_vowel(2)
+            && !(i + 2 < n && (chars[i + 2] == 'n' || chars[i + 2] == 'm'))
+        {
+            push_ipa_chars(out, "ɑ̃");
+            i += 2;
+        } else if (rem.starts_with("on") || rem.starts_with("om"))
+            && !next_is_vowel(2)
+            && !(i + 2 < n && (chars[i + 2] == 'n' || chars[i + 2] == 'm'))
+        {
+            push_ipa_chars(out, "ɔ̃");
+            i += 2;
+        } else if (rem.starts_with("in") || rem.starts_with("im") || rem.starts_with("un"))
+            && !next_is_vowel(2)
+            && !(i + 2 < n && (chars[i + 2] == 'n' || chars[i + 2] == 'm'))
+        {
+            push_ipa_chars(out, "ɛ̃");
+            i += 2;
+        } else if rem.starts_with("er") && i + 2 == n && n > 3 {
+            push_ipa_chars(out, "e");
+            i += 2;
+        } else {
+            let ch = chars[i];
+            let at_end = i + 1 == n;
+            // French final silent letters (`e`, `s`, `t`, `d`, `p`, `x`, `z`) on multi-letter words
+            if at_end && n > 2 && matches!(ch, 'e' | 's' | 't' | 'd' | 'p' | 'x' | 'z') {
+                i += 1;
+                continue;
+            }
+            let ipa = match ch {
+                'a' | 'à' | 'â' => "a",
+                'e' => "ə",
+                'é' => "e",
+                'è' | 'ê' | 'ë' => "ɛ",
+                'i' | 'î' | 'ï' | 'y' => "i",
+                'o' | 'ô' => "o",
+                'u' | 'û' | 'ù' => "y",
+                'œ' => "œ",
+                'ç' => "s",
+                'c' => {
+                    if i + 1 < n && matches!(chars[i + 1], 'e' | 'i' | 'y' | 'é' | 'è' | 'ê') {
+                        "s"
+                    } else {
+                        "k"
+                    }
+                }
+                'g' => {
+                    if i + 1 < n && matches!(chars[i + 1], 'e' | 'i' | 'y' | 'é' | 'è' | 'ê') {
+                        "ʒ"
+                    } else {
+                        "ɡ"
+                    }
+                }
+                'j' => "ʒ",
+                'h' => "",
+                'r' => "ʁ",
+                'b' => "b",
+                'd' => "d",
+                'f' => "f",
+                'k' => "k",
+                'l' => "l",
+                'm' => "m",
+                'n' => "n",
+                'p' => "p",
+                'q' => "k",
+                's' => "s",
+                't' => "t",
+                'v' => "v",
+                'w' => "w",
+                'x' => "ks",
+                'z' => "z",
+                _ => "",
+            };
+            push_ipa_chars(out, ipa);
+            i += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Italian (IT) orthography -> IPA
+// ---------------------------------------------------------------------------
+fn italian_word_to_ipa(word: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = word.to_lowercase().chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        let rem: String = chars[i..].iter().collect();
+        if rem.starts_with("gli") {
+            push_ipa_chars(out, "ʎi");
+            i += 3;
+        } else if rem.starts_with("sci") || rem.starts_with("sce") {
+            push_ipa_chars(out, "ʃ");
+            i += 2;
+        } else if rem.starts_with("ch") {
+            push_ipa_chars(out, "k");
+            i += 2;
+        } else if rem.starts_with("gh") {
+            push_ipa_chars(out, "ɡ");
+            i += 2;
+        } else if rem.starts_with("gn") {
+            push_ipa_chars(out, "ɲ");
+            i += 2;
+        } else if rem.starts_with("qu") {
+            push_ipa_chars(out, "kw");
+            i += 2;
+        } else if rem.starts_with("ci") || rem.starts_with("ce") {
+            push_ipa_chars(out, "tʃ");
+            i += 1;
+        } else if rem.starts_with("gi") || rem.starts_with("ge") {
+            push_ipa_chars(out, "dʒ");
+            i += 1;
+        } else {
+            let ch = chars[i];
+            let ipa = match ch {
+                'a' | 'à' => "a",
+                'e' | 'é' => "e",
+                'è' => "ɛ",
+                'i' | 'ì' | 'î' => "i",
+                'o' | 'ó' => "o",
+                'ò' => "ɔ",
+                'u' | 'ù' => "u",
+                'b' => "b",
+                'c' => "k",
+                'd' => "d",
+                'f' => "f",
+                'g' => "ɡ",
+                'h' => "",
+                'j' => "j",
+                'k' => "k",
+                'l' => "l",
+                'm' => "m",
+                'n' => "n",
+                'p' => "p",
+                'q' => "k",
+                'r' => "r",
+                's' => "s",
+                't' => "t",
+                'v' => "v",
+                'w' => "w",
+                'x' => "ks",
+                'z' => "ts",
+                _ => "",
+            };
+            push_ipa_chars(out, ipa);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_aliases() -> HashMap<String, String> {
+        let tokens = "\
+SP 110\n\
+ipa_a 115\nipa_b 116\nipa_d 117\nipa_e 118\nipa_f 119\nipa_h 120\nipa_i 121\n\
+ipa_j 122\nipa_k 123\nipa_l 124\nipa_m 125\nipa_n 126\nipa_o 127\nipa_p 128\n\
+ipa_r 130\nipa_s 131\nipa_t 132\nipa_u 133\nipa_v 134\nipa_w 135\nipa_x 136\n\
+ipa_y 137\nipa_z 138\nipa_ç 140\nipa_ø 141\nipa_ŋ 143\nipa_œ 144\nipa_ɐ 146\n\
+ipa_ɑ 147\nipa_ɔ 149\nipa_ɕ 150\nipa_ə 151\nipa_ɛ 152\nipa_ɡ 154\nipa_ɪ 155\n\
+ipa_ɯ 157\nipa_ɲ 158\nipa_ɴ 159\nipa_ɸ 160\nipa_ɾ 162\nipa_ʁ 163\nipa_ʃ 164\n\
+ipa_ʊ 165\nipa_ʌ 166\nipa_ʎ 167\nipa_ʏ 168\nipa_ʑ 169\nipa_ʒ 170\nipa_ʲ 171\n\
+ipa_ː 174\nipa_̃ 175\n";
+        build_ipa_alias_map(tokens)
+    }
+
+    #[test]
+    fn encodes_all_five_ipa_languages_to_non_empty_alias_sequences() {
+        let aliases = sample_aliases();
+        let known = collect_known_ipa_words(
+            "bonjour b ah n zh uh r 7 8 7 7 9 7\n\
+             hallo ipa_h ipa_ˈ ipa_a ipa_l ipa_o ipa_ː 0 0 0 0 0 0\n\
+             frxsynthese ipa_s ipa_ɛ ipa_̃ ipa_t ipa_ˈ ipa_ɛ ipa_z 0 0 0 0 0 0 0\n\
+             dexmorgen ipa_m ipa_ˈ ipa_ɔ ipa_ɾ ipa_ɡ ipa_ə ipa_n 0 0 0 0 0 0 0\n\
+             こんにちは ipa_k ipa_o ipa_n ipa_n ipa_i ipa_t ipa_ɕ ipa_i 0 0 0 0 0 0 0 0\n",
+        );
+        assert!(known.contains("hallo"));
+        assert!(known.contains("frxsynthese"));
+        assert!(known.contains("dexmorgen"));
+        assert!(known.contains("こんにちは"));
+        assert!(!known.contains("bonjour"));
+
+        let de = encode_multilingual_text("Hallo, Morgen!", "de", &aliases, &known).unwrap();
+        let sp = &aliases["SP"];
+        assert!(
+            de.starts_with(&format!("{sp} hallo , dexmorgen !")),
+            "namespaced dexmorgen and leading SP should be emitted: {de}"
+        );
+        let fr = encode_multilingual_text("Synthèse!", "fr", &aliases, &known).unwrap();
+        assert!(
+            fr.contains("frxsynthese"),
+            "accented French word should fold to ASCII frxsynthese: {fr}"
+        );
+        assert!(
+            !de.chars().any(|c| c.is_ascii_digit()),
+            "aliases must be pure letters with zero digits: {de}"
+        );
+
+        for (lang, text) in [
+            (
+                "fr",
+                "Bonjour, je suis LOOI. Comment allez-vous aujourd'hui ?",
+            ),
+            ("it", "Ciao, sono LOOI. Come stai oggi?"),
+            ("ja", "こんにちは、私はLOOIです。今日の天気は良いですね！"),
+            ("ko", "안녕하세요, 저는 루이입니다. 반갑습니다!"),
+        ] {
+            let encoded = encode_multilingual_text(text, lang, &aliases, &known)
+                .unwrap_or_else(|| panic!("expected non-empty IPA encoding for {lang}"));
+            assert!(
+                encoded.contains("zxipa") || encoded.contains("こんにちは"),
+                "{lang} encoding should produce valid tokens: {encoded}"
+            );
+        }
+        assert!(encode_multilingual_text("你好世界", "zh", &aliases, &known).is_none());
+        assert!(encode_multilingual_text("Hello world", "en", &aliases, &known).is_none());
+    }
+}

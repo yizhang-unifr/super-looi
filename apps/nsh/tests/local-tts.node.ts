@@ -106,6 +106,7 @@ function createFakeHost(options: {
   supported?: boolean;
   installedPacks?: string[];
   studentManifestSid?: number;
+  studentManifestLanguages?: string[];
   studentManifestError?: string;
   synthDurationMs?: number;
   loadDelayMs?: number;
@@ -137,6 +138,12 @@ function createFakeHost(options: {
     errorReason: "",
   };
   const calls: string[] = [];
+  const installCalls: Array<{
+    packId: string;
+    url: string;
+    expectedSha256?: string | null;
+    bearerToken?: string | null;
+  }> = [];
   const synthCalls: Array<{
     packId: string;
     text: string;
@@ -172,6 +179,10 @@ function createFakeHost(options: {
             spec.id === "looi-vits-zh" && isInstalled && !manifestError ? "LOOI Student" : null,
           manifestVersion:
             spec.id === "looi-vits-zh" && isInstalled && !manifestError ? "1.0.0" : null,
+          manifestLanguages:
+            spec.id === "looi-vits-zh" && isInstalled && !manifestError
+              ? (options.studentManifestLanguages ?? null)
+              : null,
           manifestError,
         };
       });
@@ -185,8 +196,10 @@ function createFakeHost(options: {
       packId: string,
       url: string,
       expectedSha256?: string | null,
+      bearerToken?: string | null,
     ): Promise<LocalTtsOpResult> {
       calls.push(`install:${packId}:${url}:${expectedSha256 ?? ""}`);
+      installCalls.push({ packId, url, expectedSha256, bearerToken });
       if (download.active) {
         return {
           ok: false,
@@ -333,7 +346,7 @@ function createFakeHost(options: {
     },
   };
 
-  return { port, calls, synthCalls, installed };
+  return { port, calls, installCalls, synthCalls, installed };
 }
 
 test("catalog exposes 7 languages with 2 female + 2 male presets each and looi-vits-zh student slot", () => {
@@ -797,4 +810,72 @@ test("LocalTtsRuntime autoLanguage routes German/English/Chinese across installe
   assert.equal(studentOnlyHost.calls.filter((c) => c.startsWith("load:")).at(-1), "load:looi-vits-zh");
   assert.equal(studentOnlyHost.synthCalls.at(-1)?.sid, 7);
   studentOnly.dispose();
+});
+
+test("student pack persists HF private repo URL and Vault bearer token and routes declared languages to student voice", async () => {
+  const storage = createMemoryStorage();
+  const secrets = new Map<string, string>();
+  const secretStore = {
+    get: (key: string) => secrets.get(key) ?? null,
+    set: (key: string, value: string) => {
+      secrets.set(key, value);
+    },
+    remove: (key: string) => {
+      secrets.delete(key);
+    },
+  };
+  const host = createFakeHost({
+    installedPacks: ["zh-vits-theresa", "supertonic-3-int8"],
+    studentManifestSid: 0,
+    studentManifestLanguages: ["zh", "en", "de", "fr", "it", "ja", "ko"],
+  });
+  const runtime = new LocalTtsRuntime({
+    host: host.port,
+    audio: createFakeAudio().port,
+    storage,
+    secretStore,
+    pollIntervalMs: 5,
+  });
+
+  assert.equal(runtime.snapshot().studentPackHasToken, false);
+
+  const hfUrl = "https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual/resolve/main/looi-vits-zh.tar.bz2";
+  const firstInstall = await runtime.installPack("looi-vits-zh", {
+    url: hfUrl,
+    bearerToken: "hf_secret_read_token",
+  });
+  assert.equal(firstInstall.ok, true);
+  assert.equal(host.installCalls.at(-1)?.url, hfUrl);
+  assert.equal(host.installCalls.at(-1)?.bearerToken, "hf_secret_read_token");
+  assert.equal(runtime.snapshot().preferences.studentPackUrl, hfUrl);
+  assert.equal(runtime.snapshot().studentPackHasToken, true);
+  // Raw token must never leak into snapshot JSON or plain preference storage.
+  assert.ok(!JSON.stringify(runtime.snapshot()).includes("hf_secret_read_token"));
+  assert.ok(!(storage.get("local-tts-preferences-v1") ?? "").includes("hf_secret_read_token"));
+
+  // Subsequent update on the same origin reuses persisted URL + Vault token without requiring re-entry.
+  const secondInstall = await runtime.installPack("looi-vits-zh");
+  assert.equal(secondInstall.ok, true);
+  assert.equal(host.installCalls.at(-1)?.url, hfUrl);
+  assert.equal(host.installCalls.at(-1)?.bearerToken, "hf_secret_read_token");
+
+  // Switching to a different host without an explicit token must NOT leak the stored HF token.
+  const otherHostUrl = "https://mirror.example.com/looi-vits-zh.tar.bz2";
+  const otherHostInstall = await runtime.installPack("looi-vits-zh", { url: otherHostUrl });
+  assert.equal(otherHostInstall.ok, true);
+  assert.equal(host.installCalls.at(-1)?.url, otherHostUrl);
+  assert.equal(host.installCalls.at(-1)?.bearerToken, undefined);
+
+  // Selecting looi-zh-student keeps looi-vits-zh for English/German when manifest declares those languages.
+  runtime.configure({ autoLanguage: true, language: "zh", voiceId: "looi-zh-student" });
+  const enRes = await runtime.synthesizePcm24k("Hello, I am your multilingual student voice.");
+  assert.equal(enRes.ok, true);
+  assert.equal(host.calls.filter((c) => c.startsWith("load:")).at(-1), "load:looi-vits-zh");
+
+  const deRes = await runtime.synthesizePcm24k("Hallo, wie geht es dir heute?");
+  assert.equal(deRes.ok, true);
+  assert.equal(host.calls.filter((c) => c.startsWith("load:")).at(-1), "load:looi-vits-zh");
+  assert.equal(host.synthCalls.at(-1)?.lang, "de");
+
+  runtime.dispose();
 });

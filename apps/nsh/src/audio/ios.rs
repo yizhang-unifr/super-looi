@@ -196,6 +196,11 @@ impl Audio {
                 let stereo_info = ios_doa::configure_stereo_session(true)?;
                 ios_stereo = Some(stereo_info);
             } else {
+                if capture {
+                    // Clear sticky stereo polar pattern / 2-ch preferences left by KwsStandby DoA
+                    // so AVAudioSessionModeVoiceChat + hardware VoiceProcessingIO (AEC) engages cleanly.
+                    ios_doa::reset_mono_session();
+                }
                 let category = NSString::from_str(if capture {
                     "AVAudioSessionCategoryPlayAndRecord"
                 } else {
@@ -291,6 +296,17 @@ impl Audio {
                 {
                     return Err("Microphone PCM format unavailable".into());
                 }
+                eprintln!(
+                    "[ios-audio] started capture=true stereo_doa={} backend={} active={} sys_enabled={} bypassed={} ch={} rate={:.0} detail={}",
+                    policy.stereo_session,
+                    audio.telemetry.backend,
+                    audio.telemetry.active,
+                    audio.telemetry.system_enabled,
+                    audio.telemetry.bypassed,
+                    channels,
+                    rate,
+                    audio.telemetry.detail,
+                );
                 if let Some(stereo_info) = ios_stereo {
                     let doa_avail = stereo_info.doa_available && channels >= 2;
                     let (degrade_code, degrade_reason) = if !stereo_info.doa_available {

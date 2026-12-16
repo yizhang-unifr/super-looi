@@ -84,8 +84,9 @@ impl MediaServices {
                     let pack_id = str_arg(&args, "packId")?.to_owned();
                     let url = str_arg(&args, "url")?.to_owned();
                     let expected_sha256 = args["expectedSha256"].as_str().map(str::to_owned);
+                    let bearer_token = args["bearerToken"].as_str().map(str::to_owned);
                     let res = local_tts
-                        .install_pack_direct(pack_id, url, expected_sha256)
+                        .install_pack_direct(pack_id, url, expected_sha256, bearer_token)
                         .await;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }

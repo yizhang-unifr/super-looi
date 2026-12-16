@@ -212,9 +212,11 @@ export class WorkerRuntimeServer {
 
     const localTtsPrefsPath = "/home/agent/local-tts-prefs.json";
     let lastLocalTtsReady = false;
+    let lastLocalTtsVoiceSig = "";
     this.localTts = new LocalTtsRuntime({
       host: this.localTtsHost as any,
       audio: this.audio as any,
+      secretStore: this.vault,
       storage: {
         get: () => {
           try {
@@ -238,14 +240,21 @@ export class WorkerRuntimeServer {
           { urgent: false, coalesceKey: "localTts.changed" },
         );
         const nowReady = this.localTts?.isReadyForSynthesis() ?? false;
-        if (nowReady !== lastLocalTtsReady) {
+        const nowVoiceSig = this.localTts?.asCascadedTtsPort().voiceSignature() ?? "";
+        const readyChanged = nowReady !== lastLocalTtsReady;
+        const voiceChanged = nowVoiceSig !== lastLocalTtsVoiceSig;
+        if (readyChanged || voiceChanged) {
           lastLocalTtsReady = nowReady;
+          lastLocalTtsVoiceSig = nowVoiceSig;
           if (this.voice) {
-            const refreshed = this.voice.refreshCredentials(false);
-            emitEvent(
-              { type: "voice.state", state: this.voice.snapshot(), config: refreshed },
-              { urgent: true, coalesceKey: "voice.state" },
-            );
+            if (readyChanged) {
+              const refreshed = this.voice.refreshCredentials(false);
+              emitEvent(
+                { type: "voice.state", state: this.voice.snapshot(), config: refreshed },
+                { urgent: true, coalesceKey: "voice.state" },
+              );
+            }
+            this.voice.refreshWakeAck();
           }
         }
       },

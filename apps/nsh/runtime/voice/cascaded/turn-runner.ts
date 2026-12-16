@@ -293,7 +293,11 @@ export async function executeVerbatimTurn(
 
   const queue = createTurnTtsQueue(host, turn, target);
   const cleaned = sanitizeSpeakableText(spokenText) || spokenText.trim();
-  const chunker = new SpeechChunker();
+  const chunker = new SpeechChunker(
+    target.channel === "local"
+      ? { firstMinChars: 8, minChunkChars: 32, maxChunkChars: 65 }
+      : undefined,
+  );
   const slices = [...chunker.push(cleaned), ...chunker.flush()];
   if (slices.length === 0 && cleaned) slices.push(cleaned);
 
@@ -527,7 +531,11 @@ export async function executeLlmBackedTurn(
     }
 
     const queue = createTurnTtsQueue(host, turn, target);
-    const chunker = new SpeechChunker();
+    const chunker = new SpeechChunker(
+      target.channel === "local"
+        ? { firstMinChars: 8, minChunkChars: 32, maxChunkChars: 65 }
+        : undefined,
+    );
     let chunkSeq = 0;
     const emitChunk = (speakable: string) => {
       if (!speakable || controller.signal.aborted || host.getActiveTurn() !== turn) return;

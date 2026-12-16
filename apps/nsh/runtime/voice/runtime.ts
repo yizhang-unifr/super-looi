@@ -179,6 +179,7 @@ export class VoiceRuntime {
       localTts: options.localTts
         ? {
             isReady: () => Boolean(options.localTts?.()?.isReady()),
+            voiceSignature: () => options.localTts?.()?.voiceSignature?.() ?? "",
             synthesizePcm24k: async (text, opts) => {
               const port = options.localTts?.();
               if (!port) {

@@ -12,6 +12,7 @@ use std::{
 use tokio::sync::Notify;
 
 mod ffi;
+mod multilingual_g2p;
 mod pack;
 
 use crate::local_tts::ffi::PLAYBACK_RATE;
@@ -62,6 +63,9 @@ pub struct LocalTtsPackStatus {
     #[prop(skip_none)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_version: Option<String>,
+    #[prop(skip_none)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_languages: Option<Vec<String>>,
     #[prop(skip_none)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_error: Option<String>,
@@ -246,6 +250,7 @@ impl LocalTtsHost {
                 manifest_sample_rate: entry.manifest.as_ref().and_then(|m| m.sample_rate),
                 manifest_name: entry.manifest.as_ref().and_then(|m| m.name.clone()),
                 manifest_version: entry.manifest.as_ref().and_then(|m| m.version.clone()),
+                manifest_languages: entry.manifest.as_ref().and_then(|m| m.languages.clone()),
                 manifest_error: entry.manifest_error,
             })
             .collect()
@@ -280,6 +285,7 @@ impl LocalTtsHost {
         pack_id: String,
         url: String,
         expected_sha256: Option<String>,
+        bearer_token: Option<String>,
     ) -> LocalTtsOpResult {
         let (
             tts_dir,
@@ -326,6 +332,7 @@ impl LocalTtsHost {
                 pack_id.clone(),
                 url,
                 expected_sha256,
+                bearer_token,
                 progress.clone(),
                 cancel,
                 cancel_notify,
@@ -705,6 +712,7 @@ impl LocalTtsHost {
         pack_id: String,
         url: String,
         expected_sha256: Option<String>,
+        bearer_token: Option<String>,
     ) -> LocalTtsOpResult {
         let Ok(download_guard) = self.download_lock.clone().try_lock_owned() else {
             return LocalTtsOpResult {
@@ -734,6 +742,7 @@ impl LocalTtsHost {
                 pack_id.clone(),
                 url,
                 expected_sha256,
+                bearer_token,
                 progress.clone(),
                 cancel,
                 cancel_notify,
@@ -1222,7 +1231,7 @@ mod tests {
         fs::write(slot.join("lexicon.txt"), b"ni3 a\n").unwrap();
         fs::write(
             slot.join("manifest.json"),
-            br#"{"sid":0,"sample_rate":22050,"name":"LOOI Student"}"#,
+            br#"{"sid":0,"sample_rate":44100,"name":"LOOI Student Ershuji 7-Lang","languages":["zh","en","de","fr","it","ja","ko"]}"#,
         )
         .unwrap();
 
@@ -1232,7 +1241,21 @@ mod tests {
                 manifest: Some(m), ..
             } => {
                 assert_eq!(m.sid, 0);
-                assert_eq!(m.sample_rate, Some(22050));
+                assert_eq!(m.sample_rate, Some(44100));
+                assert_eq!(
+                    m.languages.as_deref(),
+                    Some(
+                        &[
+                            "zh".to_owned(),
+                            "en".to_owned(),
+                            "de".to_owned(),
+                            "fr".to_owned(),
+                            "it".to_owned(),
+                            "ja".to_owned(),
+                            "ko".to_owned(),
+                        ][..]
+                    )
+                );
             }
             other => panic!("expected Vits with manifest, got {other:?}"),
         }
@@ -1271,6 +1294,37 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "ERR_LOCAL_TTS_CANCELLED");
         assert!(!tts_dir.join(PACK_LOOI_VITS_ZH).exists());
+    }
+
+    #[test]
+    fn normalizes_hf_raw_repo_urls_and_keeps_tar_bz2_archive_mode() {
+        assert_eq!(
+            pack::normalize_raw_files_base_url(
+                "https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual"
+            )
+            .as_deref(),
+            Some("https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual/resolve/main")
+        );
+        assert_eq!(
+            pack::normalize_raw_files_base_url(
+                "https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual/tree/main/"
+            )
+            .as_deref(),
+            Some("https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual/resolve/main")
+        );
+        assert_eq!(
+            pack::normalize_raw_files_base_url(
+                "https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual/resolve/main/manifest.json"
+            )
+            .as_deref(),
+            Some("https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual/resolve/main")
+        );
+        assert_eq!(
+            pack::normalize_raw_files_base_url(
+                "https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual/resolve/main/looi-vits-zh.tar.bz2"
+            ),
+            None
+        );
     }
 
     #[tokio::test]

@@ -3434,7 +3434,7 @@ export function createAppStore() {
     },
     async installLocalTtsPack(
       packId: LocalTtsPackId,
-      options?: { url?: string; sha256?: string },
+      options?: { url?: string; sha256?: string; bearerToken?: string },
     ): Promise<LocalTtsOpResult | undefined> {
       if (!localTts) return undefined;
       return localTts.installPack(packId, options);
