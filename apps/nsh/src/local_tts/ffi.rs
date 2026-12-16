@@ -98,7 +98,7 @@ mod ios {
     use super::{
         super::multilingual_g2p::{
             build_ipa_alias_map, collect_known_ipa_words, encode_multilingual_text,
-            format_augmented_lexicon_entries,
+            format_augmented_lexicon_entries, normalize_zh_numbers,
         },
         super::pack::{ModelFamily, PACK_LOOI_VITS_ZH, ResolvedPack, ResolvedPackFiles, TtsError},
         GeneratedPcm, PLAYBACK_RATE, resample_to_pcm16,
@@ -462,14 +462,25 @@ mod ios {
                     rtf: 0.0,
                 });
             }
-            let encoded_ipa = if self.pack_id == PACK_LOOI_VITS_ZH && !self.ipa_aliases.is_empty() {
-                lang.and_then(|l| {
-                    encode_multilingual_text(text, l, &self.ipa_aliases, &self.known_ipa_words)
-                })
+            let encoded_text = if self.pack_id == PACK_LOOI_VITS_ZH {
+                let is_zh = lang
+                    .map(|l| l.trim().eq_ignore_ascii_case("zh"))
+                    .unwrap_or_else(|| {
+                        text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                    });
+                if is_zh {
+                    Some(normalize_zh_numbers(text))
+                } else if !self.ipa_aliases.is_empty() {
+                    lang.and_then(|l| {
+                        encode_multilingual_text(text, l, &self.ipa_aliases, &self.known_ipa_words)
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            let effective_text = encoded_ipa.as_deref().unwrap_or(text);
+            let effective_text = encoded_text.as_deref().unwrap_or(text);
             let c_text = CString::new(effective_text.as_bytes()).map_err(|_| {
                 TtsError::new(
                     "local_tts.engine.synthesize",

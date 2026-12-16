@@ -1083,6 +1083,176 @@ fn italian_word_to_ipa(word: &str, out: &mut Vec<String>) {
     }
 }
 
+const ZH_DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+
+fn zh_read_digits(digits: &str, out: &mut String) {
+    for b in digits.bytes() {
+        if b.is_ascii_digit() {
+            out.push(ZH_DIGITS[(b - b'0') as usize]);
+        }
+    }
+}
+
+fn zh_read_under_10000(n: u64, omit_leading_one_ten: bool, out: &mut String) {
+    let units = [(1000, '千'), (100, '百'), (10, '十'), (1, '\0')];
+    let mut rem = n;
+    let mut need_zero = false;
+    let mut started = false;
+    for (div, unit) in units {
+        let d = (rem / div) as usize;
+        rem %= div;
+        if d == 0 {
+            if started {
+                need_zero = true;
+            }
+        } else {
+            if need_zero {
+                out.push('零');
+                need_zero = false;
+            }
+            if !(d == 1 && div == 10 && !started && omit_leading_one_ten) {
+                out.push(ZH_DIGITS[d]);
+            }
+            if unit != '\0' {
+                out.push(unit);
+            }
+            started = true;
+        }
+    }
+}
+
+fn zh_read_integer(n: u64, out: &mut String) {
+    if n == 0 {
+        out.push('零');
+        return;
+    }
+    let yi = n / 100_000_000;
+    let wan = (n % 100_000_000) / 10_000;
+    let rest = n % 10_000;
+    let mut had_high = false;
+    if yi > 0 {
+        zh_read_under_10000(yi, true, out);
+        out.push('亿');
+        had_high = true;
+    }
+    if wan > 0 {
+        if had_high && wan < 1000 {
+            out.push('零');
+        }
+        zh_read_under_10000(wan, !had_high, out);
+        out.push('万');
+        had_high = true;
+    }
+    if rest > 0 {
+        if had_high && (rest < 1000 || wan == 0) {
+            out.push('零');
+        }
+        zh_read_under_10000(rest, !had_high, out);
+    }
+}
+
+/// Normalize ASCII numbers (integers, decimals, percentages, signed values, years, and
+/// comma-grouped numbers) into spoken Mandarin Chinese so `MeloTtsLexicon` without `rule_fsts`
+/// never drops digits as OOV (`Ignore OOV '119'`).
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub fn normalize_zh_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0;
+
+    while i < n {
+        let ch = chars[i];
+        let is_signed_start = (ch == '-' || ch == '+')
+            && i + 1 < n
+            && chars[i + 1].is_ascii_digit()
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric());
+
+        if !ch.is_ascii_digit() && !is_signed_start {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        let sign = if is_signed_start {
+            i += 1;
+            Some(ch)
+        } else {
+            None
+        };
+
+        // Parse integer part (allowing thousands commas like 1,234,567).
+        let mut int_digits = String::new();
+        let mut has_comma = false;
+        while i < n {
+            if chars[i].is_ascii_digit() {
+                int_digits.push(chars[i]);
+                i += 1;
+            } else if chars[i] == ','
+                && !int_digits.is_empty()
+                && i + 3 < n
+                && chars[i + 1].is_ascii_digit()
+                && chars[i + 2].is_ascii_digit()
+                && chars[i + 3].is_ascii_digit()
+                && (i + 4 == n || !chars[i + 4].is_ascii_digit())
+            {
+                has_comma = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Parse optional decimal part.
+        let mut frac_digits = String::new();
+        if i + 1 < n && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < n && chars[i].is_ascii_digit() {
+                frac_digits.push(chars[i]);
+                i += 1;
+            }
+        }
+
+        // Check trailing percentage or 4-digit year.
+        let is_percent = i < n && (chars[i] == '%' || chars[i] == '％');
+        if is_percent {
+            i += 1;
+        }
+        let is_year = sign.is_none()
+            && !has_comma
+            && frac_digits.is_empty()
+            && !is_percent
+            && int_digits.len() == 4
+            && i < n
+            && chars[i] == '年';
+
+        if let Some(s) = sign {
+            out.push(if s == '-' { '负' } else { '正' });
+        }
+        if is_percent {
+            out.push_str("百分之");
+        }
+
+        if is_year
+            || (int_digits.len() > 1 && int_digits.starts_with('0'))
+            || int_digits.len() >= 13
+        {
+            zh_read_digits(&int_digits, &mut out);
+        } else if let Ok(val) = int_digits.parse::<u64>() {
+            zh_read_integer(val, &mut out);
+        } else {
+            zh_read_digits(&int_digits, &mut out);
+        }
+
+        if !frac_digits.is_empty() {
+            out.push('点');
+            zh_read_digits(&frac_digits, &mut out);
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1161,5 +1331,21 @@ ipa_ː 174\nipa_̃ 175\n";
         }
         assert!(encode_multilingual_text("你好世界", "zh", &aliases, &known).is_none());
         assert!(encode_multilingual_text("Hello world", "en", &aliases, &known).is_none());
+    }
+
+    #[test]
+    fn normalizes_chinese_numbers_decimals_percentages_and_years() {
+        assert_eq!(
+            normalize_zh_numbers("英伟达股价从123.62跌到119.22，跌幅-3.56%。"),
+            "英伟达股价从一百二十三点六二跌到一百一十九点二二，跌幅负百分之三点五六。"
+        );
+        assert_eq!(
+            normalize_zh_numbers("2026年上涨+4%，成交1,234.56万股，利率0.05%。"),
+            "二零二六年上涨正百分之四，成交一千二百三十四点五六万股，利率百分之零点零五。"
+        );
+        assert_eq!(
+            normalize_zh_numbers("客服热线10086，编号007，GPT-4，共105项，10个，15个，120000元。"),
+            "客服热线一万零八十六，编号零零七，GPT-四，共一百零五项，十个，十五个，十二万元。"
+        );
     }
 }
