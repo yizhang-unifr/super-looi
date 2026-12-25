@@ -56,6 +56,9 @@ export type ProactiveDeliveryChannel =
   | "none";
 
 export interface ProactiveEvent {
+  /** Skip host visuals and OS notifications when the caller manages display. */
+  readonly voiceOnly?: boolean;
+  readonly signal?: AbortSignal;
   readonly id: string;
   readonly source: ProactiveSource;
   readonly category: ProactiveCategory;
@@ -117,6 +120,8 @@ export interface ProactiveDecisionResult {
 }
 
 export interface ProactiveSpeakRequest {
+  readonly voiceOnly?: boolean;
+  readonly signal?: AbortSignal;
   readonly id: string;
   readonly spokenText: string;
   readonly contextNote: string;
@@ -154,7 +159,7 @@ export interface ProactiveDeliveryPort {
     readonly ruleId?: string;
     readonly runId?: string;
     readonly sessionId?: string;
-  }): Promise<void>;
+  }): Promise<boolean | void>;
 }
 
 export interface ProactiveJudgeDecisionRequest {

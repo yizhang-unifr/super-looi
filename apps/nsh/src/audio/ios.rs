@@ -114,6 +114,73 @@ pub fn request_permission() -> Result<String, String> {
 
 include!("ios_render.rs");
 
+struct IosFlusherInner {
+    shared: SharedAudio,
+    player: Retained<AnyObject>,
+    format: Retained<AnyObject>,
+    interrupted: Arc<AtomicBool>,
+}
+
+// SAFETY: AVAudioPlayerNode::scheduleBuffer is thread-safe, and Audio::drop acquires
+// the flusher Mutex and clears IosFlusherInner before stopping the player/engine.
+unsafe impl Send for IosFlusherInner {}
+
+fn flush_ios_player(
+    shared: &SharedAudio,
+    player: &AnyObject,
+    format: &AnyObject,
+    interrupted: &AtomicBool,
+) -> Result<(), String> {
+    if interrupted.load(Ordering::Acquire) {
+        return Err("Voice audio was interrupted; explicit restart required".into());
+    }
+    let (samples, cue_count, generation) = {
+        let mut state = shared.lock().map_err(|_| "Audio state unavailable")?;
+        let samples = state.playback.drain(..).collect::<Vec<_>>();
+        let cue_count = state.cue_queued_samples.min(samples.len());
+        state.cue_queued_samples = state.cue_queued_samples.saturating_sub(cue_count);
+        (samples, cue_count, state.generation)
+    };
+    if samples.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let alloc: Allocated<AnyObject> = msg_send![class(c"AVAudioPCMBuffer")?, alloc];
+        let buffer: Option<Retained<AnyObject>> =
+            msg_send![alloc, initWithPCMFormat: format, frameCapacity: samples.len() as u32];
+        let buffer = buffer.ok_or("Cannot allocate voice playback buffer")?;
+        let _: () = msg_send![&buffer, setFrameLength: samples.len() as u32];
+        let channels: *mut *mut f32 = msg_send![&buffer, floatChannelData];
+        if channels.is_null() || (*channels).is_null() {
+            return Err("Voice playback PCM unavailable".into());
+        }
+        for (out, sample) in std::slice::from_raw_parts_mut(*channels, samples.len())
+            .iter_mut()
+            .zip(&samples)
+        {
+            *out = *sample as f32 / 32768.0;
+        }
+        let shared = shared.clone();
+        let count = samples.len();
+        let completion = RcBlock::new(move |_kind: isize| {
+            if let Ok(mut state) = shared.lock() {
+                if state.generation == generation {
+                    let (prev_pb, prev_cue_speech, _) = state.playback_sources();
+                    state.note_playback_retired(prev_pb, prev_cue_speech);
+                    state.pending_samples = state.pending_samples.saturating_sub(count);
+                    state.cue_pending_samples = state.cue_pending_samples.saturating_sub(cue_count);
+                    if state.cue_pending_samples == 0 {
+                        state.cue_has_speech = false;
+                    }
+                    state.sync_wake_ring_flags();
+                }
+            }
+        });
+        let _: () = msg_send![player, scheduleBuffer: &*buffer, completionCallbackType: 2isize, completionHandler: &*completion];
+    }
+    Ok(())
+}
+
 pub struct Audio {
     telemetry: AecTelemetry,
     aec: Option<Arc<AecEngine>>,
@@ -130,6 +197,7 @@ pub struct Audio {
     tap_installed: bool,
     interrupted: Arc<AtomicBool>,
     observers: Vec<Retained<AnyObject>>,
+    flusher_guard: Arc<Mutex<Option<IosFlusherInner>>>,
 }
 
 impl Audio {
@@ -183,6 +251,7 @@ impl Audio {
                 tap_installed: false,
                 interrupted: Arc::new(AtomicBool::new(false)),
                 observers: Vec::new(),
+                flusher_guard: Arc::new(Mutex::new(None)),
             };
             let use_stereo_doa = audio
                 .shared
@@ -268,7 +337,12 @@ impl Audio {
                     audio.telemetry.software();
                 }
                 if audio.telemetry.backend == "sonora_aec3" {
-                    audio.aec = Some(Arc::new(AecEngine::new()));
+                    let echo_ref = audio
+                        .shared
+                        .lock()
+                        .map(|s| s.echo_ref.clone())
+                        .unwrap_or_default();
+                    audio.aec = Some(Arc::new(AecEngine::with_echo_ref(echo_ref)));
                 }
                 audio.input = Some(input);
             }
@@ -334,8 +408,15 @@ impl Audio {
                         );
                     }
                 }
+                let aligner = Arc::new(super::render_align::DelayAligner::new());
                 if let Some(aec) = audio.aec.clone() {
-                    install_render_tap(&mixer, &audio.session, aec, audio.shared.clone())?;
+                    install_render_tap(
+                        &mixer,
+                        &audio.session,
+                        aec,
+                        aligner.clone(),
+                        audio.shared.clone(),
+                    )?;
                     audio.mixer_tap = Some(mixer);
                 }
                 let aec = audio.aec.clone();
@@ -415,59 +496,38 @@ impl Audio {
             if !application_lifecycle::is_active() {
                 return Err("Application left the foreground while starting voice audio".into());
             }
+            if let Ok(mut guard) = audio.flusher_guard.lock() {
+                *guard = Some(IosFlusherInner {
+                    shared: audio.shared.clone(),
+                    player: audio.player.clone(),
+                    format: audio.format.clone(),
+                    interrupted: audio.interrupted.clone(),
+                });
+            }
             Ok(audio)
         }
     }
 
     pub fn flush(&mut self) -> Result<(), String> {
-        if self.interrupted.load(Ordering::Acquire) {
-            return Err("Voice audio was interrupted; explicit restart required".into());
-        }
-        let (samples, cue_count, generation) = {
-            let mut state = self.shared.lock().map_err(|_| "Audio state unavailable")?;
-            let samples = state.playback.drain(..).collect::<Vec<_>>();
-            let cue_count = state.cue_queued_samples.min(samples.len());
-            state.cue_queued_samples = state.cue_queued_samples.saturating_sub(cue_count);
-            (samples, cue_count, state.generation)
-        };
-        if samples.is_empty() {
-            return Ok(());
-        }
-        unsafe {
-            let alloc: Allocated<AnyObject> = msg_send![class(c"AVAudioPCMBuffer")?, alloc];
-            let buffer: Option<Retained<AnyObject>> = msg_send![alloc, initWithPCMFormat: &*self.format, frameCapacity: samples.len() as u32];
-            let buffer = buffer.ok_or("Cannot allocate voice playback buffer")?;
-            let _: () = msg_send![&buffer, setFrameLength: samples.len() as u32];
-            let channels: *mut *mut f32 = msg_send![&buffer, floatChannelData];
-            if channels.is_null() || (*channels).is_null() {
-                return Err("Voice playback PCM unavailable".into());
-            }
-            for (out, sample) in std::slice::from_raw_parts_mut(*channels, samples.len())
-                .iter_mut()
-                .zip(&samples)
-            {
-                *out = *sample as f32 / 32768.0;
-            }
-            let shared = self.shared.clone();
-            let count = samples.len();
-            let completion = RcBlock::new(move |_kind: isize| {
-                if let Ok(mut state) = shared.lock() {
-                    if state.generation == generation {
-                        state.pending_samples = state.pending_samples.saturating_sub(count);
-                        state.cue_pending_samples =
-                            state.cue_pending_samples.saturating_sub(cue_count);
-                        if state.cue_pending_samples == 0 {
-                            state.cue_has_speech = false;
-                        }
-                        state.sync_wake_ring_flags();
-                    }
-                }
-            });
-            // AVAudioPlayerNodeCompletionDataPlayedBack (2) keeps backpressure
-            // until native output has played, rather than merely consumed data.
-            let _: () = msg_send![&self.player, scheduleBuffer: &*buffer, completionCallbackType: 2isize, completionHandler: &*completion];
-        }
-        Ok(())
+        flush_ios_player(&self.shared, &self.player, &self.format, &self.interrupted)
+    }
+
+    pub fn playback_flusher(&self) -> Option<super::webrtc_tap::PlaybackFlusher> {
+        let guard = self.flusher_guard.clone();
+        Some(Arc::new(move || {
+            let locked = guard
+                .lock()
+                .map_err(|_| "iOS audio flusher lock poisoned".to_owned())?;
+            let Some(inner) = locked.as_ref() else {
+                return Ok(());
+            };
+            flush_ios_player(
+                &inner.shared,
+                &inner.player,
+                &inner.format,
+                &inner.interrupted,
+            )
+        }))
     }
 
     pub fn clear_playback(&mut self) {

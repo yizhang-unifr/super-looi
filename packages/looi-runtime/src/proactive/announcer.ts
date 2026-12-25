@@ -461,18 +461,22 @@ export class ProactiveAnnouncer {
       .filter(Boolean)
       .join("\n");
 
-    try {
-      this.options.delivery.showVisual({
-        title: primary.event.title,
-        body: spokenText,
-        expressionHint: primary.expressionHint,
-        isWarning: isCritical || primary.event.category === "alert",
-      });
-    } catch {
-      // Visual feedback must never block spoken delivery.
+    if (!primary.event.voiceOnly) {
+      try {
+        this.options.delivery.showVisual({
+          title: primary.event.title,
+          body: spokenText,
+          expressionHint: primary.expressionHint,
+          isWarning: isCritical || primary.event.category === "alert",
+        });
+      } catch {
+        // Visual feedback must never block spoken delivery.
+      }
     }
 
     const outcome = await this.options.delivery.speak({
+      voiceOnly: primary.event.voiceOnly,
+      signal: primary.event.signal,
       id: mergedEventIds ? `proactive_batch_${primary.event.id}` : `proactive_${primary.event.id}`,
       spokenText,
       contextNote,

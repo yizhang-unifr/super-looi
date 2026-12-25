@@ -28,6 +28,18 @@ mod doa;
     not(any(target_os = "ios", target_os = "android", test)),
     allow(dead_code)
 )]
+#[path = "audio/echo_gate.rs"]
+mod echo_gate;
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
+#[path = "audio/fastpath/mod.rs"]
+mod fastpath;
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 #[path = "audio/fft.rs"]
 mod fft;
 #[path = "audio/gate.rs"]
@@ -49,6 +61,12 @@ mod mel;
 mod model_download;
 #[path = "audio/pcm.rs"]
 mod pcm;
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
+#[path = "audio/render_align.rs"]
+mod render_align;
 #[path = "audio/sha256.rs"]
 mod sha256;
 #[cfg_attr(
@@ -67,6 +85,9 @@ use android as platform;
 
 #[path = "audio/cues.rs"]
 mod cues;
+#[path = "audio/webrtc_tap.rs"]
+mod webrtc_tap;
+pub(crate) use webrtc_tap::WebRtcAudioTap;
 
 static AUDIO_OWNER: AtomicBool = AtomicBool::new(false);
 type SharedAudio = Arc<Mutex<AudioBuffers>>;
@@ -118,6 +139,8 @@ pub struct VoiceAudio {
     owns_session: bool,
     kws_worker: Option<KwsWorker>,
     gate_worker: Option<GateWorker>,
+    fastpath_worker: Option<FastPathWorker>,
+    fastpath_engine: Arc<fastpath::FastPathEngine>,
     kws_directory: PathBuf,
     node_compat_files_dir: PathBuf,
     wake_generation: u32,
@@ -127,6 +150,8 @@ pub struct VoiceAudio {
     sense_voice: Arc<asr::SenseVoiceRunner>,
     system_tts: platform::SystemTts,
     downloader: model_download::ModelDownloadManager,
+    webrtc_tap: Arc<WebRtcAudioTap>,
+    webrtc_started_audio: bool,
 }
 
 include!("audio/bridge.rs");
@@ -177,12 +202,18 @@ mod platform {
         pub fn route(&self) -> String {
             "unavailable".into()
         }
+        pub fn playback_flusher(&self) -> Option<super::webrtc_tap::PlaybackFlusher> {
+            None
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "audio/bridge_tests.rs"]
 mod bridge_tests;
+#[cfg(test)]
+#[path = "audio/fastpath_tests.rs"]
+mod fastpath_tests;
 #[cfg(test)]
 #[path = "audio/gate_worker_tests.rs"]
 mod gate_worker_tests;

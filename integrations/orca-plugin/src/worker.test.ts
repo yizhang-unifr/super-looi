@@ -264,6 +264,182 @@ test("worker workbench.open creates a browser tab once and reuses it on subseque
   ]);
 });
 
+test("worker workbench.open passes --environment for remote runtime workspaces and disambiguates same-name hosts", async () => {
+  const cliCalls: string[][] = [];
+  let createdUrl = "";
+
+  __setWorkerTestHooks({
+    cliRunner: async (args) => {
+      cliCalls.push([...args]);
+      if (args[0] === "tab" && args[1] === "list") {
+        const tabs = createdUrl
+          ? [{ index: 0, browserPageId: "page-remote-1", title: "Super LOOI 工作台", url: createdUrl, active: false }]
+          : [];
+        return { stdout: JSON.stringify({ ok: true, result: { tabs } }), stderr: "" };
+      }
+      if (args[0] === "tab" && args[1] === "create") {
+        const urlIdx = args.indexOf("--url");
+        const authUrl = urlIdx >= 0 ? args[urlIdx + 1]! : "";
+        createdUrl = new URL(authUrl).origin + "/?tab=embodied";
+        return { stdout: JSON.stringify({ ok: true, result: { browserPageId: "page-remote-1" } }), stderr: "" };
+      }
+      if (args[0] === "tab" && args[1] === "switch") {
+        return { stdout: JSON.stringify({ ok: true, result: { switched: true } }), stderr: "" };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
+    },
+  });
+
+  // Same displayName + branch exists on local first, but exact workspaceId points to the paired remote env.
+  const host = mockHost({
+    settings: { port: 0, bindHost: "127.0.0.1", allowRemoteControl: true, pairingTtlSeconds: 300 },
+    results: {
+      "workspace.readContext": {
+        workspaceId: "folder:remote-folder-9",
+        branch: "",
+        displayName: "super-looi",
+        terminals: [],
+      },
+      "workspace.list": {
+        workspaces: [
+          {
+            id: "folder:local-folder-1",
+            kind: "folder",
+            name: "super-looi",
+            path: "/Users/dev/super-looi",
+            branch: null,
+            hostId: "local",
+          },
+          {
+            id: "folder:remote-folder-9",
+            kind: "folder",
+            name: "super-looi",
+            path: "/srv/super-looi",
+            branch: null,
+            hostId: "runtime:env-prod-42",
+          },
+        ],
+        truncated: false,
+      },
+    },
+  });
+  worker = await mountWorker(main, { host });
+
+  const firstOpen = await worker.request("workbench.open", { tab: "embodied" });
+  assert.equal(firstOpen.opened, true);
+  assert.equal(firstOpen.reused, false);
+  assert.deepEqual(cliCalls[0], [
+    "tab",
+    "list",
+    "--environment",
+    "env-prod-42",
+    "--worktree",
+    "folder:remote-folder-9",
+    "--json",
+  ]);
+  assert.equal(cliCalls[1]?.[0], "tab");
+  assert.equal(cliCalls[1]?.[1], "create");
+  assert.deepEqual(cliCalls[1]?.slice(2, 4), ["--environment", "env-prod-42"]);
+  assert.ok(cliCalls[1]?.includes("folder:remote-folder-9"));
+
+  const secondOpen = await worker.request("workbench.open", { tab: "schedules" });
+  assert.equal(secondOpen.opened, true);
+  assert.equal(secondOpen.reused, true);
+  assert.deepEqual(cliCalls[2], [
+    "tab",
+    "list",
+    "--environment",
+    "env-prod-42",
+    "--worktree",
+    "folder:remote-folder-9",
+    "--json",
+  ]);
+  assert.deepEqual(cliCalls[3], [
+    "tab",
+    "switch",
+    "--environment",
+    "env-prod-42",
+    "--page",
+    "page-remote-1",
+    "--worktree",
+    "folder:remote-folder-9",
+    "--focus",
+    "--json",
+  ]);
+});
+
+test("worker workbench.open prefers local host on name fallback and avoids double folder: prefix in worktree ps fallback", async () => {
+  const cliCalls: string[][] = [];
+  __setWorkerTestHooks({
+    cliRunner: async (args) => {
+      cliCalls.push([...args]);
+      if (args[0] === "worktree" && args[1] === "ps") {
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: { worktrees: [{ worktreeId: "folder:abc-123", isActive: true }] },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "tab" && args[1] === "list") {
+        return { stdout: JSON.stringify({ ok: true, result: { tabs: [] } }), stderr: "" };
+      }
+      if (args[0] === "tab" && args[1] === "create") {
+        return { stdout: JSON.stringify({ ok: true, result: { browserPageId: "page-1" } }), stderr: "" };
+      }
+      return { stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
+    },
+  });
+
+  // 1) No workspaceId: remote appears before local with identical name+branch -> local wins.
+  const host = mockHost({
+    settings: { port: 0, bindHost: "127.0.0.1", allowRemoteControl: true, pairingTtlSeconds: 300 },
+    results: {
+      "workspace.readContext": {
+        branch: "main",
+        displayName: "super-looi",
+        terminals: [],
+      },
+      "workspace.list": {
+        workspaces: [
+          {
+            id: "repo-r::/srv/super-looi",
+            kind: "worktree",
+            name: "super-looi",
+            path: "/srv/super-looi",
+            branch: "main",
+            hostId: "runtime:env-remote",
+          },
+          {
+            id: "repo-l::/Users/dev/super-looi",
+            kind: "worktree",
+            name: "super-looi",
+            path: "/Users/dev/super-looi",
+            branch: "main",
+            hostId: "local",
+          },
+        ],
+        truncated: false,
+      },
+    },
+  });
+  worker = await mountWorker(main, { host });
+
+  await worker.request("workbench.open", {});
+  assert.deepEqual(cliCalls[0], ["tab", "list", "--worktree", "id:repo-l::/Users/dev/super-looi", "--json"]);
+  assert.equal(cliCalls[0]?.includes("--environment"), false);
+
+  // 2) No workspace match -> worktree ps returns folder:abc-123 -> must not emit id:folder:abc-123.
+  cliCalls.length = 0;
+  await host.respond("workspace.readContext", null);
+  await host.respond("workspace.list", { workspaces: [], truncated: false });
+
+  await worker.request("workbench.open", {});
+  assert.deepEqual(cliCalls[0], ["worktree", "ps", "--json"]);
+  assert.deepEqual(cliCalls[1], ["tab", "list", "--worktree", "folder:abc-123", "--json"]);
+});
+
 test("listAdvertisableHosts prioritizes physical LAN over Tailscale and filters fake-IP/link-local", () => {
   const ifaces = {
     lo0: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
@@ -406,4 +582,192 @@ test("worker writes 0600 local discovery file and super-looi-bridge CLI forwards
     process.env.SUPER_LOOI_BRIDGE_INFO_PATH = prevDiscovery;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("worker forwards WebRTC signaling RPCs and mobile.webrtc.ice / mobile.webrtc.state SSE events", async () => {
+  const host = mockHost({
+    settings: { port: 0, bindHost: "127.0.0.1", allowRemoteControl: true, pairingTtlSeconds: 300 },
+  });
+  worker = await mountWorker(main, { host });
+
+  const pairingSnap = await worker.request("bridge.startPairing", {});
+  const payload = decodePairingCode(pairingSnap.pairing!.code);
+  const client = await connectWs(`ws://127.0.0.1:${pairingSnap.listeningPort}`);
+  const pairHello = await sealFrame(
+    payload.initialKeyB64,
+    { phase: "pair", dir: "m2d", seq: 0, contextId: payload.pairToken },
+    JSON.stringify({
+      kind: "pair_hello",
+      protocolVersion: 1,
+      pairToken: payload.pairToken,
+      mobileDeviceId: "mob-rtc-1",
+      mobileDeviceName: "RTC iPhone",
+      platform: "ios",
+      sentAt: Date.now(),
+    }),
+  );
+  client.ws.send(JSON.stringify(pairHello));
+  const ackWire = (await client.nextJson()) as EncryptedWireFrame;
+  const ack = JSON.parse(await openFrame(payload.initialKeyB64, ackWire, "d2m", "pair", payload.pairToken)) as PairAckPayload;
+
+  // Authenticate to workbench web server and verify /api/camera/stream is 404.
+  const wbInfo = await worker.request("workbench.info");
+  const authRes = await fetch(wbInfo.authUrl, { redirect: "manual" });
+  assert.equal(authRes.status, 302);
+  const cookie = (authRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+  assert.equal((await fetch(`${wbInfo.url}/api/camera/stream`, { headers: { Cookie: cookie } })).status, 404);
+
+  // Connect SSE stream to verify mobile.webrtc.ice and mobile.webrtc.state forwarding.
+  const sseAc = new AbortController();
+  const sseRes = await fetch(`${wbInfo.url}/api/events`, {
+    headers: { Cookie: cookie },
+    signal: sseAc.signal,
+  });
+  assert.equal(sseRes.status, 200);
+  const sseReader = sseRes.body!.getReader();
+  const decoder = new TextDecoder();
+  let sseBuffer = "";
+  const firstSse = await sseReader.read();
+  sseBuffer += decoder.decode(firstSse.value, { stream: true });
+
+  let mobileSeq = 0;
+  const receivedRequests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const replyNextMobileReq = async (result: unknown) => {
+    const reqWire = (await client.nextJson()) as EncryptedWireFrame;
+    const reqPlain = await openFrame(ack.deviceKeyB64, reqWire, "d2m", "session", "mob-rtc-1");
+    const req = JSON.parse(reqPlain) as { id: string; method: string; params: Record<string, unknown> };
+    receivedRequests.push({ method: req.method, params: req.params });
+    const respWire = await sealFrame(
+      ack.deviceKeyB64,
+      { phase: "session", dir: "m2d", seq: ++mobileSeq, contextId: "mob-rtc-1" },
+      JSON.stringify({ kind: "response", id: req.id, ok: true, result, sentAt: Date.now() }),
+    );
+    client.ws.send(JSON.stringify(respWire));
+  };
+
+  // 1. mobile.webrtc.offer
+  const offerPromise = worker.request("mobile.webrtc.offer", {
+    sessionId: "wb-sess-1",
+    sdp: "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n",
+    facing: "front",
+    maxDimension: 1280,
+    maxFps: 30,
+    audioReceive: true,
+    audioSend: true,
+  });
+  await replyNextMobileReq({
+    sessionId: "wb-sess-1",
+    sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+    candidates: [],
+    facing: "front",
+    maxDimension: 1280,
+    maxFps: 30,
+    audioReceive: true,
+    audioSend: true,
+    videoCodec: "video/H264",
+    audioCodec: "audio/opus",
+  });
+  const answer = await offerPromise;
+  assert.equal(answer.sessionId, "wb-sess-1");
+  assert.equal(answer.videoCodec, "video/H264");
+
+  // 2. mobile.webrtc.ice
+  const icePromise = worker.request("mobile.webrtc.ice", {
+    sessionId: "wb-sess-1",
+    candidate: "candidate:1 1 UDP 2122252543 192.168.1.5 54321 typ host",
+    sdpMid: "0",
+    sdpMLineIndex: 0,
+  });
+  await replyNextMobileReq({ accepted: true });
+  assert.equal((await icePromise).accepted, true);
+
+  // 3. mobile.webrtc.reconfigure
+  const reconfigPromise = worker.request("mobile.webrtc.reconfigure", {
+    sessionId: "wb-sess-1",
+    facing: "back",
+    maxDimension: 640,
+    maxFps: 60,
+  });
+  await replyNextMobileReq({
+    active: true,
+    sessionId: "wb-sess-1",
+    state: "connected",
+    facing: "back",
+    maxDimension: 640,
+    maxFps: 60,
+    audioReceive: true,
+    audioSend: true,
+    videoCodec: "video/H264",
+    audioCodec: "audio/opus",
+    dataChannelOpen: true,
+    videoFramesSent: 10,
+    audioFramesSent: 10,
+    audioFramesReceived: 0,
+    updatedAtMs: Date.now(),
+  });
+  assert.equal((await reconfigPromise).facing, "back");
+
+  // 4. mobile.webrtc.close
+  const closePromise = worker.request("mobile.webrtc.close", { sessionId: "wb-sess-1", reason: "done" });
+  await replyNextMobileReq({
+    active: false,
+    sessionId: null,
+    state: "closed",
+    facing: "back",
+    maxDimension: 640,
+    maxFps: 60,
+    audioReceive: false,
+    audioSend: false,
+    videoCodec: null,
+    audioCodec: null,
+    dataChannelOpen: false,
+    videoFramesSent: 10,
+    audioFramesSent: 10,
+    audioFramesReceived: 0,
+    updatedAtMs: Date.now(),
+  });
+  assert.equal((await closePromise).state, "closed");
+
+  assert.deepEqual(
+    receivedRequests.map((r) => r.method),
+    ["mobile.webrtc.offer", "mobile.webrtc.ice", "mobile.webrtc.reconfigure", "mobile.webrtc.close"],
+  );
+
+  // 5. Mobile -> Desktop WebRTC events forwarded to Workbench SSE.
+  const iceEventWire = await sealFrame(
+    ack.deviceKeyB64,
+    { phase: "session", dir: "m2d", seq: ++mobileSeq, contextId: "mob-rtc-1" },
+    JSON.stringify({
+      kind: "event",
+      event: "mobile.webrtc.ice",
+      payload: { sessionId: "wb-sess-1", candidate: "candidate:2 1 UDP 1 10.0.0.2 5000 typ host", sdpMid: "0", sdpMLineIndex: 0 },
+      sentAt: Date.now(),
+    }),
+  );
+  client.ws.send(JSON.stringify(iceEventWire));
+
+  const stateEventWire = await sealFrame(
+    ack.deviceKeyB64,
+    { phase: "session", dir: "m2d", seq: ++mobileSeq, contextId: "mob-rtc-1" },
+    JSON.stringify({
+      kind: "event",
+      event: "mobile.webrtc.state",
+      payload: { sessionId: "wb-sess-1", state: "connected", dataChannelOpen: true, updatedAtMs: 999 },
+      sentAt: Date.now(),
+    }),
+  );
+  client.ws.send(JSON.stringify(stateEventWire));
+
+  while (!sseBuffer.includes("event: mobile.webrtc.state")) {
+    const next = await sseReader.read();
+    if (next.done) break;
+    sseBuffer += decoder.decode(next.value, { stream: true });
+  }
+  assert.ok(sseBuffer.includes("event: mobile.webrtc.ice"));
+  assert.ok(sseBuffer.includes("candidate:2 1 UDP 1 10.0.0.2 5000 typ host"));
+  assert.ok(sseBuffer.includes("event: mobile.webrtc.state"));
+  assert.ok(sseBuffer.includes('"dataChannelOpen":true'));
+
+  sseAc.abort();
+  await sseReader.cancel().catch(() => {});
 });

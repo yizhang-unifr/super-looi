@@ -1,14 +1,36 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import { stripTypeScriptTypes } from "node:module";
+import * as nodeModule from "node:module";
 import type { Socket } from "node:net";
 import path from "node:path";
+
+function transpileWorkbenchTs(rawTs: string): string {
+  const bunGlobal = (globalThis as unknown as {
+    Bun?: {
+      Transpiler?: new (opts: { loader: "ts" }) => { transformSync(code: string): string };
+    };
+  }).Bun;
+  if (bunGlobal?.Transpiler) {
+    return new bunGlobal.Transpiler({ loader: "ts" }).transformSync(rawTs);
+  }
+  const stripFn = (
+    nodeModule as unknown as {
+      stripTypeScriptTypes?: (code: string, opts?: { mode?: "strip" | "transform" }) => string;
+    }
+  ).stripTypeScriptTypes;
+  if (typeof stripFn === "function") {
+    return stripFn(rawTs, { mode: "transform" });
+  }
+  throw new Error(
+    "[stage=workbench.asset.transpile code=ERR_TS_TRANSPILER_UNAVAILABLE] Neither Bun.Transpiler nor node:module.stripTypeScriptTypes is available",
+  );
+}
 
 const MAX_RPC_BODY_BYTES = 8 * 1024 * 1024;
 const SSE_KEEPALIVE_MS = 25_000;
 const SESSION_COOKIE_NAME = "superlooi_wb";
-const ALLOWED_TABS = new Set(["overview", "tasks", "schedules", "memory", "workspace"]);
+const ALLOWED_TABS = new Set(["overview", "embodied", "tasks", "schedules", "memory", "workspace"]);
 const SAFE_ASSET_NAME_RE = /^[A-Za-z0-9._-]+$/;
 
 export type WorkbenchRpcHandler = (
@@ -202,7 +224,7 @@ export async function startWorkbenchWebServer(
       jsCode = cached.code;
     } else {
       const rawTs = await fs.readFile(fullPath, "utf8");
-      jsCode = stripTypeScriptTypes(rawTs, { mode: "transform" });
+      jsCode = transpileWorkbenchTs(rawTs);
       tsCache.set(fullPath, { mtimeMs: stat.mtimeMs, code: jsCode });
     }
     res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" });

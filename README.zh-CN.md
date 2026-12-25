@@ -32,12 +32,12 @@ Super-LOOI 是运行在手机上的个人 AI Agent（智能体）。平时，它
 
 ## 快速上手
 
-### 直接下载体验（v0.2.10 Beta）
+### 直接下载体验（v0.2.16 Beta）
 
-如果不想从源码构建，可以直接从 [`v0.2.10` 发布页](https://github.com/GrinZero/super-looi/releases/tag/v0.2.10) 下载预构建安装包：
+如果不想从源码构建，可以直接从 [`v0.2.16` 发布页](https://github.com/GrinZero/super-looi/releases/tag/v0.2.16) 下载预构建安装包：
 
-- **Android（arm64）**：[`Super-LOOI-android-arm64.apk`](https://github.com/GrinZero/super-looi/releases/download/v0.2.10/Super-LOOI-android-arm64.apk) — 适用于 Android arm64 设备，下载后直接侧载安装。
-- **iOS**：[`Super-LOOI-ios-unsigned.ipa`](https://github.com/GrinZero/super-looi/releases/download/v0.2.10/Super-LOOI-ios-unsigned.ipa) — 未签名 Beta 包，需通过 AltStore / SideStore / Sideloadly / Xcode 签名后侧载安装。
+- **Android（arm64）**：[`Super-LOOI-android-arm64.apk`](https://github.com/GrinZero/super-looi/releases/download/v0.2.16/Super-LOOI-android-arm64.apk) — 适用于 Android arm64 设备，下载后直接侧载安装。
+- **iOS**：[`Super-LOOI-ios-unsigned.ipa`](https://github.com/GrinZero/super-looi/releases/download/v0.2.16/Super-LOOI-ios-unsigned.ipa) — 未签名 Beta 包，需通过 AltStore / SideStore / Sideloadly / Xcode 签名后侧载安装。
 
 **无需 LOOI 底座**，任意备用手机即可独立运行，且内置离线智能家居演示；可选插件可在应用内直接从 [`plugins-catalog`](https://github.com/GrinZero/super-looi/releases/tag/plugins-catalog) 安装。安装后可直接跳至[第 3 步](#3-连接账号开始使用)连接账号。
 
@@ -69,10 +69,10 @@ pnpm build
 
 平台工具链与签名配置写在根目录 `.env`。模型账号与实时语音凭证在应用内连接。
 
-**Android 真机**：用 `adb devices` 查看设备序列号，再启动开发宿主：
+**Android 真机**用 `adb devices` 查看设备序列号，再启动 Super LOOI Dev（`com.superlooi.app.dev`）。开发版通过 `adb reverse` 连接本机开发服务和插件源，可与正式版（`com.superlooi.app`）共存。独立安装包和测试宿主见 [NSH 应用说明](apps/nsh/README.md#真机运行与打包)。
 
 ```sh
-pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts run --target android --device "<ADB_SERIAL>"
+pnpm dev:android --device "<ADB_SERIAL>"
 ```
 
 **iPhone 真机**：先在 `.env` 配置签名：
@@ -126,6 +126,7 @@ pnpm ios --device "<IPHONE_UDID>"
 | 运行代码 | 「用 Python 统计这份 CSV 每列的缺失值，把结果写成报告。」 |
 | 控制灯光 | 「找到书房台灯，打开并把亮度调到一半。」 |
 | 控制底座 | 「把头抬高一点，再把补光灯调到一半。」 |
+| 具身共享（Orca / 本地 CLI） | 在手机「Orca 桌面联动」开启远程具身托管模式后，桌面端 Orca 工作台可通过局域网 WebRTC 直连高帧率 H.264 视频、双向 Opus 音频与 DataChannel 遥控，Codex 等本地 Agent 也可通过 [`super-looi-bridge`](integrations/orca-plugin/SKILL.md) CLI 按需抓拍并控制 LOOI 底座。 |
 | 语音委派任务 | 「帮我整理工作区里的文件。」之后继续问「刚才的任务做完了吗？」 |
 
 ### 模型接入
@@ -231,7 +232,7 @@ pnpm build
 
 提交标题使用 `type(scope): English summary`，例如 `fix(camera): restore live audio`。标题最多 100 个可打印 ASCII 字符，摘要至少包含一个英文字母。范围使用小写字母、数字和连字符，可在右括号后加 `!` 标记破坏性变更。类型支持 `feat`、`fix`、`docs`、`style`、`refactor`、`perf`、`test`、`build`、`ci`、`chore`、`revert` 和 `design`。标题与正文之间留一行空行，正文可以使用中文。钩子放行常用的 Git 合并、回退和自动压缩提交标题。
 
-平台探针、打包和更多定向验证命令见 [NSH 应用说明](apps/nsh/README.md)。新增原生能力通过 [`native/plugins.json`](apps/nsh/native/plugins.json) 注册的构建插件接入。
+平台探针、打包和更多定向验证命令见 [NSH 应用说明](apps/nsh/README.md)。原生能力通过 [`apps/nsh/nsh.json`](apps/nsh/nsh.json) 与 [`apps/nsh/Cargo.toml`](apps/nsh/Cargo.toml) 中的 `[package.metadata.nsh]` 声明接入。
 
 ### 文档导航
 

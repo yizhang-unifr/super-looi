@@ -5,6 +5,7 @@ import type { YahooStreamController } from "../../yahoo-stream.js";
 import type { VoiceTaskBridge } from "../types.js";
 import type { VoiceExpressionHandler, VoiceExpressionResolver } from "./expression.js";
 import type { VoiceHome, VoiceHomeReferences } from "./home.js";
+import type { IntelligentUiVoiceBinding } from "./intelligent-ui.js";
 import type { VoiceSchedule } from "./schedule.js";
 
 export type VoiceToolSchema = {
@@ -36,6 +37,7 @@ export interface VoiceToolHost {
   schedule?: VoiceSchedule;
   openUrl?: (url: string) => Promise<OpenUrlResult>;
   yahooStream?: YahooStreamController;
+  intelligentUi?: IntelligentUiVoiceBinding;
   setExpression?: VoiceExpressionHandler;
   expressionResolver?: VoiceExpressionResolver;
   controlBody?(
@@ -52,5 +54,9 @@ export interface VoiceToolHost {
     toolName: string;
     arguments: Record<string, unknown>;
   }): Promise<(Exclude<ToolCallBailResult, undefined> & { readonly pluginId?: string }) | undefined>;
+  isToolCallBlocked?(
+    toolName: string,
+    callId: string,
+  ): { readonly code: string; readonly reason: string } | undefined;
 }
 export type VoiceToolContext = VoiceToolHost;

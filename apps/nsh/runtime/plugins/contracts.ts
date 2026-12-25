@@ -60,9 +60,18 @@ import {
   PLUGIN_CATEGORIES,
   PLUGIN_PERMISSIONS,
   type AiTurnDraft,
+  type BodyAttentionCueKind,
   type CliReceipt,
   type DetectedCameraFace,
   type FaceStagePosture,
+  type FastPathActionKind,
+  type FastPathControlOption,
+  type FastPathControlSpec,
+  type FastPathDomainPack,
+  type FastPathEntitySpec,
+  type FastPathExecutionMatch,
+  type FastPathExecutionResult,
+  type FastPathIntentRule,
   type LanHttpRequest,
   type LanHttpResponse,
   type LanRoomSession,
@@ -84,6 +93,7 @@ import {
   type PluginServiceId,
   type PluginSnapshot,
   type PluginStagePresentation,
+  type PluginTurnContextBlock,
   type PluginVoiceTool,
   type PluginWebSocketConnection,
   type RemoteManagementOrigin,
@@ -105,9 +115,18 @@ export {
   PLUGIN_CATEGORIES,
   PLUGIN_PERMISSIONS,
   type AiTurnDraft,
+  type BodyAttentionCueKind,
   type CliReceipt,
   type DetectedCameraFace,
   type FaceStagePosture,
+  type FastPathActionKind,
+  type FastPathControlOption,
+  type FastPathControlSpec,
+  type FastPathDomainPack,
+  type FastPathEntitySpec,
+  type FastPathExecutionMatch,
+  type FastPathExecutionResult,
+  type FastPathIntentRule,
   type LanHttpRequest,
   type LanHttpResponse,
   type LanRoomSession,
@@ -129,6 +148,7 @@ export {
   type PluginServiceId,
   type PluginSnapshot,
   type PluginStagePresentation,
+  type PluginTurnContextBlock,
   type PluginVoiceTool,
   type PluginWebSocketConnection,
   type RemoteManagementOrigin,
@@ -276,6 +296,14 @@ export interface BodyServoLease {
   release(): Promise<void>;
 }
 
+export interface PluginBodyAttentionCapability {
+  isAvailable(): boolean;
+  performCue(kind: BodyAttentionCueKind): Promise<{
+    readonly performed: boolean;
+    readonly reason?: string;
+  }>;
+}
+
 export interface PluginBodyCapability {
   status(): BodyStatusSnapshot;
   subscribeStatus(listener: (status: BodyStatusSnapshot) => void, scope?: EffectScope): Dispose;
@@ -362,6 +390,29 @@ export interface PluginVisionCapability {
   cameraHfovDeg?(facing: "front" | "back"): number | null;
 }
 
+export interface PluginEmbodiedWebRtcCapability {
+  isAvailable(): boolean;
+  status(): import("@super-looi/orca-bridge-protocol").MobileWebRtcState;
+  acceptOffer(
+    params: import("@super-looi/orca-bridge-protocol").MobileWebRtcOfferParams,
+  ): Promise<import("@super-looi/orca-bridge-protocol").MobileWebRtcAnswerResult>;
+  addIceCandidate(
+    params: import("@super-looi/orca-bridge-protocol").MobileWebRtcIceParams,
+  ): Promise<{ readonly accepted: boolean }>;
+  reconfigure(
+    params: import("@super-looi/orca-bridge-protocol").MobileWebRtcReconfigureParams,
+  ): Promise<import("@super-looi/orca-bridge-protocol").MobileWebRtcState>;
+  close(params?: {
+    readonly sessionId?: string;
+    readonly reason?: string;
+  }): Promise<import("@super-looi/orca-bridge-protocol").MobileWebRtcState>;
+  sendTelemetry(sessionId: string, payloadJson: string): boolean;
+  nextEvent(
+    sessionId: string,
+    timeoutMs?: number,
+  ): Promise<import("../embodied-webrtc.js").NativeEmbodiedWebRtcEvent | null>;
+}
+
 export type DeviceMotionSample = NativeDeviceMotionSample;
 
 export interface PluginMotionCapability {
@@ -443,6 +494,7 @@ export interface PluginSystemCalendarCapability {
   createEvent(input: SystemCalendarEventInput): Promise<SystemCalendarEvent>;
   updateEvent(eventId: string, patch: SystemCalendarEventPatch): Promise<SystemCalendarEvent>;
   deleteEvent(eventId: string, calendarId?: string): Promise<void>;
+  onStoreChanged?(listener: () => void, scope?: EffectScope): Dispose;
 }
 
 export interface PluginSpeakOptions {
@@ -458,6 +510,9 @@ export interface PluginSpeakOptions {
 }
 
 export interface PluginProactiveProposal {
+  /** The plugin owns the visual surface, including a user's voice-only preference. */
+  readonly voiceOnly?: boolean;
+  readonly signal?: AbortSignal;
   readonly id: string;
   readonly category:
     | "reminder"
@@ -503,6 +558,11 @@ export interface PluginProactiveOutcome {
 
 export type PluginContextSlice = Dispose & {
   updateSummary(summary: string): void;
+};
+
+export type FastPathDomainPackHandle = Dispose & {
+  invalidateEntities(): void;
+  updateEntities(entities: readonly FastPathEntitySpec[]): void;
 };
 
 export type { DecisionAnswer, DecisionQuestion, DecisionRequest, DecisionResult } from "../decision.js";
@@ -554,6 +614,7 @@ export interface PluginAiCapability {
     },
     scope?: EffectScope,
   ): Dispose;
+  useFastPathDomainPack?(pack: FastPathDomainPack, scope?: EffectScope): FastPathDomainPackHandle;
   speak(options: PluginSpeakOptions): Promise<{ readonly completed: boolean; readonly interruptedReason?: string }>;
   proposeAnnouncement?(proposal: PluginProactiveProposal): Promise<PluginProactiveOutcome>;
   prepareBroadcast?(options?: { readonly holdAliveMs?: number }): Promise<boolean | void>;
@@ -592,7 +653,9 @@ export interface PluginContext<TState = Record<string, unknown>> {
 
   readonly face?: PluginFaceCapability;
   readonly body?: PluginBodyCapability;
+  readonly bodyAttention?: PluginBodyAttentionCapability;
   readonly vision?: PluginVisionCapability;
+  readonly webrtc?: PluginEmbodiedWebRtcCapability;
   readonly motion?: PluginMotionCapability;
   readonly calendar?: PluginSystemCalendarCapability;
   readonly mediaWebPlayer?: PluginMediaWebPlayerCapability;

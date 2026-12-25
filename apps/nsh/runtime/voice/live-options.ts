@@ -2,6 +2,7 @@ import { type ConversationLanguage } from "@super-looi/runtime/agent/language";
 import { type LangfuseTracer, type TraceContext, type VoiceConversationMessage } from "@super-looi/runtime/telemetry";
 import type { RealtimeProtocolAdapter } from "./protocol.js";
 import type { VoiceToolHost } from "./tools/types.js";
+import type { IntelligentUiVoiceToolPort } from "./tools/intelligent-ui.js";
 import { describeVoiceFailure } from "./failure.js";
 import type { AiTurnDraft, PluginVoiceTool, ToolCallBailResult, UserTurnBailResult } from "../plugins/contracts.js";
 import type { VoiceAudioPort, VoiceSocket, VoiceState, VoiceTaskBridge } from "./types.js";
@@ -62,6 +63,9 @@ export interface LiveVoiceSessionOptions {
   schedule?: VoiceToolHost["schedule"];
   openUrl?: VoiceToolHost["openUrl"];
   yahooStream?: VoiceToolHost["yahooStream"];
+  intelligentUi?: IntelligentUiVoiceToolPort;
+  conversationId?: string;
+  connectionId?: string;
   isQuietHoursNow?: () => boolean;
   onConversationActivity?: () => void;
   controlBody?: (

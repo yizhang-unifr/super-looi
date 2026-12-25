@@ -1,9 +1,16 @@
 import { Scroll, signal, Text, View, windowSize } from "nsh";
 import { t } from "../../../i18n";
-import { ActionButton, DeckDisclosure, SwitchRow, TextField } from "../../../ui/Controls";
+import { ActionButton, CheckboxChip, DeckDisclosure, SelectField, SwitchRow, TextField } from "../../../ui/Controls";
 import { PluginVectorIcon } from "../../../ui/plugins/PluginVectorIcon";
 import type { PluginViewContext } from "../../../ui/plugins/ui-contracts";
-import type { OrcaBridgePluginCommand, OrcaBridgePluginState } from "../contracts";
+import {
+  DEFAULT_NOTIFICATIONS,
+  TASK_LABELS,
+  type NotificationMode,
+  type NotificationSettings,
+  type OrcaBridgePluginCommand,
+  type OrcaBridgePluginState,
+} from "../contracts";
 
 export function OrcaBridgeSettingsView(props: {
   ctx: PluginViewContext<OrcaBridgePluginState, OrcaBridgePluginCommand>;
@@ -17,6 +24,10 @@ export function OrcaBridgeSettingsView(props: {
   const enabled = () => props.ctx.enabled();
   const state = () => props.ctx.state();
   const connState = () => state()?.connectionState ?? "unpaired";
+  const notifications = () => state()?.notifications ?? DEFAULT_NOTIFICATIONS;
+  const updateNotifications = (patch: Partial<NotificationSettings>) => {
+    void props.ctx.sendCommand({ type: "set_notifications", patch });
+  };
 
   const statusDotClass = () => {
     if (!enabled()) return "w-2 h-2 rounded-full bg-subtle-text";
@@ -104,6 +115,37 @@ export function OrcaBridgeSettingsView(props: {
   };
 
   const snap = () => state()?.lastHostSnapshot;
+  const embodiedActive = () => Boolean(state()?.embodiedModeActive);
+  const embodiedStreaming = () => Boolean(state()?.embodiedStreaming);
+  const embodiedServoActive = () => Boolean(state()?.embodiedServoActive);
+
+  const embodiedStatusSummary = () => {
+    if (!embodiedActive()) return t("orcaBridgeEmbodiedIdle");
+    const perm = state()?.embodiedCameraPermission;
+    const parts: string[] = [];
+    if (embodiedStreaming()) {
+      const s = state();
+      const flags = [
+        s?.embodiedFacing ?? "front",
+        s?.embodiedWebRtcState === "connected" ? "WebRTC" : "WebRTC…",
+        ...(s?.embodiedAudioReceive || s?.embodiedAudioSend ? ["Audio"] : []),
+        ...(s?.embodiedDataChannelOpen ? ["DC"] : []),
+      ];
+      parts.push(`${t("orcaBridgeEmbodiedStreaming")} (${flags.join(" · ")})`);
+    }
+    if (embodiedServoActive()) {
+      parts.push(t("orcaBridgeEmbodiedServoActive"));
+    }
+    if (perm === "denied") {
+      parts.push(t("orcaBridgeEmbodiedPermissionDenied"));
+    } else if (perm === "unavailable") {
+      parts.push(t("orcaBridgeEmbodiedPermissionUnavailable"));
+    } else if (perm === "undetermined") {
+      parts.push(t("orcaBridgeEmbodiedPermissionPending"));
+    }
+    if (parts.length === 0) return t("orcaBridgeEmbodiedReady");
+    return parts.join(" · ");
+  };
 
   return (
     <View class={wide() ? "flex-1 min-h-0 flex-row gap-3.5" : "flex-1 min-h-0 gap-3"}>
@@ -226,6 +268,93 @@ export function OrcaBridgeSettingsView(props: {
 
       <View class="flex-1 min-w-0 min-h-0 rounded-2xl border border-border bg-card overflow-hidden">
         <Scroll class="flex-1 min-h-0" contentClass="p-3.5 gap-3">
+          <Text class="text-foreground text-sm font-bold" role="header">
+            {t("orcaBridgeEmbodiedSection")}
+          </Text>
+
+          <View class="rounded-xl bg-background p-3 gap-2">
+            <SwitchRow
+              variant="flat"
+              showDivider={false}
+              testID="orca-bridge-embodied-mode-switch"
+              label={t("orcaBridgeEmbodiedSwitch")}
+              checked={embodiedActive()}
+              disabled={busy() || !enabled()}
+              onChange={(checked) => {
+                void props.ctx.sendCommand({ type: "set_embodied_mode", active: checked });
+              }}
+            />
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row items-center gap-1.5 flex-1 min-w-0">
+                <View
+                  class={
+                    embodiedActive()
+                      ? embodiedStreaming() || embodiedServoActive()
+                        ? "w-2 h-2 rounded-full bg-verified shrink-0"
+                        : "w-2 h-2 rounded-full bg-warning shrink-0"
+                      : "w-2 h-2 rounded-full bg-subtle-text shrink-0"
+                  }
+                />
+                <Text
+                  testID="orca-bridge-embodied-status"
+                  class="text-muted-foreground text-xs"
+                  style={{ numberOfLines: 2 }}
+                >
+                  {embodiedStatusSummary()}
+                </Text>
+              </View>
+              <If when={embodiedActive() || embodiedStreaming() || embodiedServoActive()}>
+                <ActionButton
+                  testID="orca-bridge-embodied-stop-btn"
+                  compact
+                  kind="danger"
+                  label={t("orcaBridgeEmbodiedStopButton")}
+                  disabled={busy() || !enabled()}
+                  onPress={() => {
+                    void props.ctx.sendCommand({ type: "embodied_emergency_stop" }).then((res) => {
+                      if (res && !props.ctx.uiError()) {
+                        props.ctx.notify(t("orcaBridgeEmbodiedStoppedToast"));
+                      }
+                    });
+                  }}
+                />
+              </If>
+            </View>
+          </View>
+
+          <Text class="text-foreground text-sm font-bold" role="header">
+            {t("orcaTaskNotifications")}
+          </Text>
+          <View class="rounded-xl bg-background p-3 gap-2">
+            <SelectField<NotificationMode>
+              testID="orca-notification-mode"
+              compact
+              label={t("orcaNotificationMode")}
+              value={notifications().mode}
+              disabled={busy() || !enabled()}
+              items={[
+                { value: "both", title: t("orcaNotifyBoth") },
+                { value: "screen", title: t("orcaNotifyScreen") },
+                { value: "voice", title: t("orcaNotifyVoice") },
+                { value: "off", title: t("orcaNotifyOff") },
+              ]}
+              onChange={(mode) => updateNotifications({ mode })}
+            />
+            <View class="flex-row flex-wrap gap-2">
+              <Each of={["completed", "failed", "needs_input"] as const} key={(status) => status}>
+                {(status) => (
+                  <CheckboxChip
+                    testID={`orca-notify-${status()}`}
+                    label={t(TASK_LABELS[status()])}
+                    checked={notifications()[status()]}
+                    disabled={busy() || !enabled() || notifications().mode === "off"}
+                    onChange={(checked) => updateNotifications({ [status()]: checked })}
+                  />
+                )}
+              </Each>
+            </View>
+          </View>
+
           <Text class="text-foreground text-sm font-bold" role="header">
             {t("orcaBridgeSecuritySection")}
           </Text>

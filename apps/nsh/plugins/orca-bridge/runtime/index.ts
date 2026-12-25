@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   extractBridgeError,
+  isMacTaskNotification,
+  isMobileEmbodiedMethod,
   type MacControlMethod,
   type MacHostSnapshot,
 } from "@super-looi/orca-bridge-protocol";
@@ -10,21 +12,48 @@ import type {
   PluginRuntime,
   PluginStorage,
 } from "../../../runtime/plugins/contracts.js";
-import type {
-  OrcaBridgeAuditEntry,
-  OrcaBridgePluginCommand,
-  OrcaBridgePluginState,
+import {
+  DEFAULT_NOTIFICATIONS,
+  type NotificationSettings,
+  type OrcaBridgeAuditEntry,
+  type OrcaBridgePluginCommand,
+  type OrcaBridgePluginState,
 } from "../contracts.js";
 import { orcaBridgeManifest } from "../manifest.js";
 import { OrcaBridgeConnection, type PairedMacTarget } from "./connection.js";
+import { EmbodiedBridgeController } from "./embodied-controller.js";
 import { routeManagementRequest } from "./management-router.js";
+import { TaskNotifier } from "./task-notifier.js";
 import { createOrcaTaskTools, createOrcaToolCallGuard } from "./tools.js";
 
 const STORAGE_TARGET = "paired_mac_target";
 const STORAGE_DEVICE_ID = "mobile_device_id";
 const STORAGE_TRUST_L2 = "trust_paired_mac_l2";
+const STORAGE_EMBODIED_GRANT = "embodied_mode_grant";
 const STORAGE_AUDIT = "recent_audit_logs";
+const STORAGE_NOTIFICATIONS = "task_notifications";
 const MAX_AUDIT = 30;
+
+interface PersistedEmbodiedGrant {
+  readonly macId: string;
+  readonly enabled: boolean;
+}
+
+function readPersistedEmbodiedGrant(storage: PluginStorage, currentMacId: string | undefined): boolean {
+  if (!currentMacId) return false;
+  const raw = storage.get<unknown>(STORAGE_EMBODIED_GRANT);
+  if (!raw || typeof raw !== "object") return false;
+  const record = raw as Partial<PersistedEmbodiedGrant>;
+  return record.enabled === true && record.macId === currentMacId;
+}
+
+function savePersistedEmbodiedGrant(storage: PluginStorage, macId: string): void {
+  storage.set(STORAGE_EMBODIED_GRANT, { macId, enabled: true } satisfies PersistedEmbodiedGrant);
+}
+
+function clearPersistedEmbodiedGrant(storage: PluginStorage): void {
+  storage.delete(STORAGE_EMBODIED_GRANT);
+}
 
 function readInitialState(storage: PluginStorage): OrcaBridgePluginState {
   let mobileDeviceId = storage.get<string>(STORAGE_DEVICE_ID);
@@ -34,8 +63,10 @@ function readInitialState(storage: PluginStorage): OrcaBridgePluginState {
   }
   const target = storage.get<PairedMacTarget>(STORAGE_TARGET);
   const trustPairedMacL2 = storage.get<boolean>(STORAGE_TRUST_L2) === true;
+  const embodiedModeActive = readPersistedEmbodiedGrant(storage, target?.macId);
   const auditLogs = storage.get<OrcaBridgeAuditEntry[]>(STORAGE_AUDIT);
   return {
+    notifications: { ...DEFAULT_NOTIFICATIONS, ...storage.get<NotificationSettings>(STORAGE_NOTIFICATIONS) },
     connectionState: target ? "disconnected" : "unpaired",
     paired: Boolean(target),
     ...(target
@@ -49,6 +80,15 @@ function readInitialState(storage: PluginStorage): OrcaBridgePluginState {
     mobileDeviceId,
     rttMs: null,
     trustPairedMacL2,
+    embodiedModeActive,
+    embodiedCameraPermission: "undetermined",
+    embodiedStreaming: false,
+    embodiedWebRtcState: "idle",
+    embodiedFacing: "front",
+    embodiedAudioReceive: true,
+    embodiedAudioSend: true,
+    embodiedDataChannelOpen: false,
+    embodiedServoActive: false,
     auditLogs: Array.isArray(auditLogs) ? auditLogs.slice(0, MAX_AUDIT) : [],
   };
 }
@@ -85,10 +125,68 @@ export default orcaBridgeDefinition;
 
 export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, OrcaBridgePluginState> {
   private readonly conn: OrcaBridgeConnection;
+  private readonly embodied: EmbodiedBridgeController;
+  private readonly notifier: TaskNotifier;
   private contextSlice?: ReturnType<NonNullable<PluginContext["ai"]>["useContextSlice"]>;
+  private grantGen = 0;
 
   constructor(private readonly ctx: PluginContext<OrcaBridgePluginState>) {
     const initial = ctx.getState();
+    this.notifier = new TaskNotifier(ctx);
+    this.embodied = new EmbodiedBridgeController({
+      scope: ctx.scope,
+      vision: ctx.vision,
+      webrtc: ctx.webrtc,
+      body: ctx.body,
+      motion: ctx.motion,
+      onWebRtcIceEvent: async (event) => {
+        await this.conn.pushEvent(
+          "mobile.webrtc.ice",
+          event as unknown as Record<string, unknown>,
+        );
+      },
+      onWebRtcStateEvent: async (event) => {
+        await this.conn.pushEvent(
+          "mobile.webrtc.state",
+          event as unknown as Record<string, unknown>,
+        );
+      },
+      onStateChanged: (ui, event) => {
+        ctx.setState((prev) => ({
+          ...prev,
+          embodiedModeActive: ui.modeActive,
+          embodiedCameraPermission: ui.cameraPermission,
+          embodiedStreaming: ui.streaming,
+          embodiedWebRtcState: ui.webrtcState,
+          embodiedFacing: ui.facing,
+          embodiedAudioReceive: ui.audioReceive,
+          embodiedAudioSend: ui.audioSend,
+          embodiedDataChannelOpen: ui.dataChannelOpen,
+          embodiedServoActive: ui.servoActive,
+          embodiedLastAction: ui.lastAction,
+        }));
+        void this.conn.pushEvent(
+          "mobile.embodied.changed",
+          event as unknown as Record<string, unknown>,
+        );
+      },
+    });
+    const persistedEmbodied = readPersistedEmbodiedGrant(ctx.storage, initial.macId);
+    if (persistedEmbodied) {
+      this.embodied.restorePersistedMode(true);
+    }
+    const restoredUi = this.embodied.getUiSnapshot();
+    if (
+      restoredUi.modeActive !== initial.embodiedModeActive ||
+      restoredUi.cameraPermission !== initial.embodiedCameraPermission
+    ) {
+      ctx.setState((prev) => ({
+        ...prev,
+        embodiedModeActive: restoredUi.modeActive,
+        embodiedCameraPermission: restoredUi.cameraPermission,
+        ...(restoredUi.lastAction ? { embodiedLastAction: restoredUi.lastAction } : {}),
+      }));
+    }
     this.conn = new OrcaBridgeConnection({
       scope: ctx.scope,
       mobileDeviceId: initial.mobileDeviceId,
@@ -102,12 +200,38 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
       secrets: ctx.secrets,
       loadTarget: () => ctx.storage.get<PairedMacTarget>(STORAGE_TARGET),
       saveTarget: (target) => {
-        if (target) ctx.storage.set(STORAGE_TARGET, target);
-        else ctx.storage.delete(STORAGE_TARGET);
+        const prevTarget = ctx.storage.get<PairedMacTarget>(STORAGE_TARGET);
+        if (target) {
+          ctx.storage.set(STORAGE_TARGET, target);
+          if (!prevTarget || prevTarget.macId !== target.macId) {
+            this.grantGen += 1;
+            clearPersistedEmbodiedGrant(ctx.storage);
+            void this.embodied.setModeActive(false);
+          }
+        } else {
+          ctx.storage.delete(STORAGE_TARGET);
+          this.grantGen += 1;
+          clearPersistedEmbodiedGrant(ctx.storage);
+          void this.embodied.setModeActive(false);
+        }
       },
       onStateChange: (nextState, meta) => {
+        if (nextState !== "connected") this.notifier.clear();
         const prev = ctx.getState();
+        const wasConnected = prev.connectionState === "connected";
         const target = ctx.storage.get<PairedMacTarget>(STORAGE_TARGET);
+        let embodiedUi = this.embodied.getUiSnapshot();
+        const isUnpaired =
+          (nextState === "unpaired" && meta?.disconnectReason === "unpaired") ||
+          (nextState === "error" && meta?.error?.code === "ERR_DEVICE_NOT_PAIRED");
+        if (isUnpaired) {
+          this.grantGen += 1;
+          clearPersistedEmbodiedGrant(ctx.storage);
+          void this.embodied.setModeActive(false);
+          embodiedUi = this.embodied.getUiSnapshot();
+        } else if (nextState === "connected" && !wasConnected) {
+          embodiedUi = this.embodied.refreshCameraPermission();
+        }
         const updated: OrcaBridgePluginState = {
           ...prev,
           connectionState: nextState,
@@ -118,6 +242,8 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
           macName: target?.macName,
           rttMs: meta?.rttMs !== undefined ? meta.rttMs : nextState === "connected" ? prev.rttMs : null,
           disconnectReason: meta?.disconnectReason,
+          embodiedModeActive: embodiedUi.modeActive,
+          embodiedCameraPermission: embodiedUi.cameraPermission,
         };
         ctx.setState(updated);
         if (meta?.error) {
@@ -126,9 +252,16 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
           ctx.setLastError(undefined);
         }
         this.contextSlice?.updateSummary(buildContextSummary(updated));
+        if (nextState === "connected" && !wasConnected) {
+          this.embodied.notifyCurrentState("bridge_connected");
+        } else if (nextState !== "connected") {
+          void this.embodied.onConnectionLost(meta?.disconnectReason ?? nextState);
+        }
       },
       onMacEvent: (event, payload) => {
-        if (event === "mac.host.snapshot") {
+        if (event === "mac.task.notification" && isMacTaskNotification(payload)) {
+          this.notifier.receive(payload);
+        } else if (event === "mac.host.snapshot") {
           ctx.setState((prev) => {
             const next = { ...prev, lastHostSnapshot: payload as unknown as MacHostSnapshot };
             this.contextSlice?.updateSummary(buildContextSummary(next));
@@ -153,13 +286,15 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
       onInboundRequest: async (method, params, sessionId) => {
         const actorId = ctx.getState().macId ?? "paired_mac";
         try {
-          const result = await routeManagementRequest({
-            management: ctx.management,
-            method,
-            rawParams: params,
-            actorId,
-            sessionId,
-          });
+          const result = isMobileEmbodiedMethod(method)
+            ? await this.embodied.handleRequest(method, params)
+            : await routeManagementRequest({
+                management: ctx.management,
+                method,
+                rawParams: params,
+                actorId,
+                sessionId,
+              });
           this.appendAudit({
             id: randomUUID(),
             direction: "mac_to_mobile",
@@ -252,6 +387,8 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
     );
 
     this.ctx.onAppForegroundChange((active) => {
+      this.notifier.setForeground(active);
+      void this.embodied.onForegroundChange(active);
       void this.conn.onForegroundChange(active);
     }, this.ctx.scope);
 
@@ -259,11 +396,20 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
   }
 
   async stop(): Promise<void> {
+    this.notifier.setForeground(false);
+    await this.embodied.onConnectionLost("plugin_stopped");
     await this.conn.disconnect();
   }
 
   async handleCommand(command: OrcaBridgePluginCommand): Promise<OrcaBridgePluginState> {
     switch (command.type) {
+      case "set_notifications": {
+        const notifications = { ...this.ctx.getState().notifications, ...command.patch };
+        this.ctx.storage.set(STORAGE_NOTIFICATIONS, notifications);
+        this.ctx.setState((prev) => ({ ...prev, notifications }));
+        this.notifier.settingsChanged();
+        return this.ctx.getState();
+      }
       case "pair_with_code":
         await this.conn.pairWithCode(command.code);
         return this.ctx.getState();
@@ -274,14 +420,43 @@ export class OrcaBridgePlugin implements PluginRuntime<OrcaBridgePluginCommand, 
         await this.conn.reconnect();
         return this.ctx.getState();
       case "disconnect":
+        await this.embodied.onConnectionLost("user_disconnect");
         await this.conn.disconnect();
         return this.ctx.getState();
       case "unpair":
+        this.grantGen += 1;
+        clearPersistedEmbodiedGrant(this.ctx.storage);
+        await this.embodied.setModeActive(false);
         await this.conn.unpair();
         return this.ctx.getState();
       case "set_trust_l2":
         this.ctx.storage.set(STORAGE_TRUST_L2, command.trust);
         this.ctx.setState((prev) => ({ ...prev, trustPairedMacL2: command.trust }));
+        return this.ctx.getState();
+      case "set_embodied_mode":
+        if (command.active) {
+          const targetBefore = this.ctx.storage.get<PairedMacTarget>(STORAGE_TARGET);
+          const enableGen = ++this.grantGen;
+          const ui = await this.embodied.setModeActive(true);
+          const targetAfter = this.ctx.storage.get<PairedMacTarget>(STORAGE_TARGET);
+          if (
+            enableGen === this.grantGen &&
+            ui.modeActive &&
+            targetBefore?.macId &&
+            targetAfter?.macId === targetBefore.macId
+          ) {
+            savePersistedEmbodiedGrant(this.ctx.storage, targetAfter.macId);
+          }
+          return this.ctx.getState();
+        }
+        this.grantGen += 1;
+        clearPersistedEmbodiedGrant(this.ctx.storage);
+        await this.embodied.setModeActive(false);
+        return this.ctx.getState();
+      case "embodied_emergency_stop":
+        this.grantGen += 1;
+        clearPersistedEmbodiedGrant(this.ctx.storage);
+        await this.embodied.emergencyStop("user_emergency_stop");
         return this.ctx.getState();
     }
   }

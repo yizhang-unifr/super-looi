@@ -268,7 +268,7 @@ export class MobileRuntime {
               : {}),
           }),
         postOsNotification: async (input) => {
-          await this.schedule.postNativeNotification({
+          return await this.schedule.postNativeNotification({
             id: input.id,
             ruleId: input.ruleId ?? "proactive",
             ...(input.runId ? { runId: input.runId } : {}),
@@ -528,6 +528,14 @@ export class MobileRuntime {
     if (this.closed) throw new Error("@looi:runtimeRuntimeClosed");
   }
 
+  /**
+   * Narrow panel-action guard reusing the private `assertUiAction` freshness & session check
+   * without loosening existing UI action authorization.
+   */
+  assertIntelligentUiAction(action: UserActionRef): void {
+    this.assertUiAction(action);
+  }
+
   private assertUiAction(action: UserActionRef): void {
     this.assertOpen();
     assertFreshUiAction(action);
@@ -691,6 +699,16 @@ export class MobileRuntime {
       traceName: "voice.memory.sidecar",
     });
     return res.text;
+  }
+
+  async emergencyStop(
+    reason: "user_stop" | "undocked" | "lease_expired" = "user_stop",
+  ): Promise<void> {
+    if (this.closed) return;
+    await Promise.all([
+      this.wakeOrientation.preempt("voice_stop").catch(() => {}),
+      this.body.stop(reason).catch(() => {}),
+    ]);
   }
 
   async cancelForeground(taskId?: string, reason?: string): Promise<AgentStopResult> {

@@ -27,6 +27,7 @@ import { decisionProviders } from "./runtime/decision-catalog";
 import { redactSecret } from "./runtime/openai-setup";
 import type { PluginViewContext } from "./ui/plugins/ui-contracts";
 import type { MediaPlaybackPresence, MediaPlayerControlAction } from "./runtime/plugins/contracts";
+import { createIntelligentUiController } from "./ui/stage/intelligent-ui/controller";
 import {
   Clipboard,
   cleanup,
@@ -350,6 +351,13 @@ export function clearInteractionsBySourceInQueue(
   return next.length === items.length ? [...items] : next;
 }
 
+function oauthErrorDetail(error: unknown, text: string): string {
+  const failure = error as { stage?: string; code?: string | number } | null;
+  return failure?.stage && failure.code !== undefined
+    ? `[${failure.stage} · ${failure.code}] ${text}`
+    : text;
+}
+
 /** One owner for the surface. Credentials stay in the native vault/runtime. */
 export function createAppStore() {
   const languagePreference = signal<LanguagePreference>("system");
@@ -371,6 +379,10 @@ export function createAppStore() {
   const toastCtrl = createToastController(() =>
     activeSpace() === "face" ? "face" : "management",
   );
+  const intelligentUi = createIntelligentUiController({
+    onNotice: (text) => notify(text, "face"),
+    captureUserAction: () => action(),
+  });
   const clearToast = (force = false) => {
     if (force) {
       toastCtrl.dismiss();
@@ -713,6 +725,17 @@ export function createAppStore() {
   });
   const homeConnection = signal<HomeConnection | undefined>(undefined);
   const homeDevices = signal<Record<string, unknown>>({});
+  const dashboardToHomeDevices = (dashboard: HomeDashboardModel): Record<string, unknown> => ({
+    devices: dashboard.allAppliances.map((appliance) => ({
+      entity_id: appliance.capabilities.power?.entityId ?? appliance.entityIds[0] ?? appliance.id,
+      friendly_name: appliance.displayName ?? appliance.name,
+      snapshot: {
+        state: appliance.capabilities.power
+          ? (appliance.capabilities.power.isOn ? "on" : "off")
+          : appliance.statusBadge,
+      },
+    })),
+  });
   const homeDashboard = signal<HomeDashboardModel>({
     homeName: "我的家",
     totalAppliances: 0,
@@ -809,8 +832,14 @@ export function createAppStore() {
       try {
         const nextDashboard = await runtime!.home.dashboard(effectiveLocale());
         if (!alive) return false;
-        homeConnection.set(runtime!.home.connection());
-        homePowerState.replaceDashboard(nextDashboard, runtime!.home.connection()?.connectionId ?? null);
+        const nextConn = runtime!.home.connection();
+        homeConnection.set(nextConn);
+        homePowerState.replaceDashboard(nextDashboard, nextConn?.connectionId ?? null);
+        homeDevices.set(
+          nextConn?.connectionId && nextConn.healthy
+            ? dashboardToHomeDevices(nextDashboard)
+            : {},
+        );
         const currentRoom = homeSelectedRoom();
         if (
           currentRoom !== "all" &&
@@ -1091,6 +1120,7 @@ export function createAppStore() {
   const enqueueInteraction = (
     incoming: Omit<PendingInteractionItem, "arrivedAt"> & { arrivedAt?: number },
   ) => {
+    intelligentUi.close("interaction_preempt");
     pendingInteractions.update((items) => enqueuePendingInteraction(items, incoming));
   };
   const clearInteractionByKey = (taskId: string, interactionId: string) => {
@@ -1783,6 +1813,27 @@ export function createAppStore() {
       }
       const host = new LooiRuntimeHost();
       let liveBridge: RemoteRuntimeBridge | undefined;
+      let lastHydratedUiSessionId: string | undefined;
+      const surfaceId = `surf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      let recoverSeq = 0;
+      const recoverIntelligentUi = (bridgeRef: RemoteRuntimeBridge, uiSessionId: string) => {
+        const seq = ++recoverSeq;
+        const snapshotToken = intelligentUi.getSnapshotToken();
+        void bridgeRef.intelligentUi
+          .current({ uiSessionId, surfaceId })
+          .then((ev) => {
+            if (!alive || seq !== recoverSeq) return;
+            if (lastHydratedUiSessionId !== uiSessionId) return;
+            intelligentUi.reconcileCurrent(uiSessionId, surfaceId, ev, snapshotToken);
+          })
+          .catch(() => {});
+      };
+      const attachIntelligentUi = (bridgeRef: RemoteRuntimeBridge, uiSessionId: string) => {
+        void bridgeRef.intelligentUi
+          .attach({ uiSessionId, surfaceId })
+          .then(() => recoverIntelligentUi(bridgeRef, uiSessionId))
+          .catch(() => {});
+      };
       const { client, initial } = await connectRuntimeClient(
         host,
         {
@@ -1792,20 +1843,44 @@ export function createAppStore() {
           },
           onDelta: (ev) => {
             if (!alive) return;
+            if (ev.type === "iui.available") {
+              intelligentUi.handleAvailable(ev);
+              return;
+            }
             liveBridge?.applyDelta(ev);
           },
           onRehydrated: (snap) => {
             if (!alive) return;
+            const sessionChanged = Boolean(
+              lastHydratedUiSessionId &&
+                snap.uiSessionId &&
+                lastHydratedUiSessionId !== snap.uiSessionId,
+            );
+            if (sessionChanged) {
+              intelligentUi.resetSurface("runtime_rehydrated");
+            }
+            if (snap.uiSessionId) {
+              lastHydratedUiSessionId = snap.uiSessionId;
+            }
             liveBridge?.applyHydration(snap);
+            if (liveBridge && snap.uiSessionId) {
+              if (sessionChanged) {
+                attachIntelligentUi(liveBridge, snap.uiSessionId);
+              } else {
+                recoverIntelligentUi(liveBridge, snap.uiSessionId);
+              }
+            }
             void syncInstalledPluginUis(snap.installedPluginUis);
             refreshSystemPermissions(false);
           },
           onCrashed: (reason) => {
+            intelligentUi.resetSurface("runtime_crashed");
             if (alive) notify(reason);
           },
         },
         { approvalMode: taskApprovalMode() },
       );
+      lastHydratedUiSessionId = initial.uiSessionId;
       if (!alive) {
         client.detach();
         return;
@@ -1874,10 +1949,17 @@ export function createAppStore() {
           if (cfg) homeConfiguration.set(cfg);
           if (conn !== undefined) homeConnection.set(conn);
           if (dash !== undefined) {
-            homeDashboard.set(dash);
-            homePowerState.replaceDashboard(
-              dash,
-              (conn ?? homeConnection())?.connectionId ?? null,
+            const effectiveConn = conn ?? homeConnection();
+            if (dash) {
+              homePowerState.replaceDashboard(
+                dash,
+                effectiveConn?.connectionId ?? null,
+              );
+            }
+            homeDevices.set(
+              dash && effectiveConn?.connectionId && effectiveConn.healthy
+                ? dashboardToHomeDevices(dash)
+                : {},
             );
           }
         },
@@ -2018,6 +2100,129 @@ export function createAppStore() {
         homeLoggingIn: homeLoggingIn(),
         oauthRunning: oauthFlow().running,
       });
+      intelligentUi.setPorts({
+        read: async (req) => {
+          if (!req.uiSessionId || !req.surfaceId || req.presentationSeq === undefined) {
+            return { offset: req.offset, next: req.offset, chunk: "", eof: true };
+          }
+          return await bridge.intelligentUi.read({
+            uiSessionId: req.uiSessionId,
+            surfaceId: req.surfaceId,
+            presentationSeq: req.presentationSeq,
+            sid: req.sid,
+            attempt: req.attempt,
+            offset: req.offset,
+          });
+        },
+        report: async (evt) => {
+          if (!evt.uiSessionId || !evt.surfaceId || evt.presentationSeq === undefined) return;
+          await bridge.intelligentUi.report({
+            uiSessionId: evt.uiSessionId,
+            surfaceId: evt.surfaceId,
+            presentationSeq: evt.presentationSeq,
+            sid: evt.sid,
+            attempt: evt.attempt,
+            kind: evt.kind,
+            rev: evt.rev,
+            ...(evt.error ? { error: evt.error } : {}),
+          });
+        },
+        action: async (req) => {
+          if (!req.uiSessionId || !req.surfaceId || req.presentationSeq === undefined) {
+            return {
+              status: "completed",
+              error: {
+                stage: "ui.rpc",
+                code: "E_MISSING_HEADER",
+                reason: "missing Intelligent UI RPC session header",
+              },
+            };
+          }
+          if (!req.userAction || typeof req.userAction !== "object") {
+            return {
+              status: "completed",
+              error: {
+                stage: "ui.auth",
+                code: "E_UNAUTHORIZED",
+                reason: "missing captured user gesture for Intelligent UI action",
+              },
+            };
+          }
+          const isTextSubmit = req.action.kind === "submit" && req.originKind === "text";
+          const runId = isTextSubmit
+            ? `iui_run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+            : undefined;
+          if (isTextSubmit && alive) {
+            textTaskRunning.set(true);
+            messageTone.set("reply");
+            message.set("");
+            status.set("@looi:runtimeAgentIsThinking");
+          }
+          try {
+            const reply = await bridge.intelligentUi.action(
+              {
+                uiSessionId: req.uiSessionId,
+                surfaceId: req.surfaceId,
+                presentationSeq: req.presentationSeq,
+                sid: req.sid,
+                attempt: req.attempt ?? 0,
+                actionId: req.actionId,
+                rev: req.rev,
+                action: req.action,
+                userAction: req.userAction as Record<string, unknown>,
+                ...(runId ? { runId } : {}),
+              },
+              isTextSubmit
+                ? (event) => {
+                    if (!alive) return;
+                    if (typeof event?.summary === "string") status.set(event.summary);
+                    if (event?.interaction && event?.taskId) {
+                      enqueueInteraction({
+                        ...event.interaction,
+                        taskId: event.taskId,
+                        source: "foreground",
+                      });
+                    }
+                  }
+                : undefined,
+            );
+            if (isTextSubmit && alive) {
+              if (reply.error) {
+                messageTone.set("error");
+                message.set(reply.error.reason);
+                status.set("@looi:runtimeStandingBy");
+              } else if (typeof reply.result?.answer === "string") {
+                message.set(reply.result.answer);
+                status.set("@looi:runtimeStandingBy");
+              }
+            }
+            return reply;
+          } finally {
+            if (isTextSubmit && alive) {
+              textTaskRunning.set(false);
+            }
+          }
+        },
+        cancel: async (req) => {
+          if (!req.uiSessionId || !req.surfaceId || req.presentationSeq === undefined) return;
+          await bridge.intelligentUi.cancel({
+            uiSessionId: req.uiSessionId,
+            surfaceId: req.surfaceId,
+            presentationSeq: req.presentationSeq,
+            sid: req.sid,
+            attempt: req.attempt ?? 0,
+            reason: req.reason,
+          });
+        },
+        onReadError: (req) => {
+          if (req.uiSessionId && req.surfaceId) {
+            recoverIntelligentUi(bridge, req.uiSessionId);
+          }
+        },
+      });
+      if (initial.uiSessionId) {
+        attachIntelligentUi(bridge, initial.uiSessionId);
+      }
       if (wakePreferenceTouched) {
         voice.setWakeEnabled(voiceState().wakeEnabled, { autoStandby: false });
       }
@@ -2084,9 +2289,6 @@ export function createAppStore() {
         void withHomeLoading(async () => {
           try {
             await syncHomeDashboard();
-            if (alive) {
-              homeDevices.set(await opened.home.list());
-            }
           } catch {}
         });
       }
@@ -2117,9 +2319,29 @@ export function createAppStore() {
       }
     }
   };
+  effect(() => {
+    if (lifecycle() !== "active" && intelligentUi.hasActiveSession()) {
+      intelligentUi.close("background");
+    }
+  });
+  effect(() => {
+    if (activeStage()?.presentation.active && intelligentUi.hasActiveSession()) {
+      intelligentUi.close("plugin_preempt");
+    }
+  });
+  effect(() => {
+    if (
+      lifecycle() === "active" &&
+      permissionPrompts().some((item) => !item.dismissed) &&
+      intelligentUi.hasActiveSession()
+    ) {
+      intelligentUi.close("permission_preempt");
+    }
+  });
   void runBootstrap();
   cleanup(() => {
     alive = false;
+    intelligentUi.dispose();
     toastCtrl.flushPendingUndo();
     unsubscribeTaskActivity?.();
     unsubscribeShellOutput?.();
@@ -2153,6 +2375,7 @@ export function createAppStore() {
   });
 
   const api = {
+    intelligentUi,
     plugins: () => plugins(),
     permissionPrompts,
     activePermissionPrompt: () => lifecycle() === "active" ? permissionPrompts().find(item => !item.dismissed) : undefined,
@@ -2198,7 +2421,7 @@ export function createAppStore() {
     },
     reportPluginStageCrash(
       pluginId: string,
-      slot: "StageCanvas" | "StageCompanion" | "StageCapsule" | "StageDrawer",
+      slot: "StageCanvas" | "StageCompanion" | "StageCapsule" | "StageDrawer" | "FloatingBanner",
       error: unknown,
     ) {
       lastStageBackExitArmMs = 0;
@@ -2537,6 +2760,9 @@ export function createAppStore() {
       if (activeSpace() === "face" || space === "face") {
         clearToast();
       }
+      if (space !== "face" && intelligentUi.hasActiveSession()) {
+        intelligentUi.close("space_change");
+      }
       activeSpace.set(space);
       if (space === "tasks") {
         flushShellOutputsNow();
@@ -2608,6 +2834,10 @@ export function createAppStore() {
     goBack(): boolean {
       const space = activeSpace();
       if (space === "face") {
+        if (intelligentUi.hasActiveSession()) {
+          intelligentUi.close("back_press");
+          return true;
+        }
         const currentStage = activeStage();
         if (currentStage !== null) {
           if (stageBackInterceptor?.()) {
@@ -3211,10 +3441,7 @@ export function createAppStore() {
             error: "",
           });
         } else {
-          const failure = error as { stage?: string; code?: string | number } | null;
-          const detail = failure?.stage && failure.code !== undefined
-            ? `[${failure.stage} · ${failure.code}] ${text}`
-            : text;
+          const detail = oauthErrorDetail(error, text);
           oauthFlow.set({
             ...oauthFlow(),
             running: false,
@@ -3224,15 +3451,19 @@ export function createAppStore() {
         }
       }
     },
-    submitProviderOAuthCallback(callbackUrl: string) {
+    async submitProviderOAuthCallback(callbackUrl: string) {
+      const attempt = oauthAttempt;
       try {
         if (!runtime) throw new Error("@looi:runtimeLocalRuntimeIsNotReady");
-        runtime.agent.models.submitOAuthCallback(callbackUrl);
+        await runtime.agent.models.submitOAuthCallback(callbackUrl);
+        if (!alive || attempt !== oauthAttempt || !oauthFlow().running) return;
         oauthFlow.set({ ...oauthFlow(), error: "" });
       } catch (error) {
+        if (!alive || attempt !== oauthAttempt || !oauthFlow().running) return;
         const text = error instanceof Error ? error.message : String(error);
-        oauthFlow.set({ ...oauthFlow(), error: text });
-        notify(text);
+        const detail = oauthErrorDetail(error, text);
+        oauthFlow.set({ ...oauthFlow(), error: detail });
+        notify(detail);
       }
     },
     cancelProviderOAuth() {
@@ -3779,7 +4010,6 @@ export function createAppStore() {
         const connection = await homeLogin.start(region, action());
         homeConnection.set(connection);
         if (connection.configured && connection.connectionId) {
-          homeDevices.set(await runtime.home.list());
           homeSubView.set("devices");
         }
       } finally {
@@ -3816,7 +4046,6 @@ export function createAppStore() {
         homeDevices.set({});
         try {
           homeConnection.set(await runtime!.home.connect());
-          homeDevices.set(await runtime!.home.list());
         } finally {
           await syncHomeDashboard(true);
         }
@@ -3866,7 +4095,6 @@ export function createAppStore() {
             if (!runtime!.home.connection()?.healthy && runtime!.home.configuration().mode !== "disabled") {
               homeConnection.set(await runtime!.home.connect());
             }
-            homeDevices.set(await runtime!.home.list());
           } catch (error) {
             if (alive) fail(error);
           }
@@ -3903,10 +4131,9 @@ export function createAppStore() {
       });
       await withHomeLoading(async () => {
         try {
-          homeConnection.set(await runtime!.home.setSourceEnabled(source, enabled, action()));
-          if (runtime!.home.connection()?.healthy) {
-            homeDevices.set(await runtime!.home.list());
-          } else {
+          const conn = await runtime!.home.setSourceEnabled(source, enabled, action());
+          homeConnection.set(conn);
+          if (!conn?.healthy) {
             homeDevices.set({});
           }
         } catch (error) {
@@ -4016,9 +4243,6 @@ export function createAppStore() {
           }
         }
         if (alive) {
-          try {
-            homeDevices.set(await runtime!.home.list());
-          } catch {}
           await syncHomeDashboard(true);
           if (failedCount > 0) {
             notify(
@@ -5581,6 +5805,7 @@ export function createAppStore() {
       message.set("");
       status.set("@looi:runtimeAgentIsThinking");
       let activeSendTaskId: string | undefined;
+      let sendSucceeded = false;
       const announcedBackgroundInteractions = new Set<string>();
       const manualOverride = turnModelOverride();
       if (manualOverride) turnModelOverride.set(null);
@@ -5672,6 +5897,10 @@ export function createAppStore() {
             void api.speakLocalTts(result.answer).catch(() => {});
           }
         }
+        if (result.taskId) {
+          activeSendTaskId = result.taskId;
+          sendSucceeded = true;
+        }
         return true;
       } catch (error) {
         if (alive) {
@@ -5709,6 +5938,9 @@ export function createAppStore() {
         }
         return false;
       } finally {
+        if (activeSendTaskId) {
+          intelligentUi.markOriginTaskDone(activeSendTaskId, sendSucceeded);
+        }
         if (alive) {
           textTaskRunning.set(false);
           if (activeSendTaskId) {

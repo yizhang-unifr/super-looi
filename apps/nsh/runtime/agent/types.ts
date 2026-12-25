@@ -43,6 +43,7 @@ export interface LlmChannelStatus {
   hasApiKey: boolean;
   hasOAuth: boolean;
   oauthExpiresAt: number | null;
+  oauthAutoRefresh?: boolean;
   models: LlmModelItem[];
   modelsFetched?: boolean;
   modelsError?: string;
@@ -146,6 +147,8 @@ export interface AgentRunInputOptions {
   traceContext?: TraceContext;
   modelTier?: AgentModelTier;
   modelOverride?: TierModelBinding;
+  /** Disable root Intelligent UI presentation tools for this turn (e.g. submit continuation). */
+  disableIntelligentUi?: boolean;
 }
 
 export type AgentUserTurnGuardResult =

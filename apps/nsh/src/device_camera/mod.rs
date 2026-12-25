@@ -28,7 +28,10 @@ use ios as platform;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod platform {
-    use super::{CroppedPortraitBytes, EncodedFrame, FacesOnlyFrame, NativeSessionStatus};
+    use super::{
+        CroppedPortraitBytes, EncodedFrame, FacesOnlyFrame, H264ErrorCallback, H264FrameCallback,
+        NativeSessionStatus,
+    };
 
     pub fn permission() -> String {
         "unavailable".into()
@@ -59,6 +62,21 @@ mod platform {
         pub fn reconfigure(&self, _max_dimension: i32, _max_fps: i32) -> Result<(), String> {
             Ok(())
         }
+
+        pub fn start_h264(
+            &self,
+            _max_dimension: i32,
+            _max_fps: i32,
+            _bitrate_kbps: i32,
+            _on_frame: H264FrameCallback,
+            _on_error: H264ErrorCallback,
+        ) -> Result<(), String> {
+            Err("[stage=native.desktop.h264 code=ERR_DEVICE_CAMERA_UNAVAILABLE] Native phone camera H.264 requires iOS or Android".into())
+        }
+
+        pub fn request_h264_keyframe(&self) {}
+
+        pub fn stop_h264(&self) {}
 
         pub fn status(&self) -> NativeSessionStatus {
             NativeSessionStatus::default()
@@ -148,7 +166,34 @@ pub(super) fn handle_platform_foreground_change(active: bool) {
         for session in active_sessions {
             session.close();
         }
+        crate::webrtc::on_app_backgrounded();
     }
+}
+
+pub(crate) fn is_app_active() -> bool {
+    APP_ACTIVE.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct H264EncodedFrame {
+    pub annex_b: Vec<u8>,
+    pub pts_us: i64,
+    pub is_keyframe: bool,
+}
+
+pub(crate) type H264FrameCallback = Arc<dyn Fn(H264EncodedFrame) + Send + Sync>;
+pub(crate) type H264ErrorCallback = Arc<dyn Fn(String, String) + Send + Sync>;
+
+pub(crate) fn recommended_h264_bitrate_kbps(max_dimension: i32, max_fps: i32) -> i32 {
+    let base = if max_dimension <= 320 {
+        450
+    } else if max_dimension <= 640 {
+        1200
+    } else {
+        2800
+    };
+    let fps = max_fps.clamp(1, 60);
+    ((base * fps) / 30).clamp(250, 5000)
 }
 
 #[derive(Default, Clone)]
@@ -317,6 +362,8 @@ pub(super) struct Session {
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub runtime: tokio::runtime::Handle,
     pub closed: AtomicBool,
+    pub js_owned: AtomicBool,
+    pub h264_attached: AtomicBool,
 }
 
 impl Drop for Session {
@@ -348,16 +395,17 @@ fn normalize_facing(facing: &str) -> Result<&'static str, String> {
 }
 
 impl Session {
-    fn open_platform(
+    fn open_platform_with_fps_cap(
         runtime: tokio::runtime::Handle,
         requested_id: Option<&str>,
         facing: &str,
         max_dimension: i32,
         max_fps: i32,
+        fps_cap: i32,
     ) -> Result<Arc<Self>, String> {
         let normalized_facing = normalize_facing(facing)?;
         let clamped_dim = max_dimension.clamp(160, 1920);
-        let clamped_fps = max_fps.clamp(1, 30);
+        let clamped_fps = max_fps.clamp(1, fps_cap.max(1));
         let id = requested_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -371,12 +419,24 @@ impl Session {
             backend: SessionBackend::Platform(backend),
             runtime,
             closed: AtomicBool::new(false),
+            js_owned: AtomicBool::new(true),
+            h264_attached: AtomicBool::new(false),
         });
         sessions()
             .lock()
             .unwrap()
             .insert(id, Arc::downgrade(&session));
         Ok(session)
+    }
+
+    fn open_platform(
+        runtime: tokio::runtime::Handle,
+        requested_id: Option<&str>,
+        facing: &str,
+        max_dimension: i32,
+        max_fps: i32,
+    ) -> Result<Arc<Self>, String> {
+        Self::open_platform_with_fps_cap(runtime, requested_id, facing, max_dimension, max_fps, 30)
     }
 
     fn open_sample(
@@ -407,6 +467,8 @@ impl Session {
             backend: SessionBackend::Sample(state),
             runtime: tokio::runtime::Handle::current(),
             closed: AtomicBool::new(false),
+            js_owned: AtomicBool::new(true),
+            h264_attached: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&session);
         let worker = tokio::spawn(async move {
@@ -444,12 +506,17 @@ impl Session {
         Ok(session)
     }
 
-    fn reconfigure(&self, max_dimension: i32, max_fps: i32) -> Result<(), String> {
+    fn reconfigure_with_fps_cap(
+        &self,
+        max_dimension: i32,
+        max_fps: i32,
+        fps_cap: i32,
+    ) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("[stage=device_camera.reconfigure code=ERR_DEVICE_CAMERA_CLOSED] Camera session is closed".into());
         }
         let clamped_dim = max_dimension.clamp(160, 1920);
-        let clamped_fps = max_fps.clamp(1, 30);
+        let clamped_fps = max_fps.clamp(1, fps_cap.max(1));
         match &self.backend {
             SessionBackend::Platform(p) => p.reconfigure(clamped_dim, clamped_fps),
             SessionBackend::Sample(st) => {
@@ -457,6 +524,49 @@ impl Session {
                 st.max_fps.store(clamped_fps, Ordering::Release);
                 Ok(())
             }
+        }
+    }
+
+    fn reconfigure(&self, max_dimension: i32, max_fps: i32) -> Result<(), String> {
+        self.reconfigure_with_fps_cap(max_dimension, max_fps, 30)
+    }
+
+    fn start_h264(
+        &self,
+        max_dimension: i32,
+        max_fps: i32,
+        bitrate_kbps: i32,
+        on_frame: H264FrameCallback,
+        on_error: H264ErrorCallback,
+    ) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(
+                "[stage=device_camera.h264 code=ERR_DEVICE_CAMERA_CLOSED] Camera session is closed"
+                    .into(),
+            );
+        }
+        match &self.backend {
+            SessionBackend::Platform(p) => {
+                p.start_h264(max_dimension, max_fps, bitrate_kbps, on_frame, on_error)
+            }
+            SessionBackend::Sample(_) => Err(
+                "[stage=device_camera.h264 code=ERR_DEVICE_CAMERA_UNAVAILABLE] H.264 requires platform camera".into(),
+            ),
+        }
+    }
+
+    fn request_h264_keyframe(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let SessionBackend::Platform(p) = &self.backend {
+            p.request_h264_keyframe();
+        }
+    }
+
+    fn stop_h264(&self) {
+        if let SessionBackend::Platform(p) = &self.backend {
+            p.stop_h264();
         }
     }
 
@@ -869,7 +979,302 @@ pub struct DeviceCameraHost {
     inner: Arc<HostInner>,
 }
 
+pub(crate) struct H264CameraStream {
+    inner: Arc<HostInner>,
+    session: Mutex<Option<Arc<Session>>>,
+    facing: Mutex<String>,
+    max_dimension: AtomicI32,
+    max_fps: AtomicI32,
+    on_frame: H264FrameCallback,
+    on_error: H264ErrorCallback,
+}
+
 impl DeviceCameraHost {
+    fn find_reusable_platform_session(
+        inner: &HostInner,
+        normalized_facing: &str,
+    ) -> Option<Arc<Session>> {
+        let guard = inner.owned.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .find(|s| {
+                s.facing == normalized_facing
+                    && !s.closed.load(Ordering::Acquire)
+                    && matches!(s.backend, SessionBackend::Platform(_))
+            })
+            .cloned()
+    }
+
+    fn detach_h264_session(inner: &HostInner, session: &Arc<Session>) {
+        session.stop_h264();
+        session.h264_attached.store(false, Ordering::Release);
+        let should_close = {
+            let mut guard = inner.owned.lock().unwrap_or_else(|e| e.into_inner());
+            if !session.js_owned.load(Ordering::Acquire) {
+                if let Some(existing) = guard.get(&session.id)
+                    && Arc::ptr_eq(existing, session)
+                {
+                    guard.remove(&session.id);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if should_close {
+            session.close();
+        }
+    }
+}
+
+impl H264CameraStream {
+    pub(crate) fn reconfigure(
+        &self,
+        facing: &str,
+        max_dimension: i32,
+        max_fps: i32,
+    ) -> Result<(), String> {
+        let normalized_facing = normalize_facing(facing)?;
+        let clamped_dim = max_dimension.clamp(160, 1920);
+        let clamped_fps = max_fps.clamp(1, 60);
+        let bitrate_kbps = recommended_h264_bitrate_kbps(clamped_dim, clamped_fps);
+
+        let cur_facing = self
+            .facing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if cur_facing != normalized_facing {
+            // Switch lens cleanly without closing the PeerConnection.
+            let old = self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(prev) = old {
+                DeviceCameraHost::detach_h264_session(&self.inner, &prev);
+            }
+            let (next_session, reused) = if let Some(existing) =
+                DeviceCameraHost::find_reusable_platform_session(&self.inner, normalized_facing)
+            {
+                existing.reconfigure_with_fps_cap(clamped_dim, clamped_fps, 60)?;
+                existing.start_h264(
+                    clamped_dim,
+                    clamped_fps,
+                    bitrate_kbps,
+                    self.on_frame.clone(),
+                    self.on_error.clone(),
+                )?;
+                existing.h264_attached.store(true, Ordering::Release);
+                (existing, true)
+            } else {
+                let runtime = tokio_handle().ok_or_else(|| {
+                    "[stage=device_camera.h264 code=ERR_NO_RUNTIME] Tokio runtime unavailable"
+                        .to_owned()
+                })?;
+                let created = Session::open_platform_with_fps_cap(
+                    runtime,
+                    None,
+                    normalized_facing,
+                    clamped_dim,
+                    clamped_fps,
+                    60,
+                )?;
+                created.js_owned.store(false, Ordering::Release);
+                created.h264_attached.store(true, Ordering::Release);
+                if let Err(err) = created.start_h264(
+                    clamped_dim,
+                    clamped_fps,
+                    bitrate_kbps,
+                    self.on_frame.clone(),
+                    self.on_error.clone(),
+                ) {
+                    created.h264_attached.store(false, Ordering::Release);
+                    created.close();
+                    return Err(err);
+                }
+                (created, false)
+            };
+            if !reused {
+                self.inner
+                    .owned
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(next_session.id.clone(), next_session.clone());
+            }
+            *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_session);
+            *self.facing.lock().unwrap_or_else(|e| e.into_inner()) = normalized_facing.to_owned();
+            self.max_dimension.store(clamped_dim, Ordering::Release);
+            self.max_fps.store(clamped_fps, Ordering::Release);
+            return Ok(());
+        }
+
+        let prev_dim = self.max_dimension.swap(clamped_dim, Ordering::AcqRel);
+        let prev_fps = self.max_fps.swap(clamped_fps, Ordering::AcqRel);
+        if prev_dim != clamped_dim || prev_fps != clamped_fps {
+            let sess = self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(s) = sess {
+                s.reconfigure_with_fps_cap(clamped_dim, clamped_fps, 60)?;
+                s.start_h264(
+                    clamped_dim,
+                    clamped_fps,
+                    bitrate_kbps,
+                    self.on_frame.clone(),
+                    self.on_error.clone(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn request_keyframe(&self) {
+        let sess = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(s) = sess {
+            s.request_h264_keyframe();
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let sess = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(s) = sess {
+            DeviceCameraHost::detach_h264_session(&self.inner, &s);
+        }
+    }
+}
+
+impl Drop for H264CameraStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl DeviceCameraHost {
+    pub(crate) async fn open_h264_stream(
+        &self,
+        facing: String,
+        max_dimension: i32,
+        max_fps: i32,
+        on_frame: H264FrameCallback,
+        on_error: H264ErrorCallback,
+    ) -> Result<Arc<H264CameraStream>, String> {
+        let epoch_before = APP_EPOCH.load(Ordering::Acquire);
+        let host_epoch = self.inner.host_epoch.load(Ordering::Acquire);
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err("[stage=device_camera.h264 code=ERR_DEVICE_CAMERA_CLOSED] DeviceCameraHost is disposed".into());
+        }
+        if !APP_ACTIVE.load(Ordering::Acquire) {
+            return Err("[stage=device_camera.h264 code=ERR_DEVICE_CAMERA_BACKGROUNDED] Cannot open phone camera while app is in background".into());
+        }
+        let normalized_facing = normalize_facing(&facing)?.to_owned();
+        let clamped_dim = max_dimension.clamp(160, 1920);
+        let clamped_fps = max_fps.clamp(1, 60);
+        let bitrate_kbps = recommended_h264_bitrate_kbps(clamped_dim, clamped_fps);
+        let runtime = tokio::runtime::Handle::current();
+        remember_tokio_handle(&runtime);
+        let cb_for_start = on_frame.clone();
+        let err_cb_for_start = on_error.clone();
+        let facing_for_open = normalized_facing.clone();
+
+        // Reuse an already-open platform camera on the same lens (e.g. vision-person-tracker)
+        // to avoid dual AVCaptureSession / Camera2 hardware conflicts.
+        let existing_session =
+            Self::find_reusable_platform_session(&self.inner, &normalized_facing);
+        let (session, reused) = if let Some(existing) = existing_session {
+            let sess_clone = existing.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                sess_clone.reconfigure_with_fps_cap(clamped_dim, clamped_fps, 60)?;
+                sess_clone.start_h264(
+                    clamped_dim,
+                    clamped_fps,
+                    bitrate_kbps,
+                    cb_for_start,
+                    err_cb_for_start,
+                )?;
+                sess_clone.h264_attached.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .map_err(|err| {
+                format!("[stage=device_camera.h264 code=ERR_DEVICE_CAMERA_OPEN_JOIN] {err}")
+            })??;
+            (existing, true)
+        } else {
+            let created = tokio::task::spawn_blocking(move || -> Result<Arc<Session>, String> {
+                let sess = Session::open_platform_with_fps_cap(
+                    runtime,
+                    None,
+                    &facing_for_open,
+                    clamped_dim,
+                    clamped_fps,
+                    60,
+                )?;
+                sess.js_owned.store(false, Ordering::Release);
+                sess.h264_attached.store(true, Ordering::Release);
+                if let Err(err) = sess.start_h264(
+                    clamped_dim,
+                    clamped_fps,
+                    bitrate_kbps,
+                    cb_for_start,
+                    err_cb_for_start,
+                ) {
+                    sess.h264_attached.store(false, Ordering::Release);
+                    sess.close();
+                    return Err(err);
+                }
+                Ok(sess)
+            })
+            .await
+            .map_err(|err| {
+                format!("[stage=device_camera.h264 code=ERR_DEVICE_CAMERA_OPEN_JOIN] {err}")
+            })??;
+            (created, false)
+        };
+
+        let id = session.id.clone();
+        {
+            let mut guard = self.inner.owned.lock().unwrap();
+            if !APP_ACTIVE.load(Ordering::Acquire)
+                || APP_EPOCH.load(Ordering::Acquire) != epoch_before
+            {
+                drop(guard);
+                Self::detach_h264_session(&self.inner, &session);
+                return Err("[stage=device_camera.h264 code=ERR_DEVICE_CAMERA_BACKGROUNDED] App entered background during H.264 camera open".into());
+            }
+            if self.inner.closed.load(Ordering::Acquire)
+                || self.inner.host_epoch.load(Ordering::Acquire) != host_epoch
+            {
+                drop(guard);
+                Self::detach_h264_session(&self.inner, &session);
+                return Err("[stage=device_camera.h264 code=ERR_DEVICE_CAMERA_CLOSED] DeviceCameraHost stopped during H.264 camera open".into());
+            }
+            if !reused {
+                guard.insert(id, session.clone());
+            }
+        }
+
+        Ok(Arc::new(H264CameraStream {
+            inner: self.inner.clone(),
+            session: Mutex::new(Some(session)),
+            facing: Mutex::new(normalized_facing),
+            max_dimension: AtomicI32::new(clamped_dim),
+            max_fps: AtomicI32::new(clamped_fps),
+            on_frame,
+            on_error,
+        }))
+    }
+
     pub(crate) fn from_data_dir(data_dir: Option<&std::path::Path>) -> Self {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             remember_tokio_handle(&handle);
@@ -913,6 +1318,15 @@ impl DeviceCameraHost {
         let runtime = tokio::runtime::Handle::current();
         remember_tokio_handle(&runtime);
         let requested = (!session_id.trim().is_empty()).then_some(session_id);
+        let normalized_facing = normalize_facing(&facing)?;
+        if requested.is_none()
+            && let Some(existing) =
+                Self::find_reusable_platform_session(&self.inner, normalized_facing)
+            && existing.h264_attached.load(Ordering::Acquire)
+        {
+            existing.js_owned.store(true, Ordering::Release);
+            return Ok(existing.id.clone());
+        }
         let session = tokio::task::spawn_blocking(move || {
             Session::open_platform(
                 runtime,
@@ -1343,9 +1757,22 @@ impl DeviceCameraHost {
         platform::query_hfov(&facing)
     }
 
-    /// Close a specific camera session immediately.
+    /// Close a specific camera session immediately (preserving hardware if WebRTC H.264 is still attached).
     pub fn close_session(&self, session_id: String) {
-        if let Some(session) = self.inner.owned.lock().unwrap().remove(&session_id) {
+        let to_close = {
+            let mut guard = self.inner.owned.lock().unwrap();
+            if let Some(session) = guard.get(&session_id).cloned() {
+                session.js_owned.store(false, Ordering::Release);
+                if session.h264_attached.load(Ordering::Acquire) {
+                    None
+                } else {
+                    guard.remove(&session_id)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(session) = to_close {
             session.close();
         }
     }

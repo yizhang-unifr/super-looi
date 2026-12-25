@@ -47,7 +47,7 @@ export function hasValidDevCliStamp(stampPath, expected) {
 
 /** Prepare the pinned NSH toolchain shared by the mobile hosts. */
 export function prepareDevCli(binary, revision) {
-  const patches = ["dev-inputs.patch", "signed-plugin-modules.patch"].map(
+  const patches = ["dev-inputs.patch", "signed-plugin-modules.patch", "android-dev-identity.patch"].map(
     name => resolve(import.meta.dirname, "nsh-patches", name),
   );
   const hash = createHash("sha256");
@@ -119,8 +119,8 @@ export function prepareAndroidRuntime(revision, dev, env) {
   if (env.NSH_RUNTIME) return;
   const checkout = resolve(homedir(), ".cache/super-looi/nsh", revision);
   const javaRuntime = resolve(checkout, "target/android", dev ? "debug-dev" : "debug");
-  if (!existsSync(resolve(javaRuntime, "classes.dex")) || !existsSync(resolve(javaRuntime, "lib/arm64-v8a"))) {
-    const args = ["xtask", "android", "--abi", "arm64-v8a"];
+  if (!existsSync(resolve(javaRuntime, "classes.dex"))) {
+    const args = ["xtask", "android", "--dex-only"];
     if (dev) args.push("--dev");
     const result = spawnSync("cargo", args, { cwd: checkout, env, stdio: "inherit" });
     if (result.error) throw result.error;

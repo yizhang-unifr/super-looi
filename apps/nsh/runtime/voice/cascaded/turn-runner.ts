@@ -7,13 +7,24 @@ import type {
   VoiceConversationMessage,
 } from "@super-looi/runtime/telemetry";
 import type { LlmModelManager } from "../../agent/models.js";
-import type { AiTurnDraft, PluginVoiceTool, ToolCallBailResult, UserTurnBailResult } from "../../plugins/contracts.js";
+import type {
+  AiTurnDraft,
+  PluginTurnContextBlock,
+  PluginVoiceTool,
+  ToolCallBailResult,
+  UserTurnBailResult,
+} from "../../plugins/contracts.js";
+import type { IntentRouter } from "../intent-router.js";
 import type { Vault } from "../../vault.js";
 import type { VoiceAudioPipeline } from "../audio-pipeline.js";
 import type { CascadedVoiceConfig, VoiceCredentialStore } from "../credentials.js";
 import type { describeVoiceFailure } from "../failure.js";
 import type { VoiceSessionStatePatch } from "../session.js";
 import { createVoiceToolDefinitions, type VoiceToolDefinition } from "../tools/definitions.js";
+import {
+  matchDeterministicPanelCommand,
+  type IntelligentUiVoiceToolPort,
+} from "../tools/intelligent-ui.js";
 import type { VoiceToolHost } from "../tools/types.js";
 import type { VoiceAudioPort, VoiceProactiveNotice, VoiceTaskBridge } from "../types.js";
 import { CascadedStageError, isAbortError } from "./asr.js";
@@ -69,6 +80,9 @@ export interface CascadedVoiceSessionOptions {
   readonly schedule?: VoiceToolHost["schedule"];
   readonly openUrl?: VoiceToolHost["openUrl"];
   readonly yahooStream?: VoiceToolHost["yahooStream"];
+  readonly intelligentUi?: IntelligentUiVoiceToolPort;
+  readonly conversationId?: string;
+  readonly connectionId?: string;
   readonly isQuietHoursNow?: () => boolean;
   readonly onConversationActivity?: () => void;
   readonly controlBody?: VoiceToolHost["controlBody"];
@@ -79,6 +93,11 @@ export interface CascadedVoiceSessionOptions {
   readonly onAudioLevel?: (level: number) => void;
   readonly onSessionComplete: () => void;
   readonly onSessionError: (errorMessage: string, failure?: ReturnType<typeof describeVoiceFailure>) => void;
+  readonly intentRouter?: IntentRouter;
+  readonly initialTurnWaterfallNote?: string;
+  readonly getAudioGeneration?: () => number;
+  readonly acceptAudioGeneration?: (generation: number) => void;
+  readonly onEmergencyStop?: (generation: number, reason: string) => void;
 }
 
 export function buildCascadedToolDefinitions(
@@ -87,8 +106,24 @@ export function buildCascadedToolDefinitions(
   config: CascadedVoiceConfig,
   pluginTools?: readonly PluginVoiceTool[],
   toolTraceContext?: (callId: string) => TraceContext | undefined,
+  extraIntelligentUi?: {
+    readonly turnId: () => string;
+    readonly claimTurn: (turnKey: string) => boolean;
+    readonly locale: () => ConversationLanguage;
+  },
 ): VoiceToolDefinition[] {
   if (options.purpose === "preview") return [];
+  const intelligentUi = options.intelligentUi
+    ? {
+        port: options.intelligentUi,
+        conversationId: options.conversationId ?? sessionId,
+        connectionId: options.connectionId ?? sessionId,
+        locale: extraIntelligentUi?.locale ?? (() => options.initialLanguage),
+        providerId: () => "cascaded",
+        ...(extraIntelligentUi?.turnId ? { turnId: extraIntelligentUi.turnId } : {}),
+        ...(extraIntelligentUi?.claimTurn ? { claimTurn: extraIntelligentUi.claimTurn } : {}),
+      }
+    : undefined;
   return createVoiceToolDefinitions(
     {
       sessionId,
@@ -98,6 +133,7 @@ export function buildCascadedToolDefinitions(
       schedule: options.schedule,
       openUrl: options.openUrl,
       yahooStream: options.yahooStream,
+      ...(intelligentUi ? { intelligentUi } : {}),
       setExpression: options.setExpression,
       expressionResolver: options.expressionResolver,
       controlBody: options.controlBody,
@@ -157,6 +193,9 @@ export interface TurnExecutionHost {
     text: string,
   ) => Promise<(Exclude<UserTurnBailResult, undefined> & { readonly pluginId?: string }) | undefined>;
   readonly assembleVoiceTurn?: (text: string) => Promise<AiTurnDraft>;
+  readonly intentRouter?: IntentRouter;
+  readonly getAudioGeneration?: () => number;
+  readonly markUtteranceHandled?: (utteranceId: string) => void;
   readonly redactSecrets?: (text: string) => string;
   readonly isDisposed: () => boolean;
   readonly getActiveTurn: () => ActiveTurnState | undefined;
@@ -301,9 +340,10 @@ export async function executeVerbatimTurn(
   const slices = [...chunker.push(cleaned), ...chunker.flush()];
   if (slices.length === 0 && cleaned) slices.push(cleaned);
 
-  host.setTranscript(cleaned);
+  const transcript = notice?.voiceOnly ? "" : cleaned;
+  host.setTranscript(transcript);
   host.publish({
-    transcript: cleaned,
+    transcript,
     ...(host.purpose === "preview"
       ? { purpose: "preview", activeVoiceId: host.getConfig().ttsVoiceId }
       : {}),
@@ -447,7 +487,14 @@ export function resolveSpeculativeUserTurn(
 export async function executeLlmBackedTurn(
   host: TurnExecutionHost,
   input:
-    | { readonly kind: "user"; readonly text: string; readonly labelSeed: string; readonly userTurnTrace?: Observation }
+    | {
+        readonly kind: "user";
+        readonly text: string;
+        readonly labelSeed: string;
+        readonly utteranceId?: string;
+        readonly fastPathEnrichBlocks?: readonly PluginTurnContextBlock[];
+        readonly userTurnTrace?: Observation;
+      }
     | { readonly kind: "notice"; readonly notice: VoiceProactiveNotice },
 ): Promise<void> {
   const notice = input.kind === "notice" ? input.notice : undefined;
@@ -517,6 +564,94 @@ export async function executeLlmBackedTurn(
           return;
         }
       }
+      const panelCmd = matchDeterministicPanelCommand(input.text);
+      if (panelCmd) {
+        const toolName = panelCmd.kind === "close" ? "dismiss_intelligent_ui" : "present_intelligent_ui";
+        const panelTool = host.getTools().find((t) => t.schema.name === toolName);
+        if (panelTool) {
+          host.cancelPreemptiveTurn?.();
+          clearTurnThinkingCue(turn);
+          const args =
+            panelCmd.kind === "close"
+              ? { reason: "voice_command" }
+              : { goal: panelCmd.goal, facts: "" };
+          let spokenReply = "";
+          try {
+            const res = (await panelTool.execute(args, `${turnId}:${toolName}`, controller.signal)) as
+              | { status?: string; dismissed?: boolean }
+              | undefined;
+            const isEn = host.getLanguage() === "en-US";
+            if (panelCmd.kind === "close") {
+              spokenReply =
+                res?.dismissed === false
+                  ? isEn
+                    ? "There is no panel open right now."
+                    : "现在没有打开的面板。"
+                  : isEn
+                    ? "Closed the panel."
+                    : "好的，已收起面板。";
+            } else {
+              spokenReply =
+                res?.status === "failed"
+                  ? isEn
+                    ? "The panel could not open right now."
+                    : "现在没法打开面板，咱们直接说吧。"
+                  : isEn
+                    ? "Opening that panel on screen."
+                    : "正在屏幕上帮你准备面板。";
+            }
+          } catch {
+            spokenReply =
+              host.getLanguage() === "en-US"
+                ? "The panel could not open right now."
+                : "现在没法打开面板，咱们直接说吧。";
+          }
+          turn.userTurnTrace?.end({
+            "langfuse.observation.output": spokenReply,
+            "langfuse.observation.metadata.panelCommand": panelCmd.kind,
+          });
+          turn.userTurnTrace = undefined;
+          host.setActiveTurn(undefined);
+          host.onGuardSkipped(spokenReply);
+          return;
+        }
+      }
+      let fpEnrichBlocks: readonly PluginTurnContextBlock[] = [];
+      if (host.intentRouter) {
+        const fpDecision = await host.intentRouter.routeTurn({
+          utterance: input.text,
+          channel: "voice",
+          generation: host.getAudioGeneration?.() ?? 0,
+          signal: controller.signal,
+        });
+        if (host.isDisposed() || host.getActiveTurn() !== turn || controller.signal.aborted) {
+          host.cancelPreemptiveTurn?.();
+          turn.userTurnTrace?.end({ "langfuse.observation.metadata.cancelled": true });
+          turn.userTurnTrace = undefined;
+          return;
+        }
+        if (fpDecision.mode === "handled") {
+          host.cancelPreemptiveTurn?.();
+          clearTurnThinkingCue(turn);
+          if (input.utteranceId) {
+            host.markUtteranceHandled?.(input.utteranceId);
+          }
+          turn.userTurnTrace?.end({
+            "langfuse.observation.output": fpDecision.spokenReply?.trim() ?? "",
+            "langfuse.observation.metadata.fastPathHandled": true,
+          });
+          turn.userTurnTrace = undefined;
+          host.setActiveTurn(undefined);
+          host.onGuardSkipped(fpDecision.spokenReply?.trim());
+          return;
+        }
+        if (fpDecision.mode === "enrich") {
+          fpEnrichBlocks = fpDecision.contextBlocks;
+        }
+      }
+      const effectiveEnrichBlocks =
+        fpEnrichBlocks.length > 0 ? fpEnrichBlocks : (input.fastPathEnrichBlocks ?? []);
+      let draftBlocks: string[] = [];
       if (host.assembleVoiceTurn) {
         const draft = await host.assembleVoiceTurn(input.text);
         if (host.isDisposed() || host.getActiveTurn() !== turn || controller.signal.aborted) {
@@ -525,8 +660,14 @@ export async function executeLlmBackedTurn(
           turn.userTurnTrace = undefined;
           return;
         }
-        turnWaterfallNote = draft.contextBlocks.map((b) => b.text.trim()).filter(Boolean).join("\n");
+        draftBlocks = draft.contextBlocks.map((b) => b.text.trim()).filter(Boolean);
       }
+      turnWaterfallNote = [
+        ...effectiveEnrichBlocks.map((b) => b.text.trim()),
+        ...draftBlocks,
+      ]
+        .filter(Boolean)
+        .join("\n");
       truncatedTurnNote = host.takeTruncatedTurnNote();
     }
 
@@ -558,7 +699,7 @@ export async function executeLlmBackedTurn(
         turn.firstTextReceived = true;
         clearTurnThinkingCue(turn);
       }
-      host.publish({ transcript: host.appendTranscriptDelta(delta) });
+      if (!notice?.voiceOnly) host.publish({ transcript: host.appendTranscriptDelta(delta) });
       for (const piece of chunker.push(delta)) emitChunk(piece);
     };
 
@@ -591,16 +732,41 @@ export async function executeLlmBackedTurn(
           ? input.text
           : `[Proactive Notification] 请用简短自然的口语向用户播报以下通知内容：${input.notice.spokenText}`;
 
+      const baseLlmOpts = buildLlmTurnBaseOptions(host, {
+        userText: promptText,
+        history: host.getHistory(),
+        turnWaterfallNote,
+        truncatedTurnNote,
+        traceContext: turnParent,
+        signal: controller.signal,
+        onTextDelta: onDelta,
+      });
+      const isRestrictedNotice =
+        input.kind === "notice" &&
+        Boolean(
+          input.notice.disallowTools ||
+            input.notice.kind === "iui_choice" ||
+            input.notice.kind === "iui_failure",
+        );
       llmResult = await runCascadedLlmTurn(
-        buildLlmTurnBaseOptions(host, {
-          userText: promptText,
-          history: host.getHistory(),
-          turnWaterfallNote,
-          truncatedTurnNote,
-          traceContext: turnParent,
-          signal: controller.signal,
-          onTextDelta: onDelta,
-        }),
+        isRestrictedNotice
+          ? {
+              ...baseLlmOpts,
+              tools: [],
+              disallowTools: true,
+            }
+          : input.kind === "notice"
+            ? {
+                ...baseLlmOpts,
+                tools: host
+                  .getTools()
+                  .filter(
+                    (t) =>
+                      t.schema.name !== "present_intelligent_ui" &&
+                      t.schema.name !== "dismiss_intelligent_ui",
+                  ),
+              }
+            : baseLlmOpts,
       );
     }
 

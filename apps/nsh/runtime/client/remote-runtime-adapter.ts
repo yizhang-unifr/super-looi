@@ -5,6 +5,17 @@
  */
 
 import type {
+  IuiActionParams,
+  IuiActionReply,
+  IuiAttachParams,
+  IuiAvailableEvent,
+  IuiCancelParams,
+  IuiCurrentParams,
+  IuiReadParams,
+  IuiReadReply,
+  IuiReportParams,
+} from "../intelligent-ui/protocol.js";
+import type {
   InstalledPluginUiEntry,
   RuntimeDeltaEvent,
   RuntimeHydrationPayload,
@@ -97,6 +108,14 @@ export interface RemoteRuntimeBridge {
     openSettings(
       kind: "app" | "calendar" | "notification" | "camera" | "bluetooth" | "microphone" | "exact_alarm",
     ): Promise<boolean>;
+  };
+  readonly intelligentUi: {
+    attach(params: IuiAttachParams): Promise<{ ok: true }>;
+    current(params: IuiCurrentParams): Promise<IuiAvailableEvent | null>;
+    read(params: IuiReadParams): Promise<IuiReadReply>;
+    report(params: IuiReportParams): Promise<{ ok: true }>;
+    action(params: IuiActionParams, onStep?: (ev: any) => void): Promise<IuiActionReply>;
+    cancel(params: IuiCancelParams): Promise<{ ok: true }>;
   };
   applyHydration(payload: RuntimeHydrationPayload): void;
   applyDelta(event: RuntimeDeltaEvent): void;
@@ -426,18 +445,18 @@ export function createRemoteRuntimeBridge(
           listeners.llmCatalog.add(cb);
           return () => listeners.llmCatalog.delete(cb);
         },
-        refreshModels: (providerId: string, action: any) =>
-          client.call("models.refreshModels", { providerId, action }),
+        refreshModels: (providerId: string) =>
+          client.call("models.refreshModels", { providerId }),
         saveApiKey: (input: any, action: any) =>
           client.call("models.saveApiKey", { input, action }),
         selectActive: (input: any, action: any) =>
           client.call("models.selectActive", { input, action }),
-        setTierModel: (tier: string, binding: any, action: any) =>
-          client.call("models.setTierModel", { tier, binding, action }),
+        setTierModel: (input: any, action: any) =>
+          client.call("models.setTierModel", { input, action }),
         clearTierModel: (tier: string, action: any) =>
           client.call("models.clearTierModel", { tier, action }),
-        setTierFallbackPolicy: (policy: string, action: any) =>
-          client.call("models.setTierFallbackPolicy", { policy, action }),
+        setTierFallbackPolicy: (input: any, action: any) =>
+          client.call("models.setTierFallbackPolicy", { input, action }),
         removeCredential: (providerId: string, action: any) =>
           client.call("models.removeCredential", { providerId, action }),
         startOAuth: async (input: any, action: any, onEvent: (ev: any) => void) => {
@@ -918,6 +937,34 @@ export function createRemoteRuntimeBridge(
     },
   };
 
+  const intelligentUi = {
+    attach: (params: IuiAttachParams) =>
+      client.call<{ ok: true }>("iui.attach", params as unknown as Record<string, unknown>),
+    current: (params: IuiCurrentParams) =>
+      client.call<IuiAvailableEvent | null>("iui.current", params as unknown as Record<string, unknown>),
+    read: (params: IuiReadParams) =>
+      client.call<IuiReadReply>("iui.read", params as unknown as Record<string, unknown>),
+    report: (params: IuiReportParams) =>
+      client.call<{ ok: true }>("iui.report", params as unknown as Record<string, unknown>),
+    action: async (params: IuiActionParams, onStep?: (ev: any) => void) => {
+      const runId =
+        params.action.kind === "submit"
+          ? params.runId ?? `iui_run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+          : undefined;
+      if (runId && onStep) listeners.stepByTask.set(runId, onStep);
+      try {
+        return await client.call<IuiActionReply>("iui.action", {
+          ...(params as unknown as Record<string, unknown>),
+          ...(runId ? { runId } : {}),
+        });
+      } finally {
+        if (runId) listeners.stepByTask.delete(runId);
+      }
+    },
+    cancel: (params: IuiCancelParams) =>
+      client.call<{ ok: true }>("iui.cancel", params as unknown as Record<string, unknown>),
+  };
+
   return {
     state,
     runtime,
@@ -925,6 +972,7 @@ export function createRemoteRuntimeBridge(
     video,
     localTts,
     permissions,
+    intelligentUi,
     applyHydration,
     applyDelta,
     syncUiContext: (patch) => {
