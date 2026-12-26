@@ -13,6 +13,7 @@ mod compat;
 mod credentials;
 mod device_camera;
 mod device_motion;
+mod intelligent_ui;
 mod lan_room;
 #[cfg(any(
     test,
@@ -22,10 +23,11 @@ mod linux_shell;
 mod local_tts;
 mod login_browser;
 mod media_web_player;
-mod oauth_safari;
+mod oauth_browser;
 mod runtime_host;
 mod schedule_native;
 mod url_opener;
+mod webrtc;
 mod workspace_files;
 use app_update::AppUpdateHost;
 use audio::VoiceAudio;
@@ -74,7 +76,7 @@ fn native(registry: &mut Registry) {
         .class::<MiotLoginBrowser>()
         .class::<UrlOpener>()
         .class::<LocalTtsHost>()
-        .class::<oauth_safari::OAuthSafariBrowser>()
+        .class::<oauth_browser::OAuthBrowser>()
         .class::<camera::XiaomiCameraHost>()
         .class::<device_camera::DeviceCameraHost>()
         .class::<device_motion::DeviceMotionHost>()
@@ -84,6 +86,7 @@ fn native(registry: &mut Registry) {
         .class::<AppUpdateHost>()
         .class::<MediaWebPlayerHost>()
         .class::<WorkspaceFileHost>()
+        .class::<intelligent_ui::IntelligentUiHost>()
         .class::<runtime_host::LooiRuntimeHost>();
 }
 
@@ -93,6 +96,7 @@ fn components(components: &nsh_platform_ios::Components) {
     application_lifecycle::install(
         objc2::MainThreadMarker::new().expect("iOS components register on the main thread"),
     );
+    intelligent_ui::pressure::install();
     schedule_native::ios::install();
     components.register("looi.CameraVideo", camera::view_ios::factory());
     components.register(

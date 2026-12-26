@@ -1,9 +1,15 @@
 import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from "orca/host";
 import type {
+  MobileBodyPulseResult,
+  MobileBodyServoDriveResult,
+  MobileBodyStopResult,
+  MobileCameraFrameResult,
   MobileCancelTaskResult,
+  MobileEmbodiedStatus,
   MobileMemoryListResult,
   MobileMemoryReadResult,
   MobileMemorySearchResult,
+  MobileMotionHeadingResult,
   MobileOverviewSnapshot,
   MobileScheduleCreateResult,
   MobileScheduleDeleteResult,
@@ -16,6 +22,9 @@ import type {
   MobileTaskDetail,
   MobileTasksPage,
   MobileTaskTraceExport,
+  MobileWebRtcAnswerResult,
+  MobileWebRtcIceResult,
+  MobileWebRtcState,
   MobileWorkspaceChunkResult,
   MobileWorkspaceListResult,
   MobileWorkspaceReadResult,
@@ -175,4 +184,90 @@ export function registerMobileManagementRpcs(
   registerRpc("mobile.schedules.sync", () =>
     callMobile<MobileScheduleSyncResult>("mobile.schedules.sync"),
   );
+
+  registerRpc("mobile.embodied.status", () =>
+    callMobile<MobileEmbodiedStatus>("mobile.embodied.status"),
+  );
+  registerRpc("mobile.camera.capture", (input) => {
+    const rec = asRecord(input);
+    return callMobile<MobileCameraFrameResult>(
+      "mobile.camera.capture",
+      {
+        ...(rec.facing !== undefined ? { facing: rec.facing } : {}),
+        ...(rec.maxDimension !== undefined ? { maxDimension: rec.maxDimension } : {}),
+      },
+      20_000,
+    );
+  });
+  registerRpc("mobile.webrtc.offer", (input) => {
+    const rec = asRecord(input);
+    return callMobile<MobileWebRtcAnswerResult>(
+      "mobile.webrtc.offer",
+      {
+        sessionId: rec.sessionId,
+        sdp: rec.sdp,
+        ...(rec.facing !== undefined ? { facing: rec.facing } : {}),
+        ...(rec.maxDimension !== undefined ? { maxDimension: rec.maxDimension } : {}),
+        ...(rec.maxFps !== undefined ? { maxFps: rec.maxFps } : {}),
+        ...(rec.audioReceive !== undefined ? { audioReceive: rec.audioReceive } : {}),
+        ...(rec.audioSend !== undefined ? { audioSend: rec.audioSend } : {}),
+      },
+      25_000,
+    );
+  });
+  registerRpc("mobile.webrtc.ice", (input) => {
+    const rec = asRecord(input);
+    return callMobile<MobileWebRtcIceResult>(
+      "mobile.webrtc.ice",
+      {
+        sessionId: rec.sessionId,
+        candidate: rec.candidate,
+        ...(rec.sdpMid !== undefined ? { sdpMid: rec.sdpMid } : {}),
+        ...(rec.sdpMLineIndex !== undefined ? { sdpMLineIndex: rec.sdpMLineIndex } : {}),
+      },
+      10_000,
+    );
+  });
+  registerRpc("mobile.webrtc.reconfigure", (input) => {
+    const rec = asRecord(input);
+    return callMobile<MobileWebRtcState>(
+      "mobile.webrtc.reconfigure",
+      {
+        sessionId: rec.sessionId,
+        ...(rec.facing !== undefined ? { facing: rec.facing } : {}),
+        ...(rec.maxDimension !== undefined ? { maxDimension: rec.maxDimension } : {}),
+        ...(rec.maxFps !== undefined ? { maxFps: rec.maxFps } : {}),
+        ...(rec.audioReceive !== undefined ? { audioReceive: rec.audioReceive } : {}),
+        ...(rec.audioSend !== undefined ? { audioSend: rec.audioSend } : {}),
+        ...(rec.requestKeyframe !== undefined ? { requestKeyframe: rec.requestKeyframe } : {}),
+      },
+      15_000,
+    );
+  });
+  registerRpc("mobile.webrtc.close", (input) => {
+    const rec = asRecord(input);
+    return callMobile<MobileWebRtcState>(
+      "mobile.webrtc.close",
+      {
+        ...(rec.sessionId !== undefined ? { sessionId: rec.sessionId } : {}),
+        ...(rec.reason !== undefined ? { reason: rec.reason } : {}),
+      },
+      10_000,
+    );
+  });
+  registerRpc("mobile.body.pulse", (input) => {
+    const rec = asRecord(input);
+    return callMobile<MobileBodyPulseResult>("mobile.body.pulse", rec, 20_000);
+  });
+  registerRpc("mobile.body.servo.drive", (input) => {
+    const rec = asRecord(input);
+    return callMobile<MobileBodyServoDriveResult>("mobile.body.servo.drive", rec, 10_000);
+  });
+  registerRpc("mobile.body.stop", () =>
+    callMobile<MobileBodyStopResult>("mobile.body.stop", {}, 10_000),
+  );
+  registerRpc("mobile.motion.heading", (input) => {
+    const rec = asRecord(input);
+    return callMobile<MobileMotionHeadingResult>("mobile.motion.heading", rec, 10_000);
+  });
 }

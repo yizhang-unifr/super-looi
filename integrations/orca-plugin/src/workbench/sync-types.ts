@@ -1,4 +1,9 @@
 import type {
+  EmbodiedCameraDimension,
+  EmbodiedCameraFacing,
+  EmbodiedTeleopTelemetryMessage,
+  EmbodiedWebRtcConnectionState,
+  MobileEmbodiedStatus,
   MobileMemoryEntry,
   MobileMemoryReadResult,
   MobileMemorySearchHit,
@@ -10,7 +15,7 @@ import type {
   MobileWorkspaceEntry,
   MobileWorkspaceReadResult,
 } from "../generated/protocol.js";
-import type { BridgePanelSnapshot } from "../panel-contract.js";
+import type { BridgePanelSnapshot, WorkbenchServerInfo } from "../panel-contract.js";
 import type {
   ScheduleFormDraft,
   ScheduleRuleFilterId,
@@ -18,9 +23,10 @@ import type {
   ScheduleViewMode,
 } from "./schedule-helpers.ts";
 import type { AuditFilterId, TaskFilterId } from "./view-model.ts";
+import type { WebRtcClientStats } from "./webrtc-client.ts";
 
 export type SurfaceMode = "workbench" | "sidebar";
-export type WorkbenchTabId = "overview" | "tasks" | "schedules" | "memory" | "workspace";
+export type WorkbenchTabId = "overview" | "embodied" | "tasks" | "schedules" | "memory" | "workspace";
 
 export interface EditorTypographyState {
   readonly cssFontFamily: string;
@@ -50,6 +56,29 @@ export interface WorkbenchState {
   readonly activeTab: WorkbenchTabId;
   readonly snapshot: BridgePanelSnapshot | null;
   readonly overview: MobileOverviewSnapshot | null;
+  readonly embodiedStatus: MobileEmbodiedStatus | null;
+  readonly embodiedServerInfo: WorkbenchServerInfo | null;
+  readonly embodiedSnapshotDataUrl: string | null;
+  readonly embodiedSnapshotMeta: { readonly width: number; readonly height: number; readonly seq: number; readonly hfovDeg?: number } | null;
+  readonly embodiedFacing: EmbodiedCameraFacing;
+  readonly embodiedDimension: EmbodiedCameraDimension;
+  readonly embodiedFps: number;
+  readonly embodiedWebRtcState: EmbodiedWebRtcConnectionState;
+  readonly embodiedWebRtcReason: string | null;
+  readonly embodiedWebRtcStats: WebRtcClientStats | null;
+  readonly embodiedWebRtcDataChannelOpen: boolean;
+  readonly embodiedWebRtcTelemetry: EmbodiedTeleopTelemetryMessage | null;
+  readonly embodiedSpeakerMuted: boolean;
+  readonly embodiedTalkbackMode: "off" | "ptt" | "toggle";
+  readonly embodiedTalkbackActive: boolean;
+  readonly embodiedAudioError: string | null;
+  readonly embodiedControlMode: "hold" | "step";
+  readonly embodiedDriveSpeed: number;
+  readonly embodiedTurnSpeed: number;
+  readonly embodiedStepMs: number;
+  readonly embodiedActiveDrive: { readonly speed: number; readonly turn: number } | null;
+  readonly embodiedKeyboardEnabled: boolean;
+  readonly embodiedLoading: boolean;
   readonly tasksPage: MobileTasksPage | null;
   readonly tasksOffset: number;
   readonly taskFilter: TaskFilterId;
@@ -108,7 +137,12 @@ export function formatErr(error: unknown): string {
 }
 
 export function parseTabId(raw: unknown): WorkbenchTabId | null {
-  return raw === "overview" || raw === "tasks" || raw === "schedules" || raw === "memory" || raw === "workspace"
+  return raw === "overview" ||
+    raw === "embodied" ||
+    raw === "tasks" ||
+    raw === "schedules" ||
+    raw === "memory" ||
+    raw === "workspace"
     ? raw
     : null;
 }
@@ -124,6 +158,29 @@ export function createInitialWorkbenchState(options?: {
     activeTab: options?.initialTab ?? "overview",
     snapshot: null,
     overview: null,
+    embodiedStatus: null,
+    embodiedServerInfo: null,
+    embodiedSnapshotDataUrl: null,
+    embodiedSnapshotMeta: null,
+    embodiedFacing: "front",
+    embodiedDimension: 1280,
+    embodiedFps: 30,
+    embodiedWebRtcState: "idle",
+    embodiedWebRtcReason: null,
+    embodiedWebRtcStats: null,
+    embodiedWebRtcDataChannelOpen: false,
+    embodiedWebRtcTelemetry: null,
+    embodiedSpeakerMuted: false,
+    embodiedTalkbackMode: "off",
+    embodiedTalkbackActive: false,
+    embodiedAudioError: null,
+    embodiedControlMode: "hold",
+    embodiedDriveSpeed: 42,
+    embodiedTurnSpeed: 42,
+    embodiedStepMs: 350,
+    embodiedActiveDrive: null,
+    embodiedKeyboardEnabled: true,
+    embodiedLoading: false,
     tasksPage: null,
     tasksOffset: 0,
     taskFilter: "all",

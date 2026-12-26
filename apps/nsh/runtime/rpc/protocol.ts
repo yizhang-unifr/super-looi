@@ -3,6 +3,8 @@
  * and the isolated process-global Runtime VM #2 (`WorkerRuntimeServer`).
  */
 
+import type { IuiAvailableEvent } from "../intelligent-ui/protocol.js";
+
 export interface RuntimeUiRequest {
   readonly id: string;
   readonly method:
@@ -67,7 +69,8 @@ export type RuntimeDeltaEvent =
   | { readonly type: "media.presence"; readonly presence: unknown }
   | { readonly type: "localTts.changed"; readonly snapshot: unknown }
   | { readonly type: "ui.notify"; readonly message: string }
-  | { readonly type: "ui.open_url"; readonly url: string };
+  | { readonly type: "ui.open_url"; readonly url: string }
+  | IuiAvailableEvent;
 
 export interface RuntimeHydrationPayload {
   readonly uiSessionId: string;

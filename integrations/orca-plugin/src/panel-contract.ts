@@ -2,10 +2,21 @@ import type {
   BridgeError,
   DisconnectReason,
   MacAuditEntry,
+  MobileBodyPulseParams,
+  MobileBodyPulseResult,
+  MobileBodyServoDriveParams,
+  MobileBodyServoDriveResult,
+  MobileBodyStopResult,
+  MobileCameraCaptureParams,
+  MobileCameraFrameResult,
   MobileCancelTaskResult,
+  MobileEmbodiedChangedEvent,
+  MobileEmbodiedStatus,
   MobileMemoryListResult,
   MobileMemoryReadResult,
   MobileMemorySearchResult,
+  MobileMotionHeadingParams,
+  MobileMotionHeadingResult,
   MobileOverviewSnapshot,
   MobileScheduleCreateInput,
   MobileScheduleCreateResult,
@@ -20,6 +31,15 @@ import type {
   MobileTaskDetail,
   MobileTasksPage,
   MobileTaskTraceExport,
+  MobileWebRtcAnswerResult,
+  MobileWebRtcCloseParams,
+  MobileWebRtcIceEvent,
+  MobileWebRtcIceParams,
+  MobileWebRtcIceResult,
+  MobileWebRtcOfferParams,
+  MobileWebRtcReconfigureParams,
+  MobileWebRtcState,
+  MobileWebRtcStateEvent,
   MobileWorkspaceChunkResult,
   MobileWorkspaceListResult,
   MobileWorkspaceReadResult,
@@ -76,7 +96,7 @@ export interface BridgePanelSnapshot {
   readonly auditLogs: readonly MacAuditEntry[];
 }
 
-export type WorkbenchPanelTab = "overview" | "tasks" | "schedules" | "memory" | "workspace";
+export type WorkbenchPanelTab = "overview" | "embodied" | "tasks" | "schedules" | "memory" | "workspace";
 
 export interface WorkbenchOpenResult {
   readonly opened: true;
@@ -88,6 +108,7 @@ export interface WorkbenchOpenResult {
 export interface WorkbenchServerInfo {
   readonly url: string;
   readonly authUrl: string;
+  readonly cliEntryPath?: string;
 }
 
 declare module "orca" {
@@ -189,12 +210,53 @@ declare module "orca" {
     "mobile.schedules.sync": {
       output: MobileScheduleSyncResult;
     };
+    "mobile.embodied.status": {
+      output: MobileEmbodiedStatus;
+    };
+    "mobile.camera.capture": {
+      input: MobileCameraCaptureParams | undefined;
+      output: MobileCameraFrameResult;
+    };
+    "mobile.webrtc.offer": {
+      input: MobileWebRtcOfferParams;
+      output: MobileWebRtcAnswerResult;
+    };
+    "mobile.webrtc.ice": {
+      input: MobileWebRtcIceParams;
+      output: MobileWebRtcIceResult;
+    };
+    "mobile.webrtc.reconfigure": {
+      input: MobileWebRtcReconfigureParams;
+      output: MobileWebRtcState;
+    };
+    "mobile.webrtc.close": {
+      input: MobileWebRtcCloseParams | undefined;
+      output: MobileWebRtcState;
+    };
+    "mobile.body.pulse": {
+      input: MobileBodyPulseParams;
+      output: MobileBodyPulseResult;
+    };
+    "mobile.body.servo.drive": {
+      input: MobileBodyServoDriveParams;
+      output: MobileBodyServoDriveResult;
+    };
+    "mobile.body.stop": {
+      output: MobileBodyStopResult;
+    };
+    "mobile.motion.heading": {
+      input: MobileMotionHeadingParams | undefined;
+      output: MobileMotionHeadingResult;
+    };
   }
 
   interface PluginPanelEvents {
     "bridge.state.changed": BridgePanelSnapshot;
     "mobile.tasks.changed": { updatedAt: number; historyChanged?: boolean };
     "mobile.schedules.changed": { kind?: string; ruleId?: string; runId?: string; updatedAt: number };
+    "mobile.embodied.changed": MobileEmbodiedChangedEvent;
+    "mobile.webrtc.ice": MobileWebRtcIceEvent;
+    "mobile.webrtc.state": MobileWebRtcStateEvent;
     "workbench.navigate": { tab: WorkbenchPanelTab };
   }
 }

@@ -49,6 +49,16 @@ pub struct VoiceAudioStatus {
     pub aec_delay_ms: i32,
     pub aec_erle_db: f64,
     pub aec_detail: String,
+    pub aec_measured_delay_ms: i32,
+    pub echo_gate_suppressed: bool,
+    pub echo_gate_reason: String,
+    pub echo_gate_hangover_ms: u32,
+    pub echo_gate_barge_in_active: bool,
+    pub echo_gate_holding: bool,
+    pub echo_gate_suppressed_frames: u64,
+    pub echo_gate_barge_in_count: u64,
+    pub echo_gate_last_barge_in_reason: String,
+    pub echo_ref_rms: f64,
     /// idle, running, or error.
     pub state: String,
     /// granted, denied, undetermined, unavailable, or unknown.
@@ -205,4 +215,23 @@ impl CascadedAudioEvent {
             ..Default::default()
         }
     }
+}
+
+/// Flat on-device Fast-Path decision and emergency-stop event emitted by `FastPathWorker`.
+#[derive(Clone, Default, serde::Serialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct FastPathAudioEvent {
+    /// `"fastpath_hit" | "fastpath_enrich" | "fastpath_miss" | "emergency_stop"`
+    pub kind: String,
+    pub utterance_id: String,
+    pub action_kind: String,
+    pub entity_id: String,
+    pub control_id: String,
+    pub value_json: String,
+    pub top_k_json: String,
+    pub confidence: f64,
+    pub early_exit: bool,
+    pub rewind_from_sample_16k: u64,
+    pub generation: u64,
+    pub reason: String,
 }

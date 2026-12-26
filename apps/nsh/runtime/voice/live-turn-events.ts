@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { replyTextLanguage } from "@super-looi/runtime/agent/language";
 import { type VoiceConversationMessage } from "@super-looi/runtime/telemetry";
 import type { NormalizedRealtimeEvent } from "./protocol.js";
+import { matchDeterministicPanelCommand } from "./tools/intelligent-ui.js";
 import { type RealtimeItem } from "@openai/agents-realtime";
+import { logVoiceDiag } from "./echo-diag.js";
 
 export async function handleTurnEvent(this: SessionRuntime, normalized: NormalizedRealtimeEvent, responseId: string): Promise<boolean> {
   if (normalized.kind === "text_delta") {
@@ -40,22 +42,39 @@ export async function handleTurnEvent(this: SessionRuntime, normalized: Normaliz
     normalized.kind === "user_transcription_started"
   ) {
     this.options.onWakeAudioObserved?.({ speechDetected: true });
+    const audioStatus = this.options.audio.status();
+    this.lastAudioStatus = audioStatus;
     const audiblePlayback =
       this.phase === "speaking" ||
       this.audioPipeline.hasPendingOutputFrames ||
-      this.options.audio.status().queuedPlaybackMs > 0;
+      audioStatus.queuedPlaybackMs > 0;
     const isMoss = this.options.protocol.providerId === "moss";
     const isNewUtterance =
       normalized.kind === "user_speech_started" ||
       this.turnActivity !== "user_speaking";
     if (isNewUtterance) {
       ++this.utteranceSeq;
+      ++this.ingressSeq;
+      this.activeUserTurnId = `u_${this.ingressSeq}`;
+      // Clear restricted notice tool lock ONLY when a genuine new user utterance begins.
+      this.restrictedUntilNextUserTurn = false;
+      this.pendingRestrictedNoticeResponse = false;
+      this.dropCancelledOnUserTurnNotices();
       this.utteranceReceiver = this.muted ? undefined : this.options.transcriptReceiver?.();
       if (normalized.itemId && !this.transcriptReceivers.has(normalized.itemId)) {
         this.transcriptReceivers.set(normalized.itemId, this.utteranceReceiver);
       }
       this.currentUtteranceTranscript = "";
       this.pendingAutoResponseCancel = false;
+      this.fastPathTurnResolved = false;
+      if (this.purpose === "conversation" && !this.muted && this.options.fastPathEnabled) {
+        this.fastPathHoldActive = true;
+        try {
+          this.options.audio.setFastpathHold?.(true);
+        } catch {
+          this.fastPathHoldActive = false;
+        }
+      }
       if (this.turnWaterfallNote) {
         this.turnWaterfallNote = "";
         void this.syncInstructions().catch((error) => {
@@ -63,6 +82,18 @@ export async function handleTurnEvent(this: SessionRuntime, normalized: Normaliz
         });
       }
       // MOSS is full duplex; speech_started alone does not interrupt active speech.
+      logVoiceDiag(
+        "speech_started",
+        {
+          provider: this.options.protocol.providerId,
+          itemId: normalized.itemId ?? "",
+          responseId: this.responseId,
+          audiblePlayback,
+          interruptedSpeaking: !isMoss && audiblePlayback,
+          utteranceSeq: this.utteranceSeq,
+        },
+        this.lastAudioStatus,
+      );
       this.options.onUserSpeechStarted?.({
         interruptedSpeaking: !isMoss && audiblePlayback,
       });
@@ -85,6 +116,12 @@ export async function handleTurnEvent(this: SessionRuntime, normalized: Normaliz
       this.startUserSpeakingWatchdog();
     }
   } else if (normalized.kind === "user_speech_stopped") {
+    if (this.fastPathHoldActive && !this.fastPathHitPending) {
+      this.fastPathHoldActive = false;
+      try {
+        this.options.audio.setFastpathHold?.(false);
+      } catch {}
+    }
     if (normalized.itemId && !normalized.transcriptionFinal && !this.transcriptReceivers.has(normalized.itemId)) {
       this.transcriptReceivers.set(normalized.itemId, this.utteranceReceiver);
     }
@@ -94,6 +131,17 @@ export async function handleTurnEvent(this: SessionRuntime, normalized: Normaliz
       this.userTranscript = this.currentUtteranceTranscript;
       this.publish({ userTranscript: this.userTranscript });
     }
+    logVoiceDiag(
+      "speech_stopped",
+      {
+        provider: this.options.protocol.providerId,
+        itemId: normalized.itemId ?? "",
+        responseId: this.responseId,
+        transcriptionFinal: normalized.transcriptionFinal === true,
+        transcriptLen: normalized.transcript?.trim().length ?? 0,
+      },
+      this.lastAudioStatus,
+    );
     if (
       this.purpose === "conversation" &&
       normalized.transcriptionFinal === true
@@ -109,6 +157,11 @@ export async function handleTurnEvent(this: SessionRuntime, normalized: Normaliz
           ++this.utteranceSeq;
         }
         const utterance = this.currentUtteranceTranscript;
+        if (this.fastPathTurnResolved) {
+          this.fastPathTurnResolved = false;
+          if (normalized.itemId) this.transcriptReceivers.delete(normalized.itemId);
+          return false;
+        }
         if (utterance && this.evaluatedUtteranceSeq !== this.utteranceSeq) {
           const seq = this.utteranceSeq;
           this.evaluatedUtteranceSeq = seq;
@@ -153,11 +206,119 @@ export async function handleTurnEvent(this: SessionRuntime, normalized: Normaliz
               return false;
             }
           }
-          if (this.options.assembleVoiceTurn) {
-            const draft = await this.options.assembleVoiceTurn(utterance);
+          const panelCmd = matchDeterministicPanelCommand(utterance);
+          if (panelCmd && this.options.intelligentUi) {
+            const turnId = this.activeUserTurnId || `u_${this.ingressSeq || seq}`;
+            const outcome = await this.executeDeterministicPanelCommand(
+              panelCmd,
+              turnId,
+              this.ingressSeq,
+            );
             if (this.disposed || seq !== this.utteranceSeq) return false;
-            const nextWaterfall = draft.contextBlocks
-              .map((block) => block.text.trim())
+            if (outcome.executed) {
+              const hadActiveResponse =
+                this.responseInProgress ||
+                this.phase === "speaking" ||
+                this.audioPipeline.bufferedOutputBytes > 0 ||
+                this.options.audio.status().queuedPlaybackMs > 0;
+              this.silenceSince = Date.now();
+              this.turnActivity = "waiting_user";
+              this.applyInterrupt("manual", { preservePluginServo: true });
+              if (!hadActiveResponse) {
+                this.pendingAutoResponseCancel = true;
+              }
+              if (outcome.spokenText && !this.muted) {
+                this.enqueueNotice({
+                  id: `iui_cmd_${randomUUID()}`,
+                  spokenText: outcome.spokenText,
+                  delivery: "interrupt",
+                  verbatim: true,
+                });
+              } else if (!this.discardOutput && this.toolsRunning === 0) {
+                this.resumeWaiting();
+              }
+              return false;
+            }
+          }
+          let fastPathEnrichBlocks: string[] = [];
+          if (!receiver && this.options.intentRouter) {
+            const fpDecision = await this.options.intentRouter.routeTurn({
+              utterance,
+              channel: "voice",
+              generation: this.options.getAudioGeneration?.() ?? 0,
+              signal: this.sessionAbortController.signal,
+            });
+            if (this.disposed || seq !== this.utteranceSeq) return false;
+            if (fpDecision.mode === "handled") {
+              if (this.turnWaterfallNote) {
+                this.turnWaterfallNote = "";
+                void this.syncInstructions().catch((error) => {
+                  this.failWithCause("context.update", error);
+                });
+              }
+              const hadActiveResponse =
+                this.responseInProgress ||
+                this.phase === "speaking" ||
+                this.audioPipeline.bufferedOutputBytes > 0 ||
+                this.options.audio.status().queuedPlaybackMs > 0;
+              this.silenceSince = Date.now();
+              this.turnActivity = "waiting_user";
+              this.applyInterrupt("manual", { preservePluginServo: true });
+              const spokenReply = fpDecision.spokenReply?.trim();
+              if (!hadActiveResponse) {
+                this.pendingAutoResponseCancel = true;
+              }
+              if (spokenReply) {
+                if (this.options.audio.speakSystemTts) {
+                  try {
+                    this.options.audio.speakSystemTts(
+                      `fp_${randomUUID()}`,
+                      spokenReply,
+                      this.conversationLanguage,
+                    );
+                  } catch {
+                    this.enqueueNotice({
+                      id: `fastpath_${randomUUID()}`,
+                      spokenText: spokenReply,
+                      delivery: "interrupt",
+                      verbatim: true,
+                    });
+                  }
+                } else {
+                  this.enqueueNotice({
+                    id: `fastpath_${randomUUID()}`,
+                    spokenText: spokenReply,
+                    delivery: "interrupt",
+                    verbatim: true,
+                  });
+                }
+              }
+              if (!this.discardOutput && this.toolsRunning === 0) {
+                this.resumeWaiting();
+              }
+              return false;
+            }
+            if (fpDecision.mode === "enrich") {
+              fastPathEnrichBlocks = fpDecision.contextBlocks
+                .map((block) => block.text.trim())
+                .filter(Boolean);
+            }
+          }
+          if (this.options.assembleVoiceTurn || fastPathEnrichBlocks.length > 0) {
+            const draft = this.options.assembleVoiceTurn
+              ? await this.options.assembleVoiceTurn(utterance)
+              : { contextBlocks: [], ephemeralImages: [] };
+            if (this.disposed || seq !== this.utteranceSeq) return false;
+            const baseNotes =
+              fastPathEnrichBlocks.length > 0
+                ? fastPathEnrichBlocks
+                : this.turnWaterfallNote
+                  ? [this.turnWaterfallNote]
+                  : [];
+            const nextWaterfall = [
+              ...baseNotes,
+              ...draft.contextBlocks.map((block) => block.text.trim()),
+            ]
               .filter(Boolean)
               .join("\n");
             if (nextWaterfall !== this.turnWaterfallNote) {
@@ -209,6 +370,7 @@ export async function handleTurnEvent(this: SessionRuntime, normalized: Normaliz
       } else if (this.activeSpokenNotice) {
         const completedNotice = this.activeSpokenNotice;
         this.activeSpokenNotice = undefined;
+        // Keep `restrictedUntilNextUserTurn` intact across secondary responses until next user speech.
         this.resolveSpokenNotice(completedNotice, { completed: true });
       }
       if (
@@ -222,12 +384,31 @@ export async function handleTurnEvent(this: SessionRuntime, normalized: Normaliz
       }
     }
   } else if (normalized.kind === "tool_calls") {
+    const isRestrictedTurn = Boolean(
+      this.restrictedUntilNextUserTurn ||
+        this.pendingRestrictedNoticeResponse ||
+        this.activeSpokenNotice?.disallowTools ||
+        this.activeSpokenNotice?.kind === "iui_choice" ||
+        this.activeSpokenNotice?.kind === "iui_failure" ||
+        (responseId && this.restrictedNoticeResponseIds.has(responseId)),
+    );
     if (responseId) {
+      if (isRestrictedTurn) {
+        this.markRestrictedNoticeResponse(responseId);
+        this.transport.blockContinuationForResponse(responseId);
+        this.restrictedUntilNextUserTurn = true;
+        this.pendingRestrictedNoticeResponse = false;
+      } else {
+        this.bindResponseToCurrentTurn(responseId);
+      }
       if (this.toolCallResponseIds.size >= 128) {
         const oldest = this.toolCallResponseIds.values().next().value;
         if (oldest !== undefined) this.toolCallResponseIds.delete(oldest);
       }
       this.toolCallResponseIds.add(responseId);
+    }
+    for (const call of normalized.calls) {
+      this.recordToolCallResponse(call.callId, responseId, isRestrictedTurn);
     }
     if (this.turnActivity === "waiting_user") {
       this.turnActivity = "awaiting_reply";
@@ -283,5 +464,13 @@ export function enterSpeaking(this: SessionRuntime, responseId: string): void {
   this.speakingDrainStartedAt = 0;
   this.audioStartedResponseId = responseId;
   this.phase = "speaking";
+  logVoiceDiag(
+    "response_audio_started",
+    {
+      provider: this.options.protocol.providerId,
+      responseId,
+    },
+    this.lastAudioStatus,
+  );
   this.publish({ phase: "speaking", error: "" });
 }

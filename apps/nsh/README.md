@@ -1,6 +1,6 @@
 # Super LOOI NSH app
 
-固定 NSH 0.9.0 / `24aaed6cad66d4456cbaae5145694dd9c1aafae0`，Rust typed class + TSX。桌宠主页提供圆眼表情、文字对话、LIVE 语音、任务停止与连接入口；管理空间分为模型、家居、底座、任务、定时、插件与设置。Pi Agent Loop 提供文件读写、Shell、用户问答与家居工具；模型由手机直连，模型与语音凭证存系统安全存储。任务与会话保存在本机，支持重开恢复。
+固定 NSH 0.11.0 / `02c8f4fbae450c705340178e1ce34e49a44961c8`，Rust typed class + TSX。桌宠主页提供圆眼表情、文字对话、LIVE 语音、任务停止与连接入口；管理空间分为模型、家居、底座、任务、定时、插件与设置。Pi Agent Loop 提供文件读写、Shell、用户问答与家居工具；模型由手机直连，模型与语音凭证存系统安全存储。任务与会话保存在本机，支持重开恢复。
 
 应用图标使用 [`assets/brand/super-looi-app-icon.png`](../../assets/brand/super-looi-app-icon.png)；`nsh.json` 的 `icon` 字段供 NSH 打包时生成 iOS `AppIcon` asset catalog 和 Android launcher 图标。[iOS 模拟器桌面截图](../../docs/artifacts/app-icon/ios-home.png)展示安装后的图标。
 
@@ -16,12 +16,17 @@
 
 ```sh
 # Android：序列号由 adb devices 查看。
-pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts run --target android --device "<ADB_SERIAL>"
+pnpm dev:android --device "<ADB_SERIAL>"
 # iPhone：设备标识由 xcrun devicectl list devices 查看。
 pnpm ios --device "<IPHONE_UDID>"
 ```
 
-iPhone 在根目录 `.env` 配置 `IOS_SIGN_IDENTITY` 与 `IOS_PROVISIONING_PROFILE`。脚本会打包签名，再通过 `devicectl` 安装和运行；无设备参数的 `pnpm ios` / `pnpm mobile` 会提示指定真机。Android 运行使用 NSH 开发宿主。
+iPhone 在根目录 `.env` 配置 `IOS_SIGN_IDENTITY` 与 `IOS_PROVISIONING_PROFILE`。脚本会打包签名，再通过 `devicectl` 安装和运行；无设备参数的 `pnpm ios` / `pnpm mobile` 会提示指定真机。
+
+Android 真机开发运行使用 NSH 开发宿主（`NshDev.apk` / `com.longbridge.nsh.DevActivity`），通过 `adb reverse` 连接本机开发服务与本地插件源（`38371` 端口），因此需要保持终端进程和 USB 连接运行：
+- `run --target android` 安装开发版 Super LOOI Dev（`com.superlooi.app.dev`，debug 签名）。它与正式版 Super LOOI（`com.superlooi.app`）可同时安装，分别保存账号、权限和应用数据。
+- 手机上若同时看到 `com.longbridge.nsh.host`，它是 NSH 官方运行 `nsh test --target android` 等测试时使用的共享测试宿主，无需手动卸载。
+- 如需拔掉数据线独立运行的安装包，请使用下方的 `package --target android` 命令。
 
 生成带项目图标的应用包：
 
@@ -32,7 +37,24 @@ pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts package --ta
 
 Android 正式打包默认读取 `~/.config/super-looi/android-release/release.p12`（密钥别名 `super-looi`）和同目录的 `password` 文件。迁移构建机时，从安全备份恢复这两个文件，并限制为仅当前用户可读。也可以通过 `ANDROID_RELEASE_KEYSTORE` 指定密钥库绝对路径，通过 `NSH_KEYSTORE_PASSWORD` 提供口令。打包脚本会校验 APK 签名及正式证书的 SHA-256 指纹。
 
-旧调试包切换到正式签名时，Android 会因证书不同拒绝覆盖安装。请先导出需要保留的数据，再卸载旧包并安装正式包；卸载会清除应用私有数据。此后相同包名、相同发布证书且构建号递增的 APK 可通过应用内更新入口交给系统覆盖安装。
+旧调试包与正式签名包之间互相切换时，Android 会因证书不同或 `versionCode` 降级拒绝覆盖安装。请先导出需要保留的数据，再卸载旧包并重新安装；卸载会清除应用私有数据。此后相同包名、相同发布证书且构建号递增的 APK 可通过应用内更新入口交给系统覆盖安装。
+
+## Orca 桌面联动与远程具身共享模式
+
+配对桌面端 Orca 插件（[`integrations/orca-plugin`](../../integrations/orca-plugin)）后，可在手机端 **插件 → Orca 桌面联动** 中开启 **「远程具身托管模式」**，将手机摄像头（前置/后置）与 LOOI 底座控制共享给上游桌面端或本地 Agent（如 Codex、机械臂脚本）：
+
+- 非托管模式或 App 切后台时，手机端自动锁定摄像头与底座运动指令（仅放行只读状态查询、急停与关闭流）；断连、切后台或连续伺服超时（Watchdog）自动关闭 WebRTC 会话并急停底座。
+- 桌面端 Orca 工作台通过现有加密 WebSocket 交换 SDP/ICE 信令后，直连手机端原生 Rust `str0m` WebRTC（iOS VideoToolbox / Android MediaCodec 硬编 H.264 15~60fps + 双向 Opus/AEC3 音频 + 无序 `"teleop"` DataChannel 遥控）；单帧抓拍继续保留给 Agent/CLI 按需调用。
+- 本地 Agent 可直接调用 [`integrations/orca-plugin/bin/super-looi-bridge.mjs`](../../integrations/orca-plugin/bin/super-looi-bridge.mjs) CLI（完整命令见 [`integrations/orca-plugin/SKILL.md`](../../integrations/orca-plugin/SKILL.md)）：
+
+```sh
+node integrations/orca-plugin/bin/super-looi-bridge.mjs embodied status
+node integrations/orca-plugin/bin/super-looi-bridge.mjs camera snap --facing front --out /tmp/looi.jpg
+node integrations/orca-plugin/bin/super-looi-bridge.mjs webrtc status
+node integrations/orca-plugin/bin/super-looi-bridge.mjs body move forward --ms 450
+node integrations/orca-plugin/bin/super-looi-bridge.mjs body head 35
+node integrations/orca-plugin/bin/super-looi-bridge.mjs body stop
+```
 
 Linux Shell 的构建依赖和平台实现见 [Linux Shell 说明](../../docs/nsh-linux-shell.md)。
 
@@ -81,7 +103,7 @@ pnpm --filter @super-looi/nsh ios --device "<IPHONE_UDID>"
 
 `CredentialVault.backend()` 在真实平台分别返回 `ios-keychain`、`macos-keychain`、`android-keystore`、`linux-secret-service`。宿主声明的 OS 与编译平台不同时（例如 macOS 上的移动 UI 无头测试），返回 `emulated-memory`：凭据由当前 VM 的 locals 持有，同 VM 重开可读，不同 VM 相互隔离，VM 结束后释放，不访问宿主系统凭据库。桌面实际存储回归使用专用 `probe` 槽位，运行 `cargo test --manifest-path apps/nsh/Cargo.toml desktop_system_store_round_trip -- --ignored`，覆盖缺失、Unicode、重开、覆盖更新和幂等删除。
 
-权限、`allowBackup`、`Info.plist`、iOS `linkerArgs`、Android 组件（含初始化 `SuperLooiInitProvider`）与本地构建的 Android AAR 库（`.nsh/android/super-looi-native.aar`，含 Java 字节码、`jni/<abi>/*.so` 与 Linux assets）均由 `nsh.json` 及 `Cargo.toml` 的 `[package.metadata.nsh]` 原生配置承载，iOS 模拟器测试 Keychain 身份（`simulator.xcent`）与开发宿主 `ios.infoPlist` 亦由 NSH `v0.9.0` 原生提供，Rust JNI 桥接统一经 NSH 初始化的 `ndk-context` 获取 `JavaVM` 与 `ClassLoader`，无需自定义 `Application` 子类或 `registerVm` 钩子；`native/plugins.json` 仅保留横屏守卫配置。app 局部 SDK overlay 仅在签名前增量修补 NSH `v0.9.0` 尚未原生提供的横屏 `screenOrientation` 与开发包 `extractNativeLibs="true"`（发行包已由 NSH `#3800` 原生开启），发行包签名校验在 `nsh package` 完成后直接调用真实 `apksigner verify --print-certs` 完成。真机签名仍使用真实 provisioning profile，模拟器身份不能用于发行。
+权限、`allowBackup`、`screenOrientation`、`extractNativeLibs`、默认仅放行 `127.0.0.1` 的 Android 开发宿主明文流量策略、`Info.plist`、iOS `linkerArgs`、iOS 真机运行/测试（`--device` + `--sign`/`--profile`）、Android 组件（含初始化 `SuperLooiInitProvider`）与本地构建的 Android AAR 库（`.nsh/android/super-looi-native.aar`，含 Java 字节码、`jni/<abi>/*.so` 与 Linux assets）均由 `nsh.json` 及 `Cargo.toml` 的 `[package.metadata.nsh]` 原生配置承载，iOS 模拟器测试 Keychain 身份（`simulator.xcent`）与开发宿主 `ios.infoPlist` 亦由 NSH `v0.11.0` 原生提供，Rust JNI 桥接统一经 NSH 初始化的 `ndk-context` 获取 `JavaVM` 与 `ClassLoader`，无需自定义 `Application` 子类、Android SDK overlay 或二进制 Manifest 修补；发行包签名校验在 `nsh package` 完成后直接调用真实 `apksigner verify --print-certs` 完成。真机签名仍使用真实 provisioning profile，模拟器身份不能用于发行。
 
 `App.tsx` 整页测试在 `tests/app_ui.rs` 中通过 Rust `Headless` 配置私有临时目录；普通 TSX headless `open()` 不提供数据目录，`App.test.tsx` 仅测试不依赖原生存储的国际化格式化。Android UI 验证采用独立系统 UiAutomation instrumentation（`scripts/verify-android-ui.mjs`）。
 

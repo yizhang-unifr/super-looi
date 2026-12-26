@@ -46,6 +46,27 @@ export interface CascadedTickSnapshot {
   events: CascadedAudioEvent[];
 }
 
+export type FastPathAudioEventKind =
+  | "fastpath_hit"
+  | "fastpath_enrich"
+  | "fastpath_miss"
+  | "emergency_stop";
+
+export interface FastPathAudioEvent {
+  kind: FastPathAudioEventKind | string;
+  utteranceId: string;
+  actionKind: string;
+  entityId: string;
+  controlId: string;
+  valueJson: string;
+  topKJson: string;
+  confidence: number;
+  earlyExit: boolean;
+  rewindFromSample16k: number;
+  generation: number;
+  reason: string;
+}
+
 export interface VoiceAudioPort {
   requestPermission(): string;
   start(capture: boolean): void;
@@ -81,6 +102,15 @@ export interface VoiceAudioPort {
   cancelModelDownload?(modelId: string): void;
   inspectModelDir?(requestJson: string): string;
   deleteModelDir?(virtualDir: string): void;
+  setFastpathModel?(bytesOrBase64: Uint8Array | string): { ok: boolean; reason?: string } | void;
+  pushFastpathIndex?(indexJson: string): { ok: boolean; reason?: string } | void;
+  setFastpathHold?(enabled: boolean): void;
+  drainFastpathEvents?(): FastPathAudioEvent[];
+  takeWakeRewindPackets?(fromSample16k: number): Array<{
+    pcm: Uint8Array;
+    timestampMs: number;
+    sampleRate: number;
+  }>;
   drainCapture(): Array<{
     pcm: Uint8Array;
     timestampMs: number;
@@ -96,8 +126,19 @@ export interface VoiceAudioPort {
     aecDelayMs?: number;
     aecErleDb?: number;
     aecDetail?: string;
+    aecMeasuredDelayMs?: number;
+    echoGateSuppressed?: boolean;
+    echoGateReason?: string;
+    echoGateHangoverMs?: number;
+    echoGateBargeInActive?: boolean;
+    echoGateHolding?: boolean;
+    echoGateSuppressedFrames?: number;
+    echoGateBargeInCount?: number;
+    echoGateLastBargeInReason?: string;
+    echoRefRms?: number;
     state: string;
     permission: string;
+    route?: string;
     error: string;
     errorCode?: string;
     wakeFocus?: string;
@@ -159,6 +200,7 @@ export interface VoiceState {
 
 export interface VoiceProactiveNotice {
   id: string;
+  readonly voiceOnly?: boolean;
   taskId?: string;
   traceContext?: TraceContext;
   spokenText: string;
@@ -166,6 +208,12 @@ export interface VoiceProactiveNotice {
   delivery?: "when_idle" | "interrupt";
   readonly verbatim?: boolean;
   readonly respectQuietHours?: boolean;
+  readonly connectionId?: string;
+  readonly kind?: "iui_choice" | "iui_failure" | "standard";
+  readonly disallowTools?: boolean;
+  readonly skipContextLedger?: boolean;
+  readonly cancelOnUserTurn?: boolean;
+  readonly suppressWhenMuted?: boolean;
   onResult?: (result: { readonly completed: boolean; readonly interruptedReason?: string }) => void;
 }
 
@@ -283,4 +331,6 @@ export interface VoiceRuntimeOptions {
     text: string,
   ) => Promise<(Exclude<UserTurnBailResult, undefined> & { readonly pluginId?: string }) | undefined>;
   assembleVoiceTurn?: (text: string) => Promise<AiTurnDraft>;
+  intentRouter?: import("./intent-router.js").IntentRouter;
+  emergencyStopBody?: () => void | Promise<unknown>;
 }

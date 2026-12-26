@@ -28,8 +28,10 @@ import type { VoiceSession } from "./session.js";
 import { VoiceConversationWindow } from "./conversation-window.js";
 import { VoiceContextLedger } from "./context-brief.js";
 import { VoiceSocketPrewarmer } from "./socket-prewarmer.js";
+import { logVoiceDiag } from "./echo-diag.js";
 import { createVoiceToolDefinitions } from "./tools/definitions.js";
 import { VoiceHomeReferences } from "./tools/home.js";
+import type { IntelligentUiVoiceToolPort } from "./tools/intelligent-ui.js";
 import { describeVoiceFailure, nativeAudioFailure } from "./failure.js";
 import type { VoiceConversationMessage, VoiceSessionFailure } from "@super-looi/runtime/telemetry";
 import {
@@ -45,7 +47,11 @@ import {
   resolveStandbyTtsRoute,
 } from "./standby-broadcast.js";
 import { createTimeoutError } from "./timeout.js";
+import { VoiceAudioPipeline, pcm16Rms } from "./audio-pipeline.js";
+import type { IntentRouter } from "./intent-router.js";
+import type { PluginTurnContextBlock } from "../plugins/shared-types.js";
 import type {
+  FastPathAudioEvent,
   VoiceAudioPort,
   VoiceProactiveNotice,
   VoiceRuntimeOptions,
@@ -68,6 +74,8 @@ export interface CascadedStageState {
 }
 
 const STANDBY_POLL_MS = 25;
+const WAKE_EVAL_TICK_MS = 20;
+const WAKE_EVAL_TIMEOUT_MS = 3_000; // Covers up to 2.8s multi-word post-wake commands; native FastPathWorker bails out in 640ms on silence or earlier via streaming early-exit.
 const PERMISSION_POLL_MS = 250;
 const MODEL_PROGRESS_THROTTLE_MS = 100;
 const INTERRUPTED_BADGE_HOLD_MS = 3_000;
@@ -91,6 +99,7 @@ export class VoiceRuntime {
   private readonly credentials: VoiceCredentialStore;
   private readonly wakeAck: WakeAckController;
   private readonly wakeAckTts: TtsBackend;
+  private lastAudioStatus?: ReturnType<VoiceAudioPort["status"]>;
   private providerId: string;
   private protocol?: RealtimeProtocolAdapter;
   private state: VoiceState;
@@ -133,6 +142,13 @@ export class VoiceRuntime {
   private cachedPreviewInput?: Uint8Array;
   private previewInputLoad?: Promise<Uint8Array>;
   private wakeDoaTimer?: ReturnType<typeof setTimeout>;
+  private wakeEvalTimer?: ReturnType<typeof setTimeout>;
+  private wakeEvalAbort?: AbortController;
+  private wakeEvalSeq = 0;
+  private latestAudioGeneration = 0;
+  private fastPathIndexReady = false;
+  private lastPushedFastPathIndexJson = "";
+  private fastPathIndexUnsub?: () => void;
   private bufferedWakeEvent?: {
     readonly wakeWord: string;
     readonly wakeSeq?: number;
@@ -140,6 +156,129 @@ export class VoiceRuntime {
     readonly wakeDoaSeq?: number;
   };
   private closed = false;
+  private intelligentUiPort?: IntelligentUiVoiceToolPort;
+  private activeConnectionId = "";
+  private activeConversationId = "";
+
+  setIntelligentUiPort(port: IntelligentUiVoiceToolPort | undefined): void {
+    this.intelligentUiPort = port;
+  }
+
+  holdIdleForActive(durationMs: number): void {
+    if (this.closed) return;
+    if (this.session?.sessionPurpose === "conversation" && !this.session.isDisposed) {
+      this.session.holdIdleFor(durationMs);
+    }
+  }
+
+  isConnectionActive(connectionId: string, conversationId: string): boolean {
+    if (this.closed) return false;
+    if (!this.session || this.session.isDisposed || this.session.sessionPurpose !== "conversation") {
+      return false;
+    }
+    return (
+      this.activeConnectionId === connectionId &&
+      this.activeConversationId === conversationId
+    );
+  }
+
+  async submitIntelligentUiChoice(req: {
+    readonly sid: string;
+    readonly actionId: string;
+    readonly origin: {
+      readonly kind: "voice";
+      readonly conversationId: string;
+      readonly connectionId: string;
+      readonly turnId: string;
+      readonly providerId: string;
+      readonly ingressSeq?: number;
+    };
+    readonly values: Record<string, unknown>;
+    readonly summaryText: string;
+    readonly spokenText?: string;
+  }): Promise<{ status: "accepted" | "completed"; error?: { stage: string; code: string; reason: string } }> {
+    if (!this.isConnectionActive(req.origin.connectionId, req.origin.conversationId)) {
+      return {
+        status: "completed",
+        error: {
+          stage: "ui.submit",
+          code: "E_CONNECTION_CLOSED",
+          reason: "originating voice connection is no longer active",
+        },
+      };
+    }
+    const active = this.session;
+    if (!active || active.isDisposed) {
+      return {
+        status: "completed",
+        error: {
+          stage: "ui.submit",
+          code: "E_CONNECTION_CLOSED",
+          reason: "voice session is disposed",
+        },
+      };
+    }
+    // Record once in VoiceContextLedger and immediately push `session.update` decoupled from spoken notice
+    // so OpenAI/Doubao/MOSS always receive the updated context even if speech is cancelled by barge-in.
+    this.contextLedger.record(req.summaryText);
+    active.updateContextNote(this.contextLedger.render(), true);
+    if (active.isMuted) {
+      return { status: "completed" };
+    }
+    const spokenText =
+      req.spokenText?.trim() ||
+      ((this.options.defaultLanguage?.() ?? "zh-CN") === "en-US"
+        ? "Got your choices from the panel."
+        : "已收到你在屏幕上的选择。");
+    // Bind `connectionId` + `onResult` so disconnects never replay across reconnects,
+    // pass `skipContextLedger: true` to avoid double ledger write or duplicate `session.update`,
+    // and disallow all tools during this acknowledgement turn.
+    active.enqueueNotice({
+      id: `iui_choice_${req.sid}_${req.actionId}`,
+      spokenText,
+      contextNote: req.summaryText,
+      skipContextLedger: true,
+      connectionId: req.origin.connectionId,
+      kind: "iui_choice",
+      disallowTools: true,
+      cancelOnUserTurn: true,
+      suppressWhenMuted: true,
+      delivery: "when_idle",
+      verbatim: false,
+      onResult: () => {},
+    });
+    return { status: "accepted" };
+  }
+
+  notifyIntelligentUiFailure(req: {
+    readonly sid: string;
+    readonly origin: {
+      readonly kind: "voice";
+      readonly conversationId: string;
+      readonly connectionId: string;
+      readonly turnId: string;
+      readonly providerId: string;
+      readonly ingressSeq?: number;
+    };
+    readonly failure: { stage: string; code: string | number; reason: string };
+    readonly spokenFact: string;
+  }): void {
+    if (!this.isConnectionActive(req.origin.connectionId, req.origin.conversationId)) return;
+    const active = this.session;
+    if (!active || active.isDisposed || active.isMuted) return;
+    active.enqueueNotice({
+      id: `iui_fail_${req.sid}`,
+      spokenText: req.spokenFact,
+      connectionId: req.origin.connectionId,
+      kind: "iui_failure",
+      disallowTools: true,
+      cancelOnUserTurn: true,
+      suppressWhenMuted: true,
+      delivery: "when_idle",
+      verbatim: true,
+      onResult: () => {},
+    });
+  }
 
   toolInventory() {
     if (this.session && !this.session.isDisposed) {
@@ -154,6 +293,17 @@ export class VoiceRuntime {
       controlBody: this.options.controlBody,
       home: home && { runtime: home, references: new VoiceHomeReferences() },
       schedule: this.options.schedule?.(),
+      ...(this.intelligentUiPort
+        ? {
+            intelligentUi: {
+              port: this.intelligentUiPort,
+              conversationId: this.conversation?.id ?? "",
+              connectionId: this.activeConnectionId || "preview_inventory",
+              locale: () => this.options.defaultLanguage?.() ?? "zh-CN",
+              providerId: () => this.providerId,
+            },
+          }
+        : {}),
       pluginTools: this.options.pluginVoiceTools?.(),
     });
     return { source: "configured" as const, tools: tools.map((tool) => describeTool(tool.schema)) };
@@ -170,6 +320,25 @@ export class VoiceRuntime {
       audio: options.audio,
       cacheDir: options.wakeAckCacheDir?.trim() || undefined,
       observeWindowMs: options.wakeAckObserveWindowMs,
+      onEvent: (event) => {
+        if (event.kind === "synthesis_finished") return;
+        logVoiceDiag(
+          "wake_ack",
+          {
+            kind: event.kind,
+            ...(event.kind === "played_cached_voice"
+              ? { phrase: event.phrase, durationMs: event.durationMs }
+              : event.kind === "played_system_tts"
+                ? { phrase: event.phrase }
+                : event.kind === "played_soft_chime" || event.kind === "interrupted"
+                  ? { reason: event.reason }
+                  : event.kind === "armed"
+                    ? { mode: event.mode }
+                    : {}),
+          },
+          this.lastAudioStatus,
+        );
+      },
     });
     this.wakeAckTts = new TtsBackend({
       audio: options.audio,
@@ -241,7 +410,77 @@ export class VoiceRuntime {
     if (this.modelManager) {
       void this.cascadedModelsStatus().catch(() => {});
     }
+    if (options.intentRouter) {
+      this.fastPathIndexUnsub = options.intentRouter.onIndexChanged(() => {
+        this.syncFastPathIndexFromRouter();
+      });
+      this.syncFastPathIndexFromRouter();
+    }
     this.syncWakeAckProfile();
+  }
+
+  isFastPathGenerationCurrent(generation: number): boolean {
+    return generation === this.latestAudioGeneration;
+  }
+
+  setFastPathIndexReady(ready: boolean): void {
+    this.fastPathIndexReady = ready;
+  }
+
+  syncFastPathIndexFromRouter(): void {
+    const router = this.options.intentRouter;
+    if (!router || this.closed) return;
+    try {
+      const packs = router.listPacks();
+      const indexJson = router.compileFastPathNativeIndexJson();
+      if (indexJson === this.lastPushedFastPathIndexJson) {
+        return;
+      }
+      const res = this.options.audio.pushFastpathIndex?.(indexJson);
+      if (res && typeof res === "object" && "ok" in res && res.ok === false) {
+        this.fastPathIndexReady = false;
+        return;
+      }
+      this.lastPushedFastPathIndexJson = indexJson;
+      this.fastPathIndexReady = packs.length > 0;
+    } catch {
+      this.fastPathIndexReady = false;
+    }
+  }
+
+  private isFastPathWakeEvalArmed(): boolean {
+    return (
+      typeof this.options.audio.drainFastpathEvents === "function" &&
+      this.fastPathIndexReady
+    );
+  }
+
+  private acceptAudioGeneration(generation: number): void {
+    if (generation > this.latestAudioGeneration) {
+      this.latestAudioGeneration = generation;
+    }
+  }
+
+  private handleEmergencyStop(generation: number, _reason: string): void {
+    this.latestAudioGeneration = Math.max(this.latestAudioGeneration + 1, generation);
+    this.wakeAck.cancel("emergency_stop");
+    this.abortStandbyTts();
+    this.cancelWakeEval();
+    if (this.session && !this.session.isDisposed) {
+      if (this.state.phase === "connecting") {
+        this.endSession();
+      } else {
+        const active = this.session as VoiceSession & {
+          applyInterrupt?: (trigger?: "manual" | "server_vad") => void;
+        };
+        if (typeof active.applyInterrupt === "function") {
+          active.applyInterrupt("manual");
+        } else {
+          active.interrupt("manual");
+        }
+      }
+    }
+    void Promise.resolve(this.options.emergencyStopBody?.()).catch(() => {});
   }
 
   private isLocalAsrReady(): boolean {
@@ -525,7 +764,7 @@ export class VoiceRuntime {
       this.settleNotice(notice, "runtime_closed");
       return;
     }
-    if (notice.contextNote) {
+    if (notice.contextNote && !notice.skipContextLedger) {
       this.contextLedger.record(notice.contextNote);
     }
     if (this.session?.sessionPurpose === "conversation") {
@@ -762,6 +1001,10 @@ export class VoiceRuntime {
    *   back to `muted_broadcast` only for realtime-only providers without HTTP TTS.
    */
   async announceProactive(request: ProactiveSpeakRequest): Promise<ProactiveSpeakOutcome> {
+    const { signal } = request;
+    if (signal?.aborted) {
+      return { completed: false, channel: "none", interruptedReason: "speech_cancelled" };
+    }
     const text = request.spokenText.trim();
     if (this.closed) {
       return { completed: false, channel: "none", interruptedReason: "voice_closed" };
@@ -789,8 +1032,10 @@ export class VoiceRuntime {
         this.proactiveFollowUpTimer = undefined;
       }
       const result = await new Promise<{ readonly completed: boolean; readonly interruptedReason?: string }>((resolve) => {
-        existing.enqueueNotice({
+        const cancel = () => existing.cancelNotice(notice);
+        const notice: VoiceProactiveNotice = {
           id: request.id,
+          voiceOnly: request.voiceOnly,
           taskId: request.taskId,
           traceContext: request.traceContext,
           spokenText: text,
@@ -798,8 +1043,13 @@ export class VoiceRuntime {
           delivery: request.delivery,
           verbatim: request.verbatim,
           respectQuietHours: request.respectQuietHours,
-          onResult: resolve,
-        });
+          onResult: (outcome) => {
+            signal?.removeEventListener("abort", cancel);
+            resolve(outcome);
+          },
+        };
+        signal?.addEventListener("abort", cancel, { once: true });
+        existing.enqueueNotice(notice);
       });
       if (
         result.completed &&
@@ -869,6 +1119,7 @@ export class VoiceRuntime {
       const result = await new Promise<{ readonly completed: boolean; readonly interruptedReason?: string }>((resolve) => {
         active.enqueueNotice({
           id: request.id,
+          voiceOnly: request.voiceOnly,
           taskId: request.taskId,
           traceContext: request.traceContext,
           spokenText: text,
@@ -934,11 +1185,13 @@ export class VoiceRuntime {
       this.publish({
         phase: "speaking",
         muted: true,
-        transcript: text,
+        transcript: request.voiceOnly ? "" : text,
         error: "",
       });
 
       let outcome: Awaited<ReturnType<typeof playStandbyDirectTts>>;
+      const cancel = () => controller.abort();
+      signal?.addEventListener("abort", cancel, { once: true });
       try {
         outcome = await playStandbyDirectTts({
           ctx: standbyCtx,
@@ -948,6 +1201,7 @@ export class VoiceRuntime {
           isOwner: () => this.standbyTtsAbort === controller,
         });
       } finally {
+        signal?.removeEventListener("abort", cancel);
         const stillOwner = this.standbyTtsAbort === controller;
         if (stillOwner) {
           this.standbyTtsAbort = undefined;
@@ -975,6 +1229,8 @@ export class VoiceRuntime {
 
     // Fallback for realtime-only providers without standalone HTTP TTS (e.g. Doubao).
     const res = await this.speak({
+      signal,
+      voiceOnly: request.voiceOnly,
       spokenText: text,
       contextNote: ledgerEntry,
       delivery: request.delivery,
@@ -997,6 +1253,7 @@ export class VoiceRuntime {
    */
   async speak(options: {
     pluginId?: string;
+    voiceOnly?: boolean;
     spokenText: string;
     contextNote?: string;
     delivery?: "when_idle" | "interrupt";
@@ -1139,6 +1396,7 @@ export class VoiceRuntime {
       const cancel = () => active.cancelNotice(notice);
       const notice: VoiceProactiveNotice = {
         id: `plugin_speak_${randomUUID()}`,
+        voiceOnly: options.voiceOnly,
         spokenText: text,
         contextNote: options.contextNote,
         delivery: options.delivery ?? "when_idle",
@@ -1311,7 +1569,13 @@ export class VoiceRuntime {
         activeVoiceId: undefined,
         error: sessionError,
       });
-      if (this.prewarmActive && !sessionError && !resumeFocus) {
+      if (
+        (this.prewarmActive ||
+          this.isFastPathWakeEvalArmed() ||
+          Boolean(this.options.intentRouter)) &&
+        !sessionError &&
+        !resumeFocus
+      ) {
         this.prewarm();
       }
       this.syncWakeAckProfile();
@@ -1333,8 +1597,19 @@ export class VoiceRuntime {
     }
   }
 
-  async start(options: { fromWakeWord?: boolean; initialMuted?: boolean; openedForBroadcast?: boolean; connectDeadlineMs?: number } = {}): Promise<void> {
+  async start(
+    options: {
+      fromWakeWord?: boolean;
+      initialMuted?: boolean;
+      openedForBroadcast?: boolean;
+      connectDeadlineMs?: number;
+      wakeEvalPromoted?: boolean;
+      wakeEvalRewindFromSample16k?: number;
+      wakeEvalEnrichBlocks?: readonly PluginTurnContextBlock[];
+    } = {},
+  ): Promise<void> {
     if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
+    this.cancelWakeEval();
     this.abortStandbyTts();
     this.clearBroadcastHoldTimer();
     this.clearProactiveFollowUpTimer();
@@ -1409,7 +1684,7 @@ export class VoiceRuntime {
     const history = [...this.conversation.messages];
     const home = this.options.home?.();
     const schedule = this.options.schedule?.();
-    let wakeAckArmed = false;
+    let wakeAckArmed = options.wakeEvalPromoted === true;
     let createdSession: VoiceSession | undefined;
     const armWakeAckOnce = () => {
       if (
@@ -1430,6 +1705,7 @@ export class VoiceRuntime {
         language: initialLanguage,
       });
     };
+    const connectionId = `conn_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const sharedConversationHooks = {
       purpose: "conversation" as const,
       initialLanguage,
@@ -1442,6 +1718,9 @@ export class VoiceRuntime {
       ambientContext: this.options.ambientContext,
       setExpression: this.options.setExpression,
       expressionResolver: this.options.expressionResolver,
+      intelligentUi: this.intelligentUiPort,
+      conversationId,
+      connectionId,
       onUserSpeechStarted: (info: { readonly interruptedSpeaking: boolean }) => {
         this.clearProactiveFollowUpTimer();
         this.options.onUserSpeechStarted?.(info);
@@ -1487,9 +1766,28 @@ export class VoiceRuntime {
       onAudioLevel: this.options.onAudioLevel,
     };
 
+    const initialWaterfallNote = options.wakeEvalEnrichBlocks?.length
+      ? options.wakeEvalEnrichBlocks
+          .map((block) => block.text.trim())
+          .filter(Boolean)
+          .join("\n")
+      : undefined;
+    const sharedFastPathHooks = {
+      intentRouter: this.options.intentRouter,
+      fastPathEnabled: this.isFastPathWakeEvalArmed(),
+      ...(options.wakeEvalRewindFromSample16k !== undefined
+        ? { wakeEvalRewindFromSample16k: options.wakeEvalRewindFromSample16k }
+        : {}),
+      ...(initialWaterfallNote ? { initialTurnWaterfallNote: initialWaterfallNote } : {}),
+      getAudioGeneration: () => this.latestAudioGeneration,
+      acceptAudioGeneration: (gen: number) => this.acceptAudioGeneration(gen),
+      onEmergencyStop: (gen: number, reason: string) => this.handleEmergencyStop(gen, reason),
+    };
+
     const session: VoiceSession = isCascaded
       ? new CascadedVoiceSession({
           ...sharedConversationHooks,
+          ...sharedFastPathHooks,
           fromWakeWord: options.fromWakeWord === true,
           onSystemTtsDone: (utteranceId) => this.wakeAck.notifySystemTtsDone(utteranceId),
           audio: this.createCascadedAudioObserver(this.options.audio),
@@ -1520,6 +1818,7 @@ export class VoiceRuntime {
         })
       : new LiveVoiceSession({
           ...sharedConversationHooks,
+          ...sharedFastPathHooks,
           ...(options.connectDeadlineMs !== undefined ? { connectDeadlineMs: options.connectDeadlineMs } : {}),
           apiKey,
           voiceId: selectedVoiceId,
@@ -1543,7 +1842,11 @@ export class VoiceRuntime {
         });
     createdSession = session;
     this.session = session;
-    this.wakeAck.cancel("session_start");
+    this.activeConnectionId = connectionId;
+    this.activeConversationId = conversationId;
+    if (options.wakeEvalPromoted !== true) {
+      this.wakeAck.cancel("session_start");
+    }
     this.wakeAck.pauseBackgroundSynthesis();
     await session.open();
     if (this.session === session && !session.isDisposed) {
@@ -1566,6 +1869,9 @@ export class VoiceRuntime {
 
   async preview(options: { voiceId?: string; sampleText?: string } = {}): Promise<void> {
     if (this.closed) throw new Error("@looi:runtimeVoiceClosed");
+    if (this.activeConnectionId) {
+      this.intelligentUiPort?.cancelByConnection(this.activeConnectionId, "voice_preview");
+    }
     const isCascaded = this.providerId === "cascaded";
     const protocol = isCascaded ? undefined : this.requireRealtimeProtocol();
     const apiKey = protocol ? this.credentials.resolveApiKey(protocol.providerId) : "";
@@ -1767,6 +2073,7 @@ export class VoiceRuntime {
   endSession(preserveError = "", standbyError = preserveError): void {
     ++this.standbyGeneration;
     this.clearMediaStandbyState();
+    this.cancelWakeEval();
     this.bufferedWakeEvent = undefined;
     if (this.wakeDoaTimer !== undefined) {
       clearTimeout(this.wakeDoaTimer);
@@ -1796,10 +2103,16 @@ export class VoiceRuntime {
         ? this.prePreviewTranscript
         : undefined;
     this.prePreviewTranscript = undefined;
+    const prevConnectionId = this.activeConnectionId;
+    this.activeConnectionId = "";
+    this.activeConversationId = "";
+    if (prevConnectionId) {
+      this.intelligentUiPort?.cancelByConnection(prevConnectionId, "voice_disconnected");
+    }
     this.session = undefined;
     if (active) {
       for (const pending of active.takePendingNotices()) {
-        if (pending.onResult) {
+        if (pending.onResult || pending.connectionId) {
           this.settleNotice(pending, preserveError || "session_ended");
         } else {
           this.pushPendingNotice(pending);
@@ -1917,6 +2230,7 @@ export class VoiceRuntime {
     ++this.standbyGeneration;
     this.clearMediaStandbyState();
     this.standbyPreparing = undefined;
+    this.cancelWakeEval();
     this.bufferedWakeEvent = undefined;
     if (this.wakeDoaTimer !== undefined) {
       clearTimeout(this.wakeDoaTimer);
@@ -1951,10 +2265,16 @@ export class VoiceRuntime {
           ? this.prePreviewTranscript
           : undefined;
     this.prePreviewTranscript = undefined;
+    const prevConnectionId = this.activeConnectionId;
+    this.activeConnectionId = "";
+    this.activeConversationId = "";
+    if (prevConnectionId) {
+      this.intelligentUiPort?.cancelByConnection(prevConnectionId, "voice_disconnected");
+    }
     this.session = undefined;
     if (active) {
       for (const pending of active.takePendingNotices()) {
-        if (pending.onResult) {
+        if (pending.onResult || pending.connectionId) {
           this.settleNotice(pending, error || "session_stopped");
         } else {
           this.pushPendingNotice(pending);
@@ -1979,6 +2299,9 @@ export class VoiceRuntime {
   close(): void {
     this.closed = true;
     this.prewarmActive = false;
+    this.fastPathIndexUnsub?.();
+    this.fastPathIndexUnsub = undefined;
+    this.cancelWakeEval();
     this.wakeAck.dispose();
     this.socketPrewarmer.close();
     this.stop();
@@ -2039,6 +2362,16 @@ export class VoiceRuntime {
     const buffered = this.bufferedWakeEvent;
     this.bufferedWakeEvent = undefined;
     const wakeWord = status.wakeWord || buffered?.wakeWord;
+    if (!wakeWord && this.options.audio.drainFastpathEvents) {
+      const standbyEvents = this.options.audio.drainFastpathEvents();
+      const estops = standbyEvents.filter((ev) => ev.kind === "emergency_stop");
+      if (estops.length > 0) {
+        const latest = estops.reduce((best, cur) =>
+          cur.generation >= best.generation ? cur : best,
+        );
+        this.handleEmergencyStop(latest.generation, latest.reason || "estop");
+      }
+    }
     if (wakeWord) {
       const detectedAtMs = Date.now();
       const wakeSeq = (status.wakeWord ? status.wakeSeq : buffered?.wakeSeq) ?? 0;
@@ -2046,13 +2379,28 @@ export class VoiceRuntime {
       const initialDoaSeq =
         (status.wakeWord ? status.wakeDoaSeq : buffered?.wakeDoaSeq) ??
         (initialDoa ? wakeSeq : 0);
+      this.lastAudioStatus = status;
+      logVoiceDiag(
+        "wake_detected",
+        {
+          wakeSeq,
+          fastPathEval: this.isFastPathWakeEvalArmed(),
+          wakeAckMode: this.credentials.wakeAckMode,
+          wakeDoaEnabled: this.state.wakeAutoTurnEnabled !== false,
+        },
+        status,
+      );
 
-      // Start the voice conversation main chain immediately with zero blocking.
-      void this.start({ fromWakeWord: true }).catch((error) => {
-        if (!this.closed && this.state.phase === "standby" && !this.session) {
-          this.failWake("wake.start", error);
-        }
-      });
+      if (this.isFastPathWakeEvalArmed()) {
+        this.startWakeEval();
+      } else {
+        // Classic path when Fast-Path native bridge/index is not armed.
+        void this.start({ fromWakeWord: true }).catch((error) => {
+          if (!this.closed && this.state.phase === "standby" && !this.session) {
+            this.failWake("wake.start", error);
+          }
+        });
+      }
 
       if (initialDoa || wakeSeq === 0 || this.state.wakeAutoTurnEnabled === false) {
         const matchedDoa =
@@ -2064,6 +2412,228 @@ export class VoiceRuntime {
       return;
     }
     this.standbyTimer = setTimeout(() => this.pollStandby(generation), STANDBY_POLL_MS);
+  }
+
+  private cancelWakeEval(): void {
+    ++this.wakeEvalSeq;
+    if (this.wakeEvalTimer !== undefined) {
+      clearTimeout(this.wakeEvalTimer);
+      this.wakeEvalTimer = undefined;
+    }
+    if (this.wakeEvalAbort) {
+      const abort = this.wakeEvalAbort;
+      this.wakeEvalAbort = undefined;
+      abort.abort();
+    }
+  }
+
+  private resumeStandbyPollingAfterWakeEval(): void {
+    if (this.closed || this.session || this.state.phase !== "standby") return;
+    const status = this.options.audio.status();
+    if (status.state !== "running" || status.captureMode !== "kws" || !status.kwsReady) {
+      void this.enterStandby();
+      return;
+    }
+    const nextGen = ++this.standbyGeneration;
+    this.clearStandbyTimer();
+    this.standbyTimer = setTimeout(() => this.pollStandby(nextGen), STANDBY_POLL_MS);
+  }
+
+  private speakZeroWsLocalConfirmation(replyText: string): void {
+    const text = replyText.trim();
+    if (!text) return;
+    const language = this.options.defaultLanguage?.() ?? "zh-CN";
+    if (this.options.audio.speakSystemTts) {
+      try {
+        this.options.audio.speakSystemTts(`fp_${randomUUID()}`, text, language);
+        return;
+      } catch {
+        // Fall back to zero-WS local ready cue if system TTS is unavailable on this platform.
+      }
+    }
+    try {
+      this.options.audio.playReadyCue();
+    } catch {
+      // Never fail Fast-Path confirmation on transient cue backpressure.
+    }
+  }
+
+  private startWakeEval(): void {
+    this.cancelWakeEval();
+    ++this.standbyGeneration;
+    this.clearStandbyTimer();
+
+    const evalSeq = ++this.wakeEvalSeq;
+    const evalAbort = new AbortController();
+    this.wakeEvalAbort = evalAbort;
+    const language = this.options.defaultLanguage?.() ?? "zh-CN";
+    this.syncWakeAckProfile(false);
+    this.wakeAck.arm({
+      mode: this.credentials.wakeAckMode,
+      quietHours: this.options.isQuietHoursNow?.() === true,
+      muted: false,
+      language,
+    });
+    const deadlineMs = Date.now() + WAKE_EVAL_TIMEOUT_MS;
+    let fallbackRewindSample16k: number | undefined;
+
+    const promoteToSession = (opts: {
+      rewindFromSample16k?: number;
+      enrichBlocks?: readonly PluginTurnContextBlock[];
+    }) => {
+      if (this.closed || evalSeq !== this.wakeEvalSeq || this.state.phase !== "standby") return;
+      this.cancelWakeEval();
+      void this.start({
+        fromWakeWord: true,
+        wakeEvalPromoted: true,
+        ...(opts.rewindFromSample16k !== undefined
+          ? { wakeEvalRewindFromSample16k: opts.rewindFromSample16k }
+          : {}),
+        ...(opts.enrichBlocks?.length ? { wakeEvalEnrichBlocks: opts.enrichBlocks } : {}),
+      }).catch((error) => {
+        if (!this.closed && this.state.phase === "standby" && !this.session) {
+          this.failWake("wake.start", error);
+        }
+      });
+    };
+
+    const tickWakeEval = () => {
+      this.wakeEvalTimer = undefined;
+      if (this.closed || evalSeq !== this.wakeEvalSeq || this.state.phase !== "standby") {
+        return;
+      }
+
+      try {
+        const packets = this.options.audio.drainCapture();
+        let peak = 0;
+        for (const pkt of packets) {
+          if (fallbackRewindSample16k === undefined && Number.isFinite(pkt.timestampMs)) {
+            fallbackRewindSample16k = Math.max(0, Math.floor(pkt.timestampMs * 16) - 4_800);
+          }
+          const rms = pcm16Rms(pkt.pcm);
+          if (rms > peak) peak = rms;
+          this.wakeAck.observeUserAudio({ rms });
+        }
+        if (packets.length > 0) {
+          this.options.onAudioLevel?.(peak);
+        }
+      } catch {
+        // Ignore transient capture drain errors during wake_eval.
+      }
+
+      const fpEvents: FastPathAudioEvent[] =
+        this.options.audio.drainFastpathEvents?.() ?? [];
+
+      // Always scan and process ALL emergency_stop events FIRST in the same batch.
+      const estopEvents = fpEvents.filter((ev) => ev.kind === "emergency_stop");
+      if (estopEvents.length > 0) {
+        const latest = estopEvents.reduce((best, cur) =>
+          cur.generation >= best.generation ? cur : best,
+        );
+        this.cancelWakeEval();
+        this.handleEmergencyStop(latest.generation, latest.reason || "estop");
+        this.resumeStandbyPollingAfterWakeEval();
+        return;
+      }
+
+      for (const ev of fpEvents) {
+        this.acceptAudioGeneration(ev.generation);
+
+        if (ev.kind === "fastpath_hit") {
+          if (ev.generation !== this.latestAudioGeneration) {
+            continue;
+          }
+          this.wakeAck.cancel("fastpath_hit");
+          this.cancelWakeEval();
+          void this.handleWakeEvalFastpathHit(ev);
+          return;
+        }
+
+        if (ev.kind === "fastpath_enrich") {
+          this.wakeAck.observeUserAudio({ speechDetected: true });
+          const blocks =
+            this.options.intentRouter?.buildNativeEnrichBlocks(ev.topKJson, {
+              reason: ev.reason,
+            }) ?? [];
+          promoteToSession({
+            rewindFromSample16k: ev.rewindFromSample16k,
+            enrichBlocks: blocks,
+          });
+          return;
+        }
+
+        if (ev.kind === "fastpath_miss") {
+          // Only suppress wake acknowledgement when the user actually started speaking;
+          // a 640ms `no_post_wake_speech` silence timeout means the user only said the wake word.
+          if (ev.reason !== "no_post_wake_speech") {
+            this.wakeAck.observeUserAudio({ speechDetected: true });
+          }
+          promoteToSession({ rewindFromSample16k: ev.rewindFromSample16k });
+          return;
+        }
+      }
+
+      if (Date.now() >= deadlineMs) {
+        promoteToSession(
+          fallbackRewindSample16k !== undefined
+            ? { rewindFromSample16k: fallbackRewindSample16k }
+            : {},
+        );
+        return;
+      }
+
+      this.wakeEvalTimer = setTimeout(tickWakeEval, WAKE_EVAL_TICK_MS);
+    };
+
+    this.wakeEvalTimer = setTimeout(tickWakeEval, WAKE_EVAL_TICK_MS);
+  }
+
+  private async handleWakeEvalFastpathHit(ev: FastPathAudioEvent): Promise<void> {
+    const router = this.options.intentRouter;
+    if (!router) {
+      if (!this.closed && this.state.phase === "standby" && !this.session) {
+        void this.start({
+          fromWakeWord: true,
+          wakeEvalPromoted: true,
+          wakeEvalRewindFromSample16k: ev.rewindFromSample16k,
+        }).catch((error) => {
+          if (!this.closed && this.state.phase === "standby" && !this.session) {
+            this.failWake("wake.start", error);
+          }
+        });
+      }
+      return;
+    }
+
+    const decision = await router.executeNativeMatch({
+      utterance: ev.reason || ev.entityId,
+      actionKind: ev.actionKind || undefined,
+      entityId: ev.entityId,
+      controlId: ev.controlId || undefined,
+      valueJson: ev.valueJson || undefined,
+      confidence: ev.confidence,
+      generation: ev.generation,
+    });
+    if (this.closed || this.state.phase !== "standby" || this.session) return;
+
+    if (decision.mode === "handled") {
+      if (decision.spokenReply?.trim()) {
+        this.speakZeroWsLocalConfirmation(decision.spokenReply);
+      }
+      this.resumeStandbyPollingAfterWakeEval();
+      return;
+    }
+
+    void this.start({
+      fromWakeWord: true,
+      wakeEvalPromoted: true,
+      wakeEvalRewindFromSample16k: ev.rewindFromSample16k,
+      ...(decision.mode === "enrich" ? { wakeEvalEnrichBlocks: decision.contextBlocks } : {}),
+    }).catch((error) => {
+      if (!this.closed && this.state.phase === "standby" && !this.session) {
+        this.failWake("wake.start", error);
+      }
+    });
   }
 
   private dispatchWakeDetected(event: {
@@ -2128,8 +2698,10 @@ export class VoiceRuntime {
     }, PERMISSION_POLL_MS);
   }
 
-  private failWake(stage: string, error: unknown, recovering = false): void {
+  private failWake(defaultStage: string, error: unknown, recovering = false): void {
     const secret = this.credentials.resolveApiKey(this.providerId);
+    const nativeStage = (error as { stage?: unknown } | null)?.stage;
+    const stage = typeof nativeStage === "string" && nativeStage.startsWith("wake.") ? nativeStage : defaultStage;
     const failure = describeVoiceFailure(stage, error, secret);
     this.options.tracer?.start("voice.wake", "span", { traceId: "", traceName: "voice.wake" }).end({
       "langfuse.observation.level": "ERROR",
@@ -2400,6 +2972,21 @@ export class VoiceRuntime {
         ? { speakSystemTts: (id: string, text: string, lang: string) => base.speakSystemTts!(id, text, lang) }
         : {}),
       ...(base.stopSystemTts ? { stopSystemTts: () => base.stopSystemTts!() } : {}),
+      ...(base.setFastpathModel
+        ? { setFastpathModel: (bytesOrBase64: Uint8Array | string) => base.setFastpathModel!(bytesOrBase64) }
+        : {}),
+      ...(base.pushFastpathIndex
+        ? { pushFastpathIndex: (indexJson: string) => base.pushFastpathIndex!(indexJson) }
+        : {}),
+      ...(base.setFastpathHold
+        ? { setFastpathHold: (enabled: boolean) => base.setFastpathHold!(enabled) }
+        : {}),
+      ...(base.drainFastpathEvents
+        ? { drainFastpathEvents: () => base.drainFastpathEvents!() }
+        : {}),
+      ...(base.takeWakeRewindPackets
+        ? { takeWakeRewindPackets: (fromSample16k: number) => base.takeWakeRewindPackets!(fromSample16k) }
+        : {}),
       drainCapture: () => base.drainCapture(),
       status: () => base.status(),
     };

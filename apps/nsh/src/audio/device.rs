@@ -24,6 +24,8 @@ impl VoiceAudio {
     }
 
     fn clear_streams(&mut self) {
+        self.webrtc_started_audio = false;
+        self.webrtc_tap.set_playback_flusher(None);
         self.system_tts.stop();
         if let Some(mut worker) = self.kws_worker.take() {
             worker.stop(&self.shared);
@@ -31,12 +33,16 @@ impl VoiceAudio {
         if let Some(mut worker) = self.gate_worker.take() {
             worker.stop(&self.shared);
         }
+        if let Some(mut worker) = self.fastpath_worker.take() {
+            worker.stop(&self.shared, &self.active_shared);
+        }
         self.sense_voice.cancel_all_pending();
         self.native.take();
         self.capture = false;
         if let Ok(mut buffers) = self.shared.lock() {
             let mut next = AudioBuffers::default();
             next.wake_doa_enabled = self.wake_doa_enabled;
+            next.bind_webrtc_tap(&self.webrtc_tap);
             *buffers = next;
         }
     }
@@ -69,12 +75,20 @@ impl VoiceAudio {
         self.owns_session = true;
         // Completion handlers from a stopped session retain its old buffers;
         // they can never decrement a subsequent session's playback counters.
+        let old_shared = self.shared.clone();
         let mut init_buffers = AudioBuffers::default();
         init_buffers.wake_doa_enabled = self.wake_doa_enabled;
+        init_buffers.bind_webrtc_tap(&self.webrtc_tap);
         init_buffers.switch_mode(initial_mode);
         self.shared = Arc::new(Mutex::new(init_buffers));
         if let Ok(mut active) = self.active_shared.lock() {
             *active = self.shared.clone();
+        }
+        if let Ok(mut prev) = old_shared.lock() {
+            prev.retired = true;
+            prev.kws_notify.notify_all();
+            prev.gate_notify.notify_all();
+            prev.fastpath_notify.notify_all();
         }
         #[cfg(target_os = "android")]
         let started =
@@ -83,6 +97,8 @@ impl VoiceAudio {
         let started = platform::Audio::start(self.shared.clone(), self.aec_mode, capture);
         match started {
             Ok(native) => {
+                self.webrtc_tap
+                    .set_playback_flusher(native.playback_flusher());
                 self.native = Some(native);
                 self.capture = capture;
                 #[cfg(target_os = "ios")]
@@ -158,19 +174,18 @@ impl VoiceAudio {
         self.restart_device_for_mode(CaptureMode::KwsStandby)
     }
 
-    fn restart_device_for_mode(
-        &mut self,
-        target_mode: CaptureMode,
-    ) -> Result<(), String> {
+    fn restart_device_for_mode(&mut self, target_mode: CaptureMode) -> Result<(), String> {
         let old_shared = self.shared.clone();
         self.native.take();
         let mut init_buffers = AudioBuffers::default();
         init_buffers.wake_doa_enabled = self.wake_doa_enabled;
+        init_buffers.bind_webrtc_tap(&self.webrtc_tap);
         if let Ok(mut prev) = old_shared.lock() {
             init_buffers.preserve_wake_detection_from(&mut prev);
             prev.retired = true;
             prev.kws_notify.notify_all();
             prev.gate_notify.notify_all();
+            prev.fastpath_notify.notify_all();
         }
         init_buffers.switch_mode(target_mode);
         self.shared = Arc::new(Mutex::new(init_buffers));
@@ -183,6 +198,8 @@ impl VoiceAudio {
         let started = platform::Audio::start(self.shared.clone(), self.aec_mode, true);
         match started {
             Ok(native) => {
+                self.webrtc_tap
+                    .set_playback_flusher(native.playback_flusher());
                 self.native = Some(native);
                 self.capture = true;
                 #[cfg(target_os = "ios")]
@@ -233,6 +250,9 @@ impl VoiceAudio {
             }
             if let Some(mut worker) = self.gate_worker.take() {
                 worker.stop(&self.shared);
+            }
+            if let Some(mut worker) = self.fastpath_worker.take() {
+                worker.stop(&self.shared, &self.active_shared);
             }
             self.sense_voice.cancel_all_pending();
         }

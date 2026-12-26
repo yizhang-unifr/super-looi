@@ -4,8 +4,40 @@
  * while transparently preserving structured `{ stage, code, reason }` errors.
  */
 
+import {
+  validateIuiActionParams,
+  validateIuiAttachParams,
+  validateIuiCancelParams,
+  validateIuiCurrentParams,
+  validateIuiReadParams,
+  validateIuiReportParams,
+} from "../intelligent-ui/protocol.js";
 import { verifyOpenAiApiKey } from "../openai-setup.js";
 import { emitEvent, type WorkerRuntimeServer } from "./server.js";
+
+/** Shared emitter for `tasks.step` and `tasks.interaction` used by `agent.run` and Intelligent UI submit continuations. */
+export function emitAgentTaskStepEvent(
+  event: { taskId?: string; interaction?: unknown },
+  runId?: string,
+): void {
+  const tid = event.taskId ?? "";
+  const streamKey = typeof runId === "string" && runId ? runId : tid;
+  emitEvent(
+    { type: "tasks.step", taskId: streamKey, event },
+    { urgent: Boolean(event.interaction) },
+  );
+  if (event.interaction) {
+    emitEvent(
+      {
+        type: "tasks.interaction",
+        source: "foreground",
+        taskId: tid,
+        interaction: event.interaction,
+      },
+      { urgent: true },
+    );
+  }
+}
 
 export async function dispatchWorkerRpc(
   server: WorkerRuntimeServer,
@@ -64,28 +96,47 @@ export async function dispatchWorkerRpc(
         String(params.prompt ?? ""),
         action(),
         (event) => {
-          const tid = event.taskId ?? "";
-          const streamKey = typeof params.runId === "string" && params.runId ? params.runId : tid;
-          emitEvent(
-            { type: "tasks.step", taskId: streamKey, event },
-            { urgent: Boolean(event.interaction) },
+          emitAgentTaskStepEvent(
+            event,
+            typeof params.runId === "string" ? params.runId : undefined,
           );
-          if (event.interaction) {
-            emitEvent(
-              {
-                type: "tasks.interaction",
-                source: "foreground",
-                taskId: tid,
-                interaction: event.interaction,
-              },
-              { urgent: true },
-            );
-          }
         },
         params.options ?? {},
       );
       server.pushTasksActivity(true);
       return result;
+    }
+
+    // ── Intelligent UI (Watermark + Offset-Pull RPC) ────────────────────
+    case "iui.attach": {
+      const checked = validateIuiAttachParams(params);
+      if (!checked.ok) throw checked.error;
+      return server.intelligentUi.attachSurface(checked.value);
+    }
+    case "iui.current": {
+      const checked = validateIuiCurrentParams(params);
+      if (!checked.ok) throw checked.error;
+      return server.intelligentUi.current(checked.value);
+    }
+    case "iui.read": {
+      const checked = validateIuiReadParams(params);
+      if (!checked.ok) throw checked.error;
+      return server.intelligentUi.read(checked.value);
+    }
+    case "iui.report": {
+      const checked = validateIuiReportParams(params);
+      if (!checked.ok) throw checked.error;
+      return server.intelligentUi.report(checked.value);
+    }
+    case "iui.action": {
+      const checked = validateIuiActionParams(params);
+      if (!checked.ok) throw checked.error;
+      return await server.intelligentUi.action(checked.value);
+    }
+    case "iui.cancel": {
+      const checked = validateIuiCancelParams(params);
+      if (!checked.ok) throw checked.error;
+      return server.intelligentUi.cancel(checked.value);
     }
     case "agent.sendMessage":
       return await runtime.agent.sendMessage(
@@ -144,17 +195,17 @@ export async function dispatchWorkerRpc(
     case "models.snapshot":
       return runtime.agent.models.snapshot();
     case "models.refreshModels":
-      return await runtime.agent.models.refreshModels(String(params.providerId), action());
+      return await runtime.agent.models.refreshModels(String(params.providerId));
     case "models.saveApiKey":
       return await runtime.agent.models.saveApiKey(params.input, action());
     case "models.selectActive":
       return await runtime.agent.models.selectActive(params.input, action());
     case "models.setTierModel":
-      return await runtime.agent.models.setTierModel(params.tier, params.binding);
+      return await runtime.agent.models.setTierModel(params.input, action());
     case "models.clearTierModel":
       return await runtime.agent.models.clearTierModel(params.tier, action());
     case "models.setTierFallbackPolicy":
-      return await runtime.agent.models.setTierFallbackPolicy(params.policy, action());
+      return await runtime.agent.models.setTierFallbackPolicy(params.input, action());
     case "models.removeCredential":
       return await runtime.agent.models.removeCredential(String(params.providerId), action());
     case "models.startOAuth":
@@ -478,7 +529,8 @@ export async function dispatchWorkerRpc(
         | "StageCanvas"
         | "StageCompanion"
         | "StageCapsule"
-        | "StageDrawer";
+        | "StageDrawer"
+        | "FloatingBanner";
       const failure = runtime.plugins.reportStageCrash(
         String(params.pluginId),
         slot,

@@ -18,6 +18,10 @@ import {
   type VisionBrokerAttachOptions,
 } from "../device-camera.js";
 import {
+  EmbodiedWebRtcBroker,
+  type NativeEmbodiedWebRtcPort,
+} from "../embodied-webrtc.js";
+import {
   MotionBroker,
   type MotionBrokerAttachOptions,
   type NativeDeviceMotionPort,
@@ -45,7 +49,7 @@ import type {
   PluginBatchUpdateResult,
   NativeSystemCalendarPort,
 } from "./shared-types.js";
-import type { DualLoopAiBusBridge } from "./ai-bus.js";
+import type { DualLoopAiBusBridge, RegisteredFastPathDomainPack } from "./ai-bus.js";
 import type {
   EffectScope,
   MediaAudioFocus,
@@ -62,7 +66,9 @@ import type {
 } from "./contracts.js";
 import {
   FaceDriverHub,
+  createBodyAttentionCapability,
   createBodyCapability,
+  createEmbodiedWebRtcCapability,
   createMotionCapability,
   createVisionCapability,
 } from "./embodied-drivers.js";
@@ -84,6 +90,7 @@ export class PluginController {
   private packageQueue: Promise<unknown> = Promise.resolve();
   private readonly faceHub = new FaceDriverHub();
   private readonly visionBroker = new VisionBroker();
+  private readonly embodiedWebRtcBroker = new EmbodiedWebRtcBroker();
   private readonly motionBroker = new MotionBroker();
   private readonly calendarBroker = new SystemCalendarBroker();
   private readonly mediaWebPlayerBroker = new MediaWebPlayerBroker();
@@ -136,8 +143,15 @@ export class PluginController {
           this.faceHub.createCapability(manifest, scope),
         createBodyCapability: (manifest, scope) =>
           createBodyCapability(manifest, scope, options.body),
+        createBodyAttentionCapability: (manifest, scope) =>
+          createBodyAttentionCapability(manifest, scope, options.body, {
+            isQuietHoursNow: options.isQuietHoursNow,
+            hasExclusiveStage: () => Boolean(this.host.stage.activePluginId()),
+          }),
         createVisionCapability: (manifest, scope) =>
           createVisionCapability(manifest, scope, this.visionBroker),
+        createWebRtcCapability: (manifest, scope) =>
+          createEmbodiedWebRtcCapability(manifest, scope, this.embodiedWebRtcBroker),
         createMotionCapability: (manifest, scope) =>
           createMotionCapability(manifest, scope, this.motionBroker),
         createSystemCalendarCapability: (manifest, scope) =>
@@ -216,7 +230,7 @@ export class PluginController {
 
   reportStageCrash(
     id: string,
-    slot: "StageCanvas" | "StageCompanion" | "StageCapsule" | "StageDrawer",
+    slot: "StageCanvas" | "StageCompanion" | "StageCapsule" | "StageDrawer" | "FloatingBanner",
     error: unknown,
   ) {
     return this.host.reportStageCrash(id, slot, error);
@@ -395,6 +409,15 @@ export class PluginController {
 
   setDeviceCameraForegroundActive(active: boolean) {
     this.visionBroker.setForegroundActive(active);
+    this.embodiedWebRtcBroker.setForegroundActive(active);
+  }
+
+  attachNativeEmbodiedWebRtc(port: NativeEmbodiedWebRtcPort | null) {
+    this.embodiedWebRtcBroker.attachNativePort(port);
+  }
+
+  setEmbodiedWebRtcForegroundActive(active: boolean) {
+    this.embodiedWebRtcBroker.setForegroundActive(active);
   }
 
   attachNativeDeviceMotion(
@@ -461,6 +484,14 @@ export class PluginController {
     this.mediaWebPlayerBroker.pumpEvents();
   }
 
+  notifySystemCalendarChanged() {
+    this.calendarBroker.notifyChanged();
+  }
+
+  hasSystemCalendarChangeListeners(): boolean {
+    return this.calendarBroker.hasChangeListeners();
+  }
+
   setLanRoomForegroundActive(active: boolean) {
     this.lanRoomBroker.setForegroundActive(active);
   }
@@ -475,6 +506,10 @@ export class PluginController {
 
   voiceTools() {
     return this.host.ai.voiceTools();
+  }
+
+  fastPathDomainPacks(): readonly RegisteredFastPathDomainPack[] {
+    return this.host.fastPathDomainPacks();
   }
 
   evaluateVoiceToolCall(call: {
@@ -553,6 +588,7 @@ export class PluginController {
   deactivateBrokers(): void {
     this.faceHub.attachController(undefined);
     this.visionBroker.setForegroundActive(false);
+    this.embodiedWebRtcBroker.setForegroundActive(false);
     this.motionBroker.setForegroundActive(false);
     this.lanRoomBroker.setForegroundActive(false);
   }
@@ -566,6 +602,7 @@ export class PluginController {
       this.mediaWebPlayerBroker.close();
       this.calendarBroker.close();
       this.visionBroker.close();
+      this.embodiedWebRtcBroker.dispose();
       this.motionBroker.close();
     }
   }

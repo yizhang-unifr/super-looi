@@ -80,7 +80,7 @@ pub(crate) fn install(
                                 sys_sync.call_sync(&service, &method, &args)
                             }
                             "audio" | "xiaomi_camera" | "device_camera" | "device_motion"
-                            | "media_web_player" | "local_tts" => {
+                            | "media_web_player" | "local_tts" | "embodied_webrtc" => {
                                 media_sync.call_sync(&service, &method, &args)
                             }
                             _ => Err(format!("ERR_UNKNOWN_SERVICE: {service}")),
@@ -100,6 +100,7 @@ pub(crate) fn install(
         let dcam_async = media.device_camera.clone();
         let dm_async = media.device_motion.clone();
         let ltts_async = media.local_tts.clone();
+        let webrtc_async = media.embodied_webrtc.clone();
         ctx.globals().set(
             "__looi_native_async",
             Function::new(
@@ -112,6 +113,7 @@ pub(crate) fn install(
                         let dcam = dcam_async.clone();
                         let dm = dm_async.clone();
                         let ltts = ltts_async.clone();
+                        let webrtc = webrtc_async.clone();
                         async move {
                             let res = async {
                                 let args: Value = match args_json.as_deref() {
@@ -125,9 +127,10 @@ pub(crate) fn install(
                                         sys.call_async(service, method, args).await
                                     }
                                     "audio" | "xiaomi_camera" | "device_camera"
-                                    | "device_motion" | "local_tts" => {
+                                    | "device_motion" | "local_tts" | "embodied_webrtc" => {
                                         MediaServices::call_async(
-                                            audio, xcam, dcam, dm, ltts, service, method, args,
+                                            audio, xcam, dcam, dm, ltts, webrtc, service, method,
+                                            args,
                                         )
                                         .await
                                     }

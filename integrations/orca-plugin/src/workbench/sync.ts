@@ -1,5 +1,10 @@
 import type { FrameTheme, OrcaFrameApi } from "orca/frame";
-import type { MobileWorkspaceEntry } from "../generated/protocol.js";
+import type {
+  EmbodiedCameraDimension,
+  EmbodiedCameraFacing,
+  MobileBodyPulseParams,
+  MobileWorkspaceEntry,
+} from "../generated/protocol.js";
 import type {} from "../panel-contract.js";
 import { downloadWorkspaceFile } from "./file-transfer.ts";
 import { ScheduleSyncActions } from "./sync-schedules.ts";
@@ -17,6 +22,7 @@ import {
   type WorkbenchTabId,
 } from "./sync-types.ts";
 import { filterTasks, type AuditFilterId, type TaskFilterId } from "./view-model.ts";
+import { EmbodiedWebRtcClient, type WebRtcReconfigureOptions } from "./webrtc-client.ts";
 
 export type {
   BinaryInspectorInfo,
@@ -35,8 +41,12 @@ export class WorkbenchController {
   private readonly disposables: Disposable[] = [];
   private downloadAbort: AbortController | null = null;
   private copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  private holdDriveTimer: ReturnType<typeof setInterval> | undefined;
+  private holdDriveTarget: { readonly speed: number; readonly turn: number } | null = null;
+  private holdDriveInFlight = false;
   private disposed = false;
   readonly schedules: ScheduleSyncActions;
+  private readonly webrtc: EmbodiedWebRtcClient;
 
   constructor(private readonly api: OrcaFrameApi, options?: { surface?: SurfaceMode; initialTab?: WorkbenchTabId }) {
     this.state = createInitialWorkbenchState(options);
@@ -45,6 +55,80 @@ export class WorkbenchController {
       getState: () => this.state,
       patch: (p) => this.patch(p),
       runWithLoading: (k, fn) => this.runWithError(k, fn),
+    });
+    this.webrtc = new EmbodiedWebRtcClient(this.api, {
+      callbacks: {
+        onConnectionStateChange: (webrtcState, reason) => {
+          const stopped = webrtcState === "closed" || webrtcState === "failed" || webrtcState === "idle";
+          this.patch({
+            embodiedWebRtcState: webrtcState,
+            embodiedWebRtcReason: reason ?? null,
+            ...(stopped
+              ? {
+                  embodiedWebRtcStats: null,
+                  embodiedWebRtcDataChannelOpen: false,
+                  embodiedWebRtcTelemetry: null,
+                  embodiedTalkbackMode: "off",
+                  embodiedTalkbackActive: false,
+                }
+              : {}),
+          });
+        },
+        onStats: (stats) => {
+          const prev = this.state.embodiedWebRtcStats;
+          if (
+            prev &&
+            prev.fps === stats.fps &&
+            prev.width === stats.width &&
+            prev.height === stats.height &&
+            prev.videoBitrateKbps === stats.videoBitrateKbps &&
+            prev.audioBitrateKbps === stats.audioBitrateKbps &&
+            prev.rttMs === stats.rttMs &&
+            prev.packetsLost === stats.packetsLost &&
+            prev.videoCodec === stats.videoCodec &&
+            prev.audioCodec === stats.audioCodec &&
+            prev.dataChannelOpen === stats.dataChannelOpen &&
+            this.state.embodiedWebRtcDataChannelOpen === stats.dataChannelOpen
+          ) {
+            return;
+          }
+          this.patch({
+            embodiedWebRtcStats: stats,
+            embodiedWebRtcDataChannelOpen: stats.dataChannelOpen,
+          });
+        },
+        onDataChannelChange: (open) => {
+          if (this.state.embodiedWebRtcDataChannelOpen === open) return;
+          this.patch({ embodiedWebRtcDataChannelOpen: open });
+        },
+        onTelemetry: (telemetry) => {
+          const prev = this.state.embodiedWebRtcTelemetry;
+          const prevHeading = prev?.headingDeg === null || prev?.headingDeg === undefined ? null : Math.round(prev.headingDeg);
+          const nextHeading = telemetry.headingDeg === null ? null : Math.round(telemetry.headingDeg);
+          if (
+            prev &&
+            prevHeading === nextHeading &&
+            prev.servoActive === telemetry.servoActive &&
+            prev.cliffAny === telemetry.cliffAny
+          ) {
+            return;
+          }
+          this.patch({ embodiedWebRtcTelemetry: telemetry });
+        },
+        onTalkbackChange: (active) => {
+          this.patch({
+            embodiedTalkbackActive: active,
+            ...(!active && this.state.embodiedTalkbackMode !== "off" ? { embodiedTalkbackMode: "off" } : {}),
+          });
+        },
+        onError: (message) => {
+          if (message.includes("麦克风") || message.includes("对讲")) {
+            this.patch({ embodiedAudioError: message });
+          } else {
+            this.patch({ error: message });
+          }
+        },
+      },
     });
   }
 
@@ -67,7 +151,7 @@ export class WorkbenchController {
   }
 
   private async runWithError<T>(
-    loadingKey: "busy" | "tasksLoading" | "schedulesLoading" | "memoryLoading" | "workspaceLoading",
+    loadingKey: "busy" | "embodiedLoading" | "tasksLoading" | "schedulesLoading" | "memoryLoading" | "workspaceLoading",
     fn: () => Promise<T>,
   ): Promise<T | undefined> {
     this.patch({ [loadingKey]: true } as Partial<WorkbenchState>);
@@ -107,6 +191,10 @@ export class WorkbenchController {
       this.api.plugin.on("bridge.state.changed", (snapshot) => {
         const prev = this.state.snapshot?.status;
         const justConnected = snapshot.status === "connected" && prev !== "connected";
+        if (snapshot.status !== "connected") {
+          this.clearHoldDriveLoop();
+          void this.webrtc.close("bridge_disconnected", false);
+        }
         this.patch({
           snapshot,
           ...(justConnected ? { pairingModalOpen: false, unpairConfirming: false, error: null } : {}),
@@ -134,6 +222,19 @@ export class WorkbenchController {
     );
 
     this.disposables.push(
+      this.api.plugin.on("mobile.embodied.changed", (ev) => {
+        if (ev && ev.modeActive === false) {
+          this.clearHoldDriveLoop();
+          void this.webrtc.close("mode_inactive", false);
+        }
+        if (this.state.snapshot?.status !== "connected") return;
+        if (this.state.activeTab === "embodied" || this.state.embodiedStatus) {
+          void this.loadEmbodiedStatus();
+        }
+      }),
+    );
+
+    this.disposables.push(
       this.api.plugin.on("workbench.navigate", (payload) => {
         if (this.state.surface === "workbench" && payload?.tab) {
           this.setTab(payload.tab);
@@ -155,6 +256,14 @@ export class WorkbenchController {
 
   setTab(tab: WorkbenchTabId): void {
     if (this.state.activeTab === tab) return;
+    if (this.state.activeTab === "embodied") {
+      if (this.holdDriveTarget) {
+        void this.stopHoldDrive();
+      }
+      if (this.state.embodiedTalkbackMode === "ptt") {
+        void this.stopPushToTalk();
+      }
+    }
     this.patch({ activeTab: tab, sidebarDetailOpen: false });
     if (this.state.surface === "sidebar" && this.api.storage) {
       void this.api.storage.set(SIDEBAR_TAB_STORAGE_KEY, tab).catch(() => {});
@@ -197,6 +306,8 @@ export class WorkbenchController {
         !this.state.overview ? this.loadOverview() : Promise.resolve(),
         !this.state.tasksPage ? this.loadTasksPage(0) : Promise.resolve(),
       ]);
+    } else if (this.state.activeTab === "embodied") {
+      await this.loadEmbodiedStatus();
     } else if (this.state.activeTab === "tasks" && !this.state.tasksPage) await this.loadTasksPage(this.state.tasksOffset);
     else if (this.state.activeTab === "schedules" && !this.state.schedulesSnapshot) await this.schedules.loadSnapshot();
     else if (this.state.activeTab === "memory" && !this.state.memoryEntries["."]) await this.loadMemoryDir(".");
@@ -217,6 +328,8 @@ export class WorkbenchController {
     if (this.state.snapshot?.status !== "connected") return;
     if (this.state.activeTab === "overview") {
       await Promise.all([this.loadOverview(), this.loadTasksPage(0)]);
+    } else if (this.state.activeTab === "embodied") {
+      await this.loadEmbodiedStatus();
     } else if (this.state.activeTab === "tasks") {
       await this.loadTasksPage(this.state.tasksOffset);
       if (this.state.selectedTaskId) await this.selectTask(this.state.selectedTaskId, false);
@@ -273,6 +386,289 @@ export class WorkbenchController {
     } catch (error) {
       this.patch({ error: formatErr(error) });
     }
+  }
+
+  attachEmbodiedVideoElement(video: HTMLVideoElement | null): void {
+    this.webrtc.attachVideoElement(video);
+  }
+
+  getEmbodiedRemoteStream(): MediaStream | null {
+    return this.webrtc.getRemoteStream();
+  }
+
+  private async reconfigureActiveWebRtc(patch: WebRtcReconfigureOptions): Promise<void> {
+    if (this.state.embodiedWebRtcState !== "connected" && this.state.embodiedWebRtcState !== "connecting") {
+      return;
+    }
+    try {
+      await this.webrtc.reconfigure(patch);
+    } catch (error) {
+      this.patch({ error: formatErr(error) });
+    }
+  }
+
+  setEmbodiedFacing(embodiedFacing: EmbodiedCameraFacing): void {
+    this.patch({ embodiedFacing });
+    void this.reconfigureActiveWebRtc({ facing: embodiedFacing });
+  }
+
+  setEmbodiedDimension(embodiedDimension: EmbodiedCameraDimension): void {
+    this.patch({ embodiedDimension });
+    void this.reconfigureActiveWebRtc({ maxDimension: embodiedDimension });
+  }
+
+  setEmbodiedFps(embodiedFps: number): void {
+    this.patch({ embodiedFps });
+    void this.reconfigureActiveWebRtc({ maxFps: embodiedFps });
+  }
+
+  setSpeakerMuted(muted: boolean): void {
+    this.webrtc.setSpeakerMuted(muted);
+    this.patch({ embodiedSpeakerMuted: muted });
+  }
+
+  toggleSpeakerMuted(): void {
+    this.setSpeakerMuted(!this.state.embodiedSpeakerMuted);
+  }
+
+  async startPushToTalk(): Promise<void> {
+    if (this.state.embodiedWebRtcState !== "connected") return;
+    if (this.state.embodiedTalkbackMode === "toggle" && this.state.embodiedTalkbackActive) return;
+    this.patch({ embodiedTalkbackMode: "ptt", embodiedAudioError: null });
+    const ok = await this.webrtc.setTalkbackActive(true);
+    if (!ok) {
+      this.patch({ embodiedTalkbackMode: "off", embodiedTalkbackActive: false });
+    }
+  }
+
+  async stopPushToTalk(): Promise<void> {
+    if (this.state.embodiedTalkbackMode !== "ptt") return;
+    this.patch({ embodiedTalkbackMode: "off" });
+    await this.webrtc.setTalkbackActive(false);
+  }
+
+  async toggleContinuousTalkback(): Promise<void> {
+    if (this.state.embodiedTalkbackMode === "toggle") {
+      this.patch({ embodiedTalkbackMode: "off", embodiedAudioError: null });
+      await this.webrtc.setTalkbackActive(false);
+      return;
+    }
+    if (this.state.embodiedWebRtcState !== "connected") {
+      this.patch({ embodiedAudioError: "请先建立 WebRTC 实时连接后再开启对讲。" });
+      return;
+    }
+    this.patch({ embodiedTalkbackMode: "toggle", embodiedAudioError: null });
+    const ok = await this.webrtc.setTalkbackActive(true);
+    if (!ok) {
+      this.patch({ embodiedTalkbackMode: "off", embodiedTalkbackActive: false });
+    }
+  }
+
+  setEmbodiedControlMode(embodiedControlMode: "hold" | "step"): void {
+    if (embodiedControlMode !== "hold" && this.holdDriveTarget) {
+      void this.stopHoldDrive();
+    }
+    this.patch({ embodiedControlMode });
+  }
+
+  setEmbodiedDriveSpeed(speed: number): void {
+    const clamped = Math.max(15, Math.min(127, Math.round(speed)));
+    this.patch({ embodiedDriveSpeed: clamped });
+  }
+
+  setEmbodiedTurnSpeed(turn: number): void {
+    const clamped = Math.max(15, Math.min(127, Math.round(turn)));
+    this.patch({ embodiedTurnSpeed: clamped });
+  }
+
+  setEmbodiedStepMs(ms: number): void {
+    const clamped = Math.max(100, Math.min(2000, Math.round(ms)));
+    this.patch({ embodiedStepMs: clamped });
+  }
+
+  setEmbodiedKeyboardEnabled(embodiedKeyboardEnabled: boolean): void {
+    if (!embodiedKeyboardEnabled && this.holdDriveTarget) {
+      void this.stopHoldDrive();
+    }
+    this.patch({ embodiedKeyboardEnabled });
+  }
+
+  async loadEmbodiedStatus(): Promise<void> {
+    await this.runWithError("embodiedLoading", async () => {
+      const [status, info] = await Promise.all([
+        this.api.plugin.request("mobile.embodied.status"),
+        this.api.plugin.request("workbench.info").catch(() => this.state.embodiedServerInfo),
+      ]);
+      this.patch({
+        embodiedStatus: status,
+        embodiedServerInfo: info ?? this.state.embodiedServerInfo,
+        ...(status.webrtc.active
+          ? {
+              embodiedFacing: status.webrtc.facing,
+              embodiedDimension: status.webrtc.maxDimension,
+              embodiedFps: status.webrtc.maxFps,
+            }
+          : {}),
+        error: null,
+      });
+    });
+  }
+
+  async startWebRtcStream(): Promise<void> {
+    this.patch({ embodiedAudioError: null, error: null });
+    await this.runWithError("embodiedLoading", async () => {
+      this.webrtc.setSpeakerMuted(this.state.embodiedSpeakerMuted);
+      await this.webrtc.connect({
+        facing: this.state.embodiedFacing,
+        maxDimension: this.state.embodiedDimension,
+        maxFps: this.state.embodiedFps,
+        audioReceive: true,
+        audioSend: true,
+      });
+      const [status, info] = await Promise.all([
+        this.api.plugin.request("mobile.embodied.status").catch(() => this.state.embodiedStatus),
+        this.api.plugin.request("workbench.info").catch(() => this.state.embodiedServerInfo),
+      ]);
+      this.patch({
+        embodiedStatus: status,
+        embodiedServerInfo: info ?? this.state.embodiedServerInfo,
+        error: null,
+      });
+    });
+  }
+
+  async stopWebRtcStream(): Promise<void> {
+    this.patch({ embodiedTalkbackMode: "off", embodiedAudioError: null });
+    await this.runWithError("embodiedLoading", async () => {
+      await this.webrtc.close("user_stop", true);
+      const status = await this.api.plugin.request("mobile.embodied.status").catch(() => this.state.embodiedStatus);
+      this.patch({ embodiedStatus: status, error: null });
+    });
+  }
+
+  async captureCameraSnapshot(): Promise<void> {
+    await this.runWithError("embodiedLoading", async () => {
+      const frame = await this.api.plugin.request("mobile.camera.capture", {
+        facing: this.state.embodiedFacing,
+        maxDimension: this.state.embodiedDimension,
+      });
+      const status = await this.api.plugin.request("mobile.embodied.status").catch(() => this.state.embodiedStatus);
+      this.patch({
+        embodiedSnapshotDataUrl: `data:image/jpeg;base64,${frame.jpegBase64}`,
+        embodiedSnapshotMeta: {
+          width: frame.width,
+          height: frame.height,
+          seq: frame.seq,
+          ...(frame.hfovDeg !== undefined ? { hfovDeg: frame.hfovDeg } : {}),
+        },
+        embodiedStatus: status,
+        error: null,
+      });
+    });
+  }
+
+  async sendBodyPulse(params: MobileBodyPulseParams): Promise<void> {
+    if (this.holdDriveTarget) {
+      this.clearHoldDriveLoop();
+    }
+    await this.runWithError("embodiedLoading", async () => {
+      await this.api.plugin.request("mobile.body.pulse", params);
+      const status = await this.api.plugin.request("mobile.embodied.status").catch(() => this.state.embodiedStatus);
+      this.patch({ embodiedStatus: status, error: null });
+    });
+  }
+
+  private clearHoldDriveLoop(): void {
+    if (this.holdDriveTimer !== undefined) {
+      clearInterval(this.holdDriveTimer);
+      this.holdDriveTimer = undefined;
+    }
+    this.holdDriveTarget = null;
+    if (this.state.embodiedActiveDrive !== null) {
+      this.patch({ embodiedActiveDrive: null });
+    }
+  }
+
+  private sendHoldDriveTick(): void {
+    const target = this.holdDriveTarget;
+    if (!target || this.disposed) return;
+    if (this.state.snapshot?.status !== "connected" || !this.state.embodiedStatus?.modeActive) {
+      this.clearHoldDriveLoop();
+      return;
+    }
+    // Prefer unordered WebRTC DataChannel "teleop" for zero-HOL-blocking control.
+    if (this.webrtc.sendServoDrive(target.speed, target.turn, 550)) {
+      return;
+    }
+    if (this.holdDriveInFlight) return;
+    this.holdDriveInFlight = true;
+    void this.api.plugin
+      .request("mobile.body.servo.drive", {
+        speed: target.speed,
+        turn: target.turn,
+        ttlMs: 550,
+      })
+      .catch((error) => {
+        this.clearHoldDriveLoop();
+        this.patch({ error: formatErr(error) });
+      })
+      .finally(() => {
+        this.holdDriveInFlight = false;
+      });
+  }
+
+  startHoldDrive(speed: number, turn: number): void {
+    if (this.state.snapshot?.status !== "connected" || !this.state.embodiedStatus?.modeActive) return;
+    const clampedSpeed = Math.max(-127, Math.min(127, Math.round(speed)));
+    const clampedTurn = Math.max(-127, Math.min(127, Math.round(turn)));
+    if (
+      this.holdDriveTarget &&
+      this.holdDriveTarget.speed === clampedSpeed &&
+      this.holdDriveTarget.turn === clampedTurn
+    ) {
+      return;
+    }
+    this.holdDriveTarget = { speed: clampedSpeed, turn: clampedTurn };
+    this.patch({ embodiedActiveDrive: this.holdDriveTarget, error: null });
+    this.sendHoldDriveTick();
+    if (this.holdDriveTimer === undefined) {
+      this.holdDriveTimer = setInterval(() => this.sendHoldDriveTick(), 120);
+    }
+  }
+
+  async stopHoldDrive(): Promise<void> {
+    const wasActive = Boolean(this.holdDriveTarget || this.state.embodiedActiveDrive);
+    this.clearHoldDriveLoop();
+    if (!wasActive) return;
+    // Fast-path over DataChannel + guaranteed hard stop confirmation via WS RPC.
+    this.webrtc.sendBodyStop();
+    try {
+      await this.api.plugin.request("mobile.body.stop");
+    } catch (error) {
+      this.patch({ error: formatErr(error) });
+    }
+  }
+
+  async stopBody(): Promise<void> {
+    this.clearHoldDriveLoop();
+    this.webrtc.sendBodyStop();
+    await this.runWithError("embodiedLoading", async () => {
+      await this.api.plugin.request("mobile.body.stop");
+      const status = await this.api.plugin.request("mobile.embodied.status").catch(() => this.state.embodiedStatus);
+      this.patch({ embodiedStatus: status, error: null });
+    });
+  }
+
+  async readBodyPower(): Promise<void> {
+    await this.sendBodyPulse({ action: "read_power" });
+  }
+
+  async resetMotionHeading(deg = 0): Promise<void> {
+    await this.runWithError("embodiedLoading", async () => {
+      await this.api.plugin.request("mobile.motion.heading", { resetHeadingDeg: deg });
+      const status = await this.api.plugin.request("mobile.embodied.status").catch(() => this.state.embodiedStatus);
+      this.patch({ embodiedStatus: status, error: null });
+    });
   }
 
   async loadTasksPage(offset = this.state.tasksOffset): Promise<void> {
@@ -468,6 +864,8 @@ export class WorkbenchController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearHoldDriveLoop();
+    this.webrtc.dispose();
     if (this.copiedTimer !== undefined) clearTimeout(this.copiedTimer);
     this.downloadAbort?.abort();
     for (const d of this.disposables) d.dispose();

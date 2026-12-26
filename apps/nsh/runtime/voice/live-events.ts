@@ -1,6 +1,7 @@
 import type { SessionRuntime } from "./live-session.js";
 import type { NormalizedRealtimeEvent } from "./protocol.js";
 import { nativeAudioFailure } from "./failure.js";
+import { logVoiceDiag } from "./echo-diag.js";
 
 export async function handleEvent(
   this: SessionRuntime,
@@ -51,9 +52,10 @@ export async function handleEvent(
       this.finishResponseCancellation(responseId);
       return false;
     }
-    if (this.activeSpokenNotice) {
-      const cancelled = this.activeSpokenNotice;
+    const cancelled = this.activeSpokenNotice;
+    if (cancelled) {
       this.activeSpokenNotice = undefined;
+      this.pendingRestrictedNoticeResponse = false;
       this.resolveSpokenNotice(cancelled, {
         completed: false,
         interruptedReason: normalized.reason ? `provider.response_cancelled: ${normalized.reason}` : "response_cancelled",
@@ -71,7 +73,7 @@ export async function handleEvent(
     this.responseInProgress = false;
     this.serverResponseDone = false;
     if (responseId) this.toolCallResponseIds.delete(responseId);
-    if (normalized.text) {
+    if (normalized.text && !cancelled?.voiceOnly) {
       this.transcript = normalized.text;
       this.transcriptTurnOpen = false;
       this.transcriptResponseId = responseId;
@@ -156,6 +158,17 @@ export async function handleEvent(
     const audio = this.options.audio;
     try {
       const status = audio.status();
+      this.lastAudioStatus = status;
+      logVoiceDiag(
+        "session_updated",
+        {
+          provider: this.options.protocol.providerId,
+          sessionId: normalized.sessionId ?? "",
+          fromWakeWord: this.options.fromWakeWord,
+          ...(normalized.sessionConfig ? { sessionConfig: normalized.sessionConfig } : {}),
+        },
+        status,
+      );
       if (status.errorCode) throw nativeAudioFailure(status);
       if (this.purpose === "preview") {
         if (status.state !== "running") audio.start(false);
@@ -285,7 +298,29 @@ export async function handleEvent(
     }
     this.responseInProgress = true;
     this.serverResponseDone = false;
+    if (responseId) {
+      if (
+        this.restrictedUntilNextUserTurn ||
+        this.pendingRestrictedNoticeResponse ||
+        this.activeSpokenNotice?.disallowTools ||
+        this.activeSpokenNotice?.kind === "iui_choice" ||
+        this.activeSpokenNotice?.kind === "iui_failure"
+      ) {
+        this.markRestrictedNoticeResponse(responseId);
+        this.transport.blockContinuationForResponse(responseId);
+        this.restrictedUntilNextUserTurn = true;
+        this.pendingRestrictedNoticeResponse = false;
+      } else {
+        this.bindResponseToCurrentTurn(responseId);
+      }
+    }
   } else if (normalized.kind === "audio_started") {
+    if (responseId && (this.pendingRestrictedNoticeResponse || this.restrictedUntilNextUserTurn)) {
+      this.markRestrictedNoticeResponse(responseId);
+      this.transport.blockContinuationForResponse(responseId);
+      this.restrictedUntilNextUserTurn = true;
+      this.pendingRestrictedNoticeResponse = false;
+    }
     if (
       this.pendingAutoResponseCancel &&
       !this.dispatchingNotice &&
@@ -382,8 +417,8 @@ export async function handleEvent(
       }
     }
   } else if (normalized.kind === "audio_stop") {
-    if (this.activeSpokenNotice) {
-      const stoppedNotice = this.activeSpokenNotice;
+    const stoppedNotice = this.activeSpokenNotice;
+    if (stoppedNotice) {
       this.activeSpokenNotice = undefined;
       this.resolveSpokenNotice(stoppedNotice, {
         completed: false,
@@ -403,6 +438,12 @@ export async function handleEvent(
       responseId || this.responseId,
       normalized.turnId !== undefined ? normalized.turnId : this.turnId,
     );
+    if (stoppedNotice?.voiceOnly) {
+      // MOSS may send response.interrupted with partial text after response.audio.stop.
+      this.markResponseCancelled(responseId || this.responseId);
+      this.responseId = "";
+      this.turnId = "";
+    }
     this.audioPipeline.clearOutput(this.options.audio);
     this.options.onAudioLevel?.(0);
     this.outputStreamDone = false;

@@ -109,7 +109,7 @@ jobs:
   nsh-app:
     name: NSH Check & Headless UI Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       HUSKY: "0"
       LOOI_APP_BUILD: "1"
@@ -170,5 +170,5 @@ jobs:
       - name: Test NSH app (Rust & Headless UI)
         env:
           NSH_CLI_PATH: ${{ runner.temp }}/nsh-cli/nsh
-          RUST_TEST_THREADS: "2"
+          RUST_TEST_THREADS: "1"
         run: pnpm --filter @super-looi/nsh exec node --import tsx scripts/nsh.ts test --jobs 1

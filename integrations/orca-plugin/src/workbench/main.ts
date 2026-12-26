@@ -4,6 +4,7 @@ import { createWorkbenchController, type SurfaceMode, type WorkbenchController, 
 import { createWorkbenchShell, type MountedShell } from "./shell.ts";
 import { createSidebarShell } from "./sidebar-shell.ts";
 import { formatCountdown } from "./view-model.ts";
+import { releaseEmbodiedVideo, renderEmbodiedView, updateEmbodiedLiveNodes } from "./views-embodied.ts";
 import { renderMemoryView } from "./views-memory.ts";
 import { renderOverviewView } from "./views-overview.ts";
 import { renderSchedulesView } from "./views-schedules.ts";
@@ -25,7 +26,12 @@ function applyEditorTypography(state: WorkbenchState): void {
 }
 
 function renderActiveStage(state: WorkbenchState, ctrl: WorkbenchController): HTMLElement {
+  if (state.activeTab !== "embodied") {
+    releaseEmbodiedVideo();
+  }
   switch (state.activeTab) {
+    case "embodied":
+      return renderEmbodiedView(state, ctrl);
     case "tasks":
       return renderTasksView(state, ctrl);
     case "schedules":
@@ -67,6 +73,31 @@ function computeStageKey(state: WorkbenchState): unknown[] {
         state.tasksLoading,
         state.auditFilter,
         state.busy,
+      ];
+    case "embodied":
+      return [
+        ...base,
+        state.embodiedStatus,
+        state.embodiedServerInfo,
+        state.embodiedSnapshotDataUrl,
+        state.embodiedSnapshotMeta,
+        state.embodiedFacing,
+        state.embodiedDimension,
+        state.embodiedFps,
+        state.embodiedWebRtcState,
+        state.embodiedWebRtcReason,
+        state.embodiedWebRtcDataChannelOpen,
+        state.embodiedSpeakerMuted,
+        state.embodiedTalkbackMode,
+        state.embodiedTalkbackActive,
+        state.embodiedAudioError,
+        state.embodiedControlMode,
+        state.embodiedDriveSpeed,
+        state.embodiedTurnSpeed,
+        state.embodiedStepMs,
+        state.embodiedActiveDrive,
+        state.embodiedKeyboardEnabled,
+        state.embodiedLoading,
       ];
     case "tasks":
       return [
@@ -163,7 +194,49 @@ function renderStageWithScroll(stage: HTMLElement, state: WorkbenchState, ctrl: 
 }
 
 function bindKeyboardShortcuts(ctrl: WorkbenchController): () => void {
-  const tabs: readonly WorkbenchTabId[] = ["overview", "tasks", "schedules", "memory", "workspace"];
+  const tabs: readonly WorkbenchTabId[] = ["overview", "embodied", "tasks", "schedules", "memory", "workspace"];
+  const pressedDriveKeys = new Set<string>();
+
+  const computeDriveFromKeys = () => {
+    const state = ctrl.getState();
+    if (
+      state.activeTab !== "embodied" ||
+      !state.embodiedKeyboardEnabled ||
+      state.snapshot?.status !== "connected" ||
+      !state.embodiedStatus?.modeActive
+    ) {
+      if (pressedDriveKeys.size > 0) {
+        pressedDriveKeys.clear();
+        void ctrl.stopHoldDrive();
+      }
+      return;
+    }
+    let speedDir = 0;
+    let turnDir = 0;
+    if (pressedDriveKeys.has("w") || pressedDriveKeys.has("arrowup")) speedDir += 1;
+    if (pressedDriveKeys.has("s") || pressedDriveKeys.has("arrowdown")) speedDir -= 1;
+    if (pressedDriveKeys.has("a") || pressedDriveKeys.has("arrowleft")) turnDir += 1;
+    if (pressedDriveKeys.has("d") || pressedDriveKeys.has("arrowright")) turnDir -= 1;
+
+    if (speedDir === 0 && turnDir === 0) {
+      void ctrl.stopHoldDrive();
+      return;
+    }
+    const speed = speedDir * state.embodiedDriveSpeed;
+    const turn = turnDir * (speedDir !== 0 ? Math.round(state.embodiedTurnSpeed * 0.7) : state.embodiedTurnSpeed);
+    ctrl.startHoldDrive(speed, turn);
+  };
+
+  const isDriveKey = (k: string) =>
+    k === "w" ||
+    k === "a" ||
+    k === "s" ||
+    k === "d" ||
+    k === "arrowup" ||
+    k === "arrowdown" ||
+    k === "arrowleft" ||
+    k === "arrowright";
+
   const handler = (ev: KeyboardEvent) => {
     const target = ev.target as HTMLElement | null;
     const inInput = Boolean(
@@ -175,7 +248,7 @@ function bindKeyboardShortcuts(ctrl: WorkbenchController): () => void {
     );
     const state = ctrl.getState();
 
-    if ((ev.metaKey || ev.ctrlKey) && ev.key >= "1" && ev.key <= "5") {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key >= "1" && ev.key <= "6") {
       ev.preventDefault();
       const idx = Number(ev.key) - 1;
       if (tabs[idx]) ctrl.setTab(tabs[idx]!);
@@ -197,6 +270,51 @@ function bindKeyboardShortcuts(ctrl: WorkbenchController): () => void {
     }
 
     if (inInput || state.pairingModalOpen || state.scheduleFormDraft) return;
+
+    if (state.activeTab === "embodied" && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      const lower = ev.key.toLowerCase();
+      if (lower === "v" && state.embodiedWebRtcState === "connected") {
+        ev.preventDefault();
+        if (!ev.repeat) {
+          void ctrl.startPushToTalk();
+        }
+        return;
+      }
+      if (state.embodiedKeyboardEnabled) {
+        if (ev.code === "Space" || ev.key === " ") {
+          ev.preventDefault();
+          pressedDriveKeys.clear();
+          void ctrl.stopBody();
+          return;
+        }
+        if (isDriveKey(lower)) {
+          ev.preventDefault();
+          if (!pressedDriveKeys.has(lower)) {
+            pressedDriveKeys.add(lower);
+            computeDriveFromKeys();
+          }
+          return;
+        }
+        if (!ev.repeat && state.embodiedStatus?.modeActive) {
+          const curHead = Math.round(state.embodiedStatus.body.headDegrees ?? 45);
+          if (lower === "q") {
+            ev.preventDefault();
+            void ctrl.sendBodyPulse({ action: "head_set", headDegrees: Math.min(90, curHead + 5) });
+            return;
+          }
+          if (lower === "e") {
+            ev.preventDefault();
+            void ctrl.sendBodyPulse({ action: "head_set", headDegrees: Math.max(0, curHead - 5) });
+            return;
+          }
+          if (lower === "l") {
+            ev.preventDefault();
+            void ctrl.sendBodyPulse({ action: state.embodiedStatus.body.lightOn ? "light_off" : "light_on" });
+            return;
+          }
+        }
+      }
+    }
 
     if (ev.key === "/") {
       const searchTarget = document.querySelector<HTMLInputElement>(
@@ -220,14 +338,47 @@ function bindKeyboardShortcuts(ctrl: WorkbenchController): () => void {
     }
   };
 
+  const keyupHandler = (ev: KeyboardEvent) => {
+    const lower = ev.key.toLowerCase();
+    if (lower === "v") {
+      void ctrl.stopPushToTalk();
+    }
+    if (pressedDriveKeys.delete(lower)) {
+      computeDriveFromKeys();
+    }
+  };
+
+  const blurHandler = () => {
+    void ctrl.stopPushToTalk();
+    if (pressedDriveKeys.size > 0) {
+      pressedDriveKeys.clear();
+      void ctrl.stopHoldDrive();
+    }
+  };
+
   window.addEventListener("keydown", handler);
-  return () => window.removeEventListener("keydown", handler);
+  window.addEventListener("keyup", keyupHandler);
+  window.addEventListener("blur", blurHandler);
+  return () => {
+    window.removeEventListener("keydown", handler);
+    window.removeEventListener("keyup", keyupHandler);
+    window.removeEventListener("blur", blurHandler);
+  };
 }
 
 function readInitialTabFromUrl(): WorkbenchTabId | undefined {
   const params = new URLSearchParams(window.location.search);
   const raw = params.get("tab") ?? window.location.hash.replace(/^#/, "");
-  if (raw === "overview" || raw === "tasks" || raw === "schedules" || raw === "memory" || raw === "workspace") return raw;
+  if (
+    raw === "overview" ||
+    raw === "embodied" ||
+    raw === "tasks" ||
+    raw === "schedules" ||
+    raw === "memory" ||
+    raw === "workspace"
+  ) {
+    return raw;
+  }
   return undefined;
 }
 
@@ -264,6 +415,8 @@ function boot(): void {
     if (!keysEqual(prevStageKey, nextKey)) {
       prevStageKey = nextKey;
       renderStageWithScroll(shell.stage, state, ctrl);
+    } else if (state.activeTab === "embodied") {
+      updateEmbodiedLiveNodes(shell.stage, state);
     }
   });
 
@@ -285,6 +438,7 @@ function boot(): void {
 
   window.addEventListener("pagehide", () => {
     window.clearInterval(countdownTimer);
+    releaseEmbodiedVideo();
     unbindKeys();
     unsubscribe();
     shell.dispose();
