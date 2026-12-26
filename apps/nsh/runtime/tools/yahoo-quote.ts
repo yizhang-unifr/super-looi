@@ -265,7 +265,7 @@ export async function executeYahooQuote(
 
   const url = `${YAHOO_CHART_BASE}/${encodeURIComponent(symbol)}?interval=1d&range=1d&includePrePost=false`;
 
-  let response: Response;
+  let response: Awaited<ReturnType<typeof fetcher>>;
   try {
     response = await fetcher(url, {
       method: "GET",

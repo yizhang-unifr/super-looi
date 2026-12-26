@@ -38,33 +38,6 @@ const MAX_NOTICE_QUEUE = 8;
 const USER_SPEAKING_WATCHDOG_MS = 25_000;
 const MAX_DRAIN_WAIT_MS = 25_000;
 const NOTICE_DRAIN_RETRY_MS = 250;
-const SELF_ECHO_WINDOW_MS = 2_000;
-
-function normalizeForEchoCheck(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]+/gu, "")
-    .trim();
-}
-
-function isLikelySelfEcho(candidate: string, assistantSpoken: string): boolean {
-  const normCand = normalizeForEchoCheck(candidate);
-  const normRef = normalizeForEchoCheck(assistantSpoken);
-  if (normCand.length < 2 || normRef.length < 2) return false;
-  if (normRef.includes(normCand)) return true;
-  if (normCand.length < 4) return false;
-  // Bigram overlap check handles minor ASR transcription differences on leaked speaker echo.
-  const refBigrams = new Set<string>();
-  for (let i = 0; i < normRef.length - 1; i += 1) {
-    refBigrams.add(normRef.slice(i, i + 2));
-  }
-  let hits = 0;
-  const total = normCand.length - 1;
-  for (let i = 0; i < total; i += 1) {
-    if (refBigrams.has(normCand.slice(i, i + 2))) hits += 1;
-  }
-  return hits / total >= 0.6;
-}
 
 /** Owns the full lifecycle, two-stage barge-in, ASR->LLM->TTS pipelining, and truncation writeback for cascaded voice. */
 export class CascadedVoiceSession implements VoiceSession {
@@ -115,8 +88,6 @@ export class CascadedVoiceSession implements VoiceSession {
   private idleTimer?: ReturnType<typeof setTimeout>;
   private userSpeakingTimer?: ReturnType<typeof setTimeout>;
   private drainStartedAt = 0;
-  private lastAssistantSpokenText = "";
-  private lastPlaybackEndedAt = 0;
   private disposed = false;
 
   constructor(private readonly options: CascadedVoiceSessionOptions) {
@@ -132,13 +103,7 @@ export class CascadedVoiceSession implements VoiceSession {
     this.config = options.voiceIdOverride !== undefined ? { ...options.config, ttsVoiceId: options.voiceIdOverride } : options.config;
     const homeChoices = options.home?.references.lastPresented();
     this.previousHomeChoices = homeChoices?.length ? `重连前最后一组家居候选数据，按当时的返回顺序排列。用户继续选择时可参考这些引用，后续工具返回的候选优先。\n${JSON.stringify(homeChoices)}` : "";
-    this.asr = new AsrBackend({
-      audio: options.audio,
-      config: () => this.config,
-      resolveFallbackApiKey: () => options.credentials.resolveCloudAsrApiKey(this.config),
-      fetch: options.fetch,
-      redactSecrets: options.redactSecrets,
-    });
+    this.asr = new AsrBackend({ audio: options.audio, config: () => this.config, fetch: options.fetch, redactSecrets: options.redactSecrets });
     this.tts = new TtsBackend({ audio: options.audio, vault: options.vault, credentials: options.credentials, config: () => this.config, localTts: options.localTts, fetch: options.fetch, redactSecrets: options.redactSecrets });
     this.bargeIn = new BargeInController({
       audio: options.audio, isDisposed: () => this.disposed,
@@ -438,17 +403,7 @@ export class CascadedVoiceSession implements VoiceSession {
   }
   private nativeCascadedConfigJson(): string {
     const modelsDir = this.options.cascadedModelsDir;
-    return JSON.stringify({
-      asrMode: this.config.asrMode,
-      pausePreset: this.config.pausePreset,
-      streamingEnabled: this.config.streamingSubtitleEnabled,
-      ...(modelsDir
-        ? {
-            senseVoiceDir: `${modelsDir}/${this.config.localAsrModel}`,
-            zipformerDir: `${modelsDir}/zipformer`,
-          }
-        : {}),
-    });
+    return JSON.stringify({ asrMode: this.config.asrMode, pausePreset: this.config.pausePreset, streamingEnabled: this.config.streamingSubtitleEnabled, ...(modelsDir ? { senseVoiceDir: `${modelsDir}/${this.config.localAsrModel}`, zipformerDir: `${modelsDir}/zipformer` } : {}) });
   }
   holdIdleFor(durationMs: number): void {
     if (this.disposed || durationMs <= 0) return;
@@ -822,7 +777,7 @@ export class CascadedVoiceSession implements VoiceSession {
         tracer: this.options.tracer, sessionTrace: this.traceTracker.observation(), seq, durationMs: event.durationMs,
         asrMode: this.config.asrMode, asr: this.asr, audio: this.options.audio, pcm: event.pcm,
         utteranceId: event.utteranceId || undefined,
-        language: this.config.cloudAsrLanguage || undefined, signal: asrController.signal,
+        language: this.conversationLanguage, signal: asrController.signal,
         isSuperseded: () => this.disposed || seq !== this.utteranceSeq,
       });
     } finally {
@@ -864,21 +819,6 @@ export class CascadedVoiceSession implements VoiceSession {
       turnSpan?.end({ "langfuse.observation.output": text });
       this.userTranscript = text; this.publish({ userTranscript: text });
       this.silenceSince = Date.now(); this.resumeWaiting();
-      return;
-    }
-    const recentAssistantText = `${this.lastAssistantSpokenText} ${this.transcript}`.trim();
-    const nearPlayback =
-      Boolean(snapshot) ||
-      this.isPlaybackActive() ||
-      (this.lastPlaybackEndedAt > 0 && Date.now() - this.lastPlaybackEndedAt < SELF_ECHO_WINDOW_MS);
-    if (nearPlayback && isLikelySelfEcho(text, recentAssistantText)) {
-      this.preemptive.cancel();
-      turnSpan?.end({ "langfuse.observation.output": text, "langfuse.observation.metadata.droppedSelfEcho": true });
-      this.bargeIn.restoreGainIfIdle();
-      if (!this.activeTurn && !this.isPlaybackActive()) {
-        this.silenceSince = Date.now();
-        this.resumeWaiting();
-      }
       return;
     }
     const decision = this.bargeIn.classifyTranscribedUtterance(snapshot, text, event.durationMs, Boolean(this.activeTurn));
@@ -944,10 +884,6 @@ export class CascadedVoiceSession implements VoiceSession {
 
   private finishActiveTurnPlayback(): void {
     const turn = this.activeTurn;
-    if (this.transcript.trim()) {
-      this.lastAssistantSpokenText = this.transcript.trim().slice(-512);
-      this.lastPlaybackEndedAt = Date.now();
-    }
     if (!turn) return;
     this.activeTurn = undefined;
     this.drainStartedAt = 0;

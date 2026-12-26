@@ -5,13 +5,13 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
 
+use crate::local_tts::LocalTtsHost;
 use crate::{
     audio::VoiceAudio,
     camera::XiaomiCameraHost,
     credentials::CredentialVault,
     device_camera::DeviceCameraHost,
     device_motion::DeviceMotionHost,
-    local_tts::LocalTtsHost,
     media_web_player::MediaWebPlayerHost,
     webrtc::{
         EmbodiedWebRtcHost, MobileWebRtcCloseParams, MobileWebRtcIceParams,
@@ -22,11 +22,11 @@ use crate::{
 use super::services_sys::str_arg;
 
 pub(crate) struct MediaServices {
+    media_web_player: MediaWebPlayerHost,
     pub(crate) audio: Rc<RefCell<VoiceAudio>>,
     pub(crate) xiaomi_camera: Arc<XiaomiCameraHost>,
     pub(crate) device_camera: Arc<DeviceCameraHost>,
     pub(crate) device_motion: Arc<DeviceMotionHost>,
-    pub(crate) media_web_player: Arc<MediaWebPlayerHost>,
     pub(crate) local_tts: Arc<LocalTtsHost>,
     pub(crate) embodied_webrtc: Arc<EmbodiedWebRtcHost>,
 }
@@ -38,28 +38,27 @@ impl MediaServices {
         let xiaomi_camera = Arc::new(XiaomiCameraHost::from_vault(cam_vault));
         let device_camera = Arc::new(DeviceCameraHost::from_data_dir(Some(data_dir)));
         let device_motion = Arc::new(DeviceMotionHost::new());
-        let media_web_player = Arc::new(MediaWebPlayerHost::new());
-        let local_tts = Arc::new(LocalTtsHost::from_data_dir(data_dir));
         let audio_tap = audio.borrow().webrtc_tap();
         let embodied_webrtc = EmbodiedWebRtcHost::new(device_camera.clone(), audio_tap);
         Ok(Self {
+            media_web_player: MediaWebPlayerHost,
             audio,
             xiaomi_camera,
             device_camera,
             device_motion,
-            media_web_player,
-            local_tts,
+            local_tts: Arc::new(LocalTtsHost::from_data_dir(data_dir)),
             embodied_webrtc,
         })
     }
 
     pub(crate) fn close(&self) {
         self.embodied_webrtc.close_nonblocking("runtime_close");
+        self.media_web_player.close_login();
+        self.media_web_player.stop();
         self.audio.borrow_mut().stop();
         self.xiaomi_camera.stop_all();
         self.device_camera.stop_all();
         self.device_motion.stop_all();
-        self.media_web_player.stop();
         self.local_tts.cancel_download();
         self.local_tts.cancel();
     }
@@ -71,11 +70,11 @@ impl MediaServices {
         args: &Value,
     ) -> Result<Value, String> {
         match service {
+            "media_web_player" => self.call_media_web_player_sync(method, args),
             "audio" => self.call_audio_sync(method, args),
             "xiaomi_camera" => self.call_xiaomi_camera_sync(method, args),
             "device_camera" => self.call_device_camera_sync(method, args),
             "device_motion" => self.call_device_motion_sync(method, args),
-            "media_web_player" => self.call_media_web_player_sync(method, args),
             "local_tts" => self.call_local_tts_sync(method, args),
             "embodied_webrtc" => self.call_embodied_webrtc_sync(method, args),
             _ => Err(format!("ERR_UNKNOWN_SERVICE: {service}")),
@@ -101,22 +100,22 @@ impl MediaServices {
                     let expected_sha256 = args["expectedSha256"].as_str().map(str::to_owned);
                     let bearer_token = args["bearerToken"].as_str().map(str::to_owned);
                     let res = local_tts
-                        .install_pack_direct(pack_id, url, expected_sha256, bearer_token)
+                        .install_pack(pack_id, url, expected_sha256, bearer_token)
                         .await;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 "removePack" => {
                     let pack_id = str_arg(&args, "packId")?.to_owned();
-                    let res = local_tts.remove_pack_direct(pack_id).await;
+                    let res = local_tts.remove_pack(pack_id).await;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 "loadModel" => {
                     let pack_id = str_arg(&args, "packId")?.to_owned();
-                    let res = local_tts.load_model_direct(pack_id).await;
+                    let res = local_tts.load_model(pack_id).await;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 "unloadModel" => {
-                    let res = local_tts.unload_model_direct().await;
+                    let res = local_tts.unload_model().await;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 "synthesize" => {
@@ -127,7 +126,7 @@ impl MediaServices {
                     let num_steps = args["numSteps"].as_i64().map(|v| v as i32);
                     let silence_scale = args["silenceScale"].as_f64();
                     let res = local_tts
-                        .synthesize_direct(text, sid, speed, lang, num_steps, silence_scale)
+                        .synthesize(text, sid, speed, lang, num_steps, silence_scale)
                         .await;
                     let pcm_b64 = base64::engine::general_purpose::STANDARD.encode(&res.pcm24k);
                     Ok(json!({
@@ -557,6 +556,28 @@ impl MediaServices {
         }
     }
 
+    fn call_local_tts_sync(&self, method: &str, _args: &Value) -> Result<Value, String> {
+        match method {
+            "supported" => Ok(json!(self.local_tts.supported())),
+            "storageDir" => Ok(json!(self.local_tts.storage_dir())),
+            "listPacks" => {
+                serde_json::to_value(self.local_tts.list_packs()).map_err(|e| e.to_string())
+            }
+            "downloadStatus" => {
+                serde_json::to_value(self.local_tts.download_status()).map_err(|e| e.to_string())
+            }
+            "cancelDownload" => {
+                self.local_tts.cancel_download();
+                Ok(Value::Null)
+            }
+            "modelStatus" => {
+                serde_json::to_value(self.local_tts.model_status()).map_err(|e| e.to_string())
+            }
+            "cancel" => Ok(json!(self.local_tts.cancel())),
+            _ => Err(format!("ERR_UNKNOWN_METHOD: local_tts.{method}")),
+        }
+    }
+
     fn call_xiaomi_camera_sync(&self, method: &str, args: &Value) -> Result<Value, String> {
         match method {
             "cancelLogin" => {
@@ -708,31 +729,8 @@ impl MediaServices {
                 Ok(json!(self.media_web_player.open_login(url, title)?))
             }
             "closeLogin" => Ok(json!(self.media_web_player.close_login())),
-            "isLoginOpen" => Ok(json!(self.media_web_player.is_login_open())),
             "drainEventsJson" => Ok(json!(self.media_web_player.drain_events_json())),
             _ => Err(format!("ERR_UNKNOWN_METHOD: media_web_player.{method}")),
-        }
-    }
-
-    fn call_local_tts_sync(&self, method: &str, _args: &Value) -> Result<Value, String> {
-        match method {
-            "supported" => Ok(json!(self.local_tts.supported())),
-            "storageDir" => Ok(json!(self.local_tts.storage_dir())),
-            "listPacks" => {
-                serde_json::to_value(self.local_tts.list_packs()).map_err(|e| e.to_string())
-            }
-            "downloadStatus" => {
-                serde_json::to_value(self.local_tts.download_status()).map_err(|e| e.to_string())
-            }
-            "cancelDownload" => {
-                self.local_tts.cancel_download();
-                Ok(Value::Null)
-            }
-            "modelStatus" => {
-                serde_json::to_value(self.local_tts.model_status()).map_err(|e| e.to_string())
-            }
-            "cancel" => Ok(json!(self.local_tts.cancel())),
-            _ => Err(format!("ERR_UNKNOWN_METHOD: local_tts.{method}")),
         }
     }
 

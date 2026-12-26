@@ -103,6 +103,8 @@ export class VoiceRuntime {
   private providerId: string;
   private protocol?: RealtimeProtocolAdapter;
   private state: VoiceState;
+  private pendingMediaStandby = false;
+  private mediaStandbyTimer?: ReturnType<typeof setTimeout>;
   private session?: VoiceSession;
   private readonly contextLedger = new VoiceContextLedger();
   private readonly socketPrewarmer: VoiceSocketPrewarmer;
@@ -137,10 +139,6 @@ export class VoiceRuntime {
   private interruptedClearTimer?: ReturnType<typeof setTimeout>;
   private prewarmActive = false;
   private localAsrPrewarmPaused = false;
-  private pendingMediaStandby = false;
-  private mediaStandbyFallbackTimer?: ReturnType<typeof setTimeout>;
-  private cachedPreviewInput?: Uint8Array;
-  private previewInputLoad?: Promise<Uint8Array>;
   private wakeDoaTimer?: ReturnType<typeof setTimeout>;
   private wakeEvalTimer?: ReturnType<typeof setTimeout>;
   private wakeEvalAbort?: AbortController;
@@ -341,31 +339,11 @@ export class VoiceRuntime {
       },
     });
     this.wakeAckTts = new TtsBackend({
+      localTts: options.localTts,
       audio: options.audio,
       vault: options.vault,
       credentials: this.credentials,
       config: () => this.credentials.cascadedConfig,
-      localTts: options.localTts
-        ? {
-            isReady: () => Boolean(options.localTts?.()?.isReady()),
-            voiceSignature: () => options.localTts?.()?.voiceSignature?.() ?? "",
-            synthesizePcm24k: async (text, opts) => {
-              const port = options.localTts?.();
-              if (!port) {
-                return {
-                  ok: false,
-                  cancelled: false,
-                  failure: {
-                    stage: "local_tts.not_ready",
-                    code: "ERR_LOCAL_TTS_UNREADY",
-                    reason: "Local offline TTS runtime is not initialized",
-                  },
-                };
-              }
-              return port.synthesizePcm24k(text, opts);
-            },
-          }
-        : undefined,
       fetch: options.fetch,
       redactSecrets: options.redactSecrets,
     });
@@ -483,25 +461,21 @@ export class VoiceRuntime {
     void Promise.resolve(this.options.emergencyStopBody?.()).catch(() => {});
   }
 
+  private localVoiceReadiness() {
+    return {
+      isLocalAsrReady: this.isLocalAsrReady(),
+      isLocalTtsReady: this.options.localTts?.isReady() ?? false,
+    };
+  }
+
   private isLocalAsrReady(): boolean {
     if (!this.modelManager) return true;
     const activeModel = this.credentials.cascadedConfig.localAsrModel;
     return this.cascadedModelsCache?.[activeModel]?.state === "ready";
   }
 
-  private isLocalTtsReady(): boolean {
-    return Boolean(this.options.localTts?.()?.isReady());
-  }
-
-  private readinessOptions() {
-    return {
-      isLocalAsrReady: this.isLocalAsrReady(),
-      isLocalTtsReady: this.isLocalTtsReady(),
-    };
-  }
-
   configuration(): VoiceConfigurationSnapshot {
-    return this.credentials.configuration(this.providerId, this.readinessOptions());
+    return this.credentials.configuration(this.providerId, this.localVoiceReadiness());
   }
 
   cascadedConfig(): CascadedVoiceConfig {
@@ -522,6 +496,10 @@ export class VoiceRuntime {
     }
     this.prewarmLocalAsrIfNeeded();
     return this.refreshCredentials(this.state.wakeEnabled);
+  }
+
+  cascadedModelsSnapshot(): CascadedModelsSnapshot | null {
+    return this.cascadedModelsCache ?? null;
   }
 
   async cascadedModelsStatus(): Promise<CascadedModelsSnapshot> {
@@ -637,7 +615,7 @@ export class VoiceRuntime {
     this.prewarmLocalAsrIfNeeded();
     if (
       this.state.wakeEnabled &&
-      this.credentials.isProviderReady(this.providerId, this.readinessOptions())
+      this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness())
     ) {
       void this.enterStandby();
     }
@@ -738,7 +716,7 @@ export class VoiceRuntime {
     if (
       enabled &&
       options.autoStandby !== false &&
-      this.credentials.isProviderReady(this.providerId, this.readinessOptions()) &&
+      this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness()) &&
       ["idle", "error", "permission"].includes(this.state.phase)
     ) {
       void this.enterStandby();
@@ -789,7 +767,7 @@ export class VoiceRuntime {
   /**
    * Zero-billing cold-start prewarm: for realtime providers, opens a naked
    * WebSocket (DNS + TCP + TLS + WS Upgrade only, zero session/audio frames,
-   * 15s idle TTL); for cascaded local ASR, prewarms the native SenseVoice runtime.
+   * 15s idle TTL); for cascaded local ASR, prewarms the selected native offline model.
    */
   prewarm(): void {
     if (this.closed) return;
@@ -856,20 +834,20 @@ export class VoiceRuntime {
     }
   }
 
+  /** Refreshes plugin-contributed voice tools on an active conversation session. */
+  refreshPluginVoiceTools(): void {
+    if (this.closed) return;
+    if (this.session?.sessionPurpose === "conversation") {
+      this.session.updatePluginVoiceTools(this.options.pluginVoiceTools?.() ?? [], true);
+    }
+  }
+
   /** Updates the market price note slice independently from task receipts and plugin context. */
   setMarketNote(note: string, syncActiveSession = true): void {
     if (this.closed) return;
     this.marketNote = note.trim();
     if (this.session?.sessionPurpose === "conversation") {
       this.session.updateMarketNote(this.marketNote, syncActiveSession);
-    }
-  }
-
-  /** Refreshes plugin-contributed voice tools on an active conversation session. */
-  refreshPluginVoiceTools(): void {
-    if (this.closed) return;
-    if (this.session?.sessionPurpose === "conversation") {
-      this.session.updatePluginVoiceTools(this.options.pluginVoiceTools?.() ?? [], true);
     }
   }
 
@@ -901,7 +879,7 @@ export class VoiceRuntime {
     }
     if (
       this.readAudioStatus().permission !== "granted" ||
-      !this.credentials.isProviderReady(this.providerId, this.readinessOptions())
+      !this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness())
     ) {
       return false;
     }
@@ -935,7 +913,7 @@ export class VoiceRuntime {
     const reason = this.closed ? "voice_closed"
       : permission !== "granted" ? `microphone_permission_${permission}`
       : this.session?.sessionPurpose === "preview" ? "voice_preview_active"
-      : !this.credentials.isProviderReady(this.providerId, this.readinessOptions()) ? "voice_provider_unconfigured"
+      : !this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness()) ? "voice_provider_unconfigured"
       : undefined;
     if (reason) {
       if (onTranscript) throw Object.assign(new Error(reason), { stage: "voice.listen", code: reason });
@@ -1073,7 +1051,7 @@ export class VoiceRuntime {
 
     // Mode 2: Standby + followUpExpected -> open direct duplex Realtime/Cascaded session with short follow-up window.
     if (request.followUpExpected) {
-      if (!this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() })) {
+      if (!this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness())) {
         return { completed: false, channel: "none", interruptedReason: "voice_provider_unconfigured" };
       }
       if (this.readAudioStatus().permission !== "granted") {
@@ -1212,7 +1190,7 @@ export class VoiceRuntime {
           const canResumeWake =
             this.state.wakeEnabled &&
             this.options.canAutoStandby?.() !== false &&
-            this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() });
+            this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness());
           this.publish({ phase: "idle", muted: false });
           if (canResumeWake) {
             void this.enterStandby();
@@ -1288,7 +1266,7 @@ export class VoiceRuntime {
 
     const mutedBroadcast = options.capturePolicy === "muted_broadcast";
     if (!this.session || this.session.sessionPurpose !== "conversation" || this.session.isDisposed) {
-      if (!this.credentials.isProviderReady(this.providerId, this.readinessOptions())) {
+      if (!this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness())) {
         return { completed: false, interruptedReason: "voice_provider_unconfigured" };
       }
       if (this.readAudioStatus().permission !== "granted") {
@@ -1439,8 +1417,9 @@ export class VoiceRuntime {
     if (
       this.closed ||
       this.options.canAutoStandby?.() === false ||
+      this.options.localTts?.isPlaybackActive?.() ||
       this.state.wakeNeedsConfiguration ||
-      !this.credentials.isProviderReady(this.providerId, this.readinessOptions()) ||
+      !this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness()) ||
       !this.state.wakeEnabled
     ) {
       return;
@@ -1647,7 +1626,6 @@ export class VoiceRuntime {
     const fromStandby = this.state.phase === "standby";
 
     ++this.standbyGeneration;
-    this.clearMediaStandbyState();
     this.bufferedWakeEvent = undefined;
     if (this.wakeDoaTimer !== undefined) {
       clearTimeout(this.wakeDoaTimer);
@@ -1786,6 +1764,7 @@ export class VoiceRuntime {
 
     const session: VoiceSession = isCascaded
       ? new CascadedVoiceSession({
+          localTts: this.options.localTts,
           ...sharedConversationHooks,
           ...sharedFastPathHooks,
           fromWakeWord: options.fromWakeWord === true,
@@ -1799,7 +1778,6 @@ export class VoiceRuntime {
           credentials: this.credentials,
           vault: this.options.vault,
           llmModelManager: this.options.llmModelManager?.(),
-          localTts: this.options.localTts?.(),
           cascadedModelsDir: this.options.cascadedModelsDir,
           onStatePatch: (patch) => {
             if (this.session === session) {
@@ -1893,7 +1871,6 @@ export class VoiceRuntime {
         : this.state.transcript;
     const initialLanguage = this.options.defaultLanguage?.() ?? "zh-CN";
     ++this.standbyGeneration;
-    this.clearMediaStandbyState();
     this.bufferedWakeEvent = undefined;
     if (this.wakeDoaTimer !== undefined) {
       clearTimeout(this.wakeDoaTimer);
@@ -1906,6 +1883,7 @@ export class VoiceRuntime {
 
     const session: VoiceSession = isCascaded
       ? new CascadedVoiceSession({
+          localTts: this.options.localTts,
           purpose: "preview",
           previewText: options.sampleText,
           voiceIdOverride: targetVoiceId,
@@ -1913,7 +1891,6 @@ export class VoiceRuntime {
           credentials: this.credentials,
           vault: this.options.vault,
           llmModelManager: this.options.llmModelManager?.(),
-          localTts: this.options.localTts?.(),
           cascadedModelsDir: this.options.cascadedModelsDir,
           initialLanguage,
           audio: this.createCascadedAudioObserver(this.options.audio),
@@ -1984,7 +1961,7 @@ export class VoiceRuntime {
         !this.session &&
         this.state.wakeEnabled &&
         this.options.canAutoStandby?.() !== false &&
-        this.credentials.isProviderReady(this.providerId, { isLocalAsrReady: this.isLocalAsrReady() })
+        this.credentials.isProviderReady(this.providerId, this.localVoiceReadiness())
       ) {
         void this.enterStandby();
       }
@@ -2070,9 +2047,37 @@ export class VoiceRuntime {
     }
   }
 
+  private clearMediaStandby(): void {
+    this.pendingMediaStandby = false;
+    if (this.mediaStandbyTimer !== undefined) {
+      clearTimeout(this.mediaStandbyTimer);
+      this.mediaStandbyTimer = undefined;
+    }
+  }
+
+  /** Allow the current voice tool to finish its spoken confirmation first. */
+  yieldToMediaPlayback(): void {
+    if (this.closed) return;
+    if (this.state.phase === "connecting") {
+      this.endSession();
+      return;
+    }
+    if (this.state.phase !== "speaking" && this.state.phase !== "listening") return;
+    this.clearMediaStandby();
+    this.pendingMediaStandby = true;
+    if (this.state.phase === "listening") this.scheduleMediaStandby(2_500);
+  }
+
+  private scheduleMediaStandby(delayMs: number): void {
+    this.mediaStandbyTimer = setTimeout(() => {
+      this.clearMediaStandby();
+      if (!this.closed && this.state.phase === "listening") this.endSession();
+    }, delayMs);
+  }
+
   endSession(preserveError = "", standbyError = preserveError): void {
+    this.clearMediaStandby();
     ++this.standbyGeneration;
-    this.clearMediaStandbyState();
     this.cancelWakeEval();
     this.bufferedWakeEvent = undefined;
     if (this.wakeDoaTimer !== undefined) {
@@ -2131,6 +2136,7 @@ export class VoiceRuntime {
     this.resetCascadedStage();
     const canResumeWake =
       this.state.wakeEnabled &&
+      !this.options.localTts?.isPlaybackActive?.() &&
       !this.closed &&
       this.options.canAutoStandby?.() !== false &&
       (!wasPreview || this.options.audio.status().permission === "granted");
@@ -2167,68 +2173,14 @@ export class VoiceRuntime {
     }
   }
 
-  private clearMediaStandbyState(): void {
-    this.pendingMediaStandby = false;
-    if (this.mediaStandbyFallbackTimer) {
-      clearTimeout(this.mediaStandbyFallbackTimer);
-      this.mediaStandbyFallbackTimer = undefined;
-    }
-  }
-
-  private transitionVoiceToMediaStandby(): void {
-    this.clearMediaStandbyState();
-    if (this.closed) return;
-    if (this.state.phase === "listening" || this.state.phase === "connecting") {
-      this.stop();
-      if (this.state.wakeEnabled && this.options.canAutoStandby?.() !== false) {
-        void this.enterStandby();
-      }
-    }
-  }
-
-  /**
-   * Yield continuous voice listening to background media playback so music audio
-   * does not trigger false ASR turns. Defers standby while a voice tool call or
-   * spoken confirmation is in progress so LOOI finishes its reply cleanly first.
-   */
-  yieldToMediaPlayback(): void {
-    if (this.closed) return;
-    if (this.state.phase === "speaking") {
-      this.clearMediaStandbyState();
-      this.pendingMediaStandby = true;
-      return;
-    }
-    if (this.state.phase === "listening") {
-      // A voice tool call (e.g. play_youtube_music) runs while phase === "listening"
-      // before LOOI speaks its confirmation. Wait briefly for "speaking"; if no
-      // confirmation follows within 2.5s (e.g. playback triggered from UI), enter standby.
-      this.clearMediaStandbyState();
-      this.pendingMediaStandby = true;
-      const timer = setTimeout(() => {
-        if (this.mediaStandbyFallbackTimer === timer) {
-          this.mediaStandbyFallbackTimer = undefined;
-        }
-        if (!this.closed && this.pendingMediaStandby && this.state.phase === "listening") {
-          this.transitionVoiceToMediaStandby();
-        }
-      }, 2_500);
-      (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
-      this.mediaStandbyFallbackTimer = timer;
-      return;
-    }
-    if (this.state.phase === "connecting") {
-      this.transitionVoiceToMediaStandby();
-    }
-  }
-
   stop(
     restoredTranscriptOverride?: string,
     error = "",
     preparingPreview = false,
     preservePrewarmed = false,
   ): void {
+    this.clearMediaStandby();
     ++this.standbyGeneration;
-    this.clearMediaStandbyState();
     this.standbyPreparing = undefined;
     this.cancelWakeEval();
     this.bufferedWakeEvent = undefined;
@@ -3158,7 +3110,13 @@ export class VoiceRuntime {
   }
 
   private publish(patch: Partial<VoiceState>): void {
-    const prevPhase = this.state.phase;
+    if (this.pendingMediaStandby && patch.phase && patch.phase !== this.state.phase) {
+      this.clearMediaStandby();
+      if (patch.phase === "speaking" || patch.phase === "listening") {
+        this.pendingMediaStandby = true;
+        if (patch.phase === "listening") this.scheduleMediaStandby(0);
+      }
+    }
     if (patch.phase === "listening") this.finishBroadcastHandshake();
     const next: VoiceState = { ...this.state, ...patch };
     if (this.sessionOpenedForBroadcast) {
@@ -3168,17 +3126,5 @@ export class VoiceRuntime {
     }
     this.state = next;
     this.options.onState(this.snapshot());
-    if (this.pendingMediaStandby && patch.phase === "speaking" && this.mediaStandbyFallbackTimer) {
-      clearTimeout(this.mediaStandbyFallbackTimer);
-      this.mediaStandbyFallbackTimer = undefined;
-    }
-    if (this.pendingMediaStandby && prevPhase === "speaking" && patch.phase === "listening") {
-      this.clearMediaStandbyState();
-      queueMicrotask(() => {
-        if (!this.closed && this.state.phase === "listening") {
-          this.transitionVoiceToMediaStandby();
-        }
-      });
-    }
   }
 }

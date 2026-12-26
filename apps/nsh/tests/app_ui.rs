@@ -405,38 +405,38 @@ fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() 
     // Scroll right-hand voice configuration down to Section 4 (Local TTS) header & controls.
     app.scroll("voice-configuration", Points(430.0))?;
     app.wait_for("本地语音（离线 TTS）")?;
-    app.wait_for("仅支持 iOS")?;
+    app.wait_for("支持 iOS 和 Android")?;
 
     // Toggle read replies aloud and switch language to English; verify persistence in storage.
     app.press("local-tts-read-replies-toggle")?;
     app.press("local-tts-language-select")?;
     app.press("English")?;
     app.wait_for_gone("日本語", Duration::from_secs(2))?;
+    let prefs_path = data
+        .path()
+        .join("node-compat")
+        .join("files")
+        .join("home")
+        .join("agent")
+        .join("local-tts-prefs.json");
     app.wait_until(
         "local tts preferences saved",
         Duration::from_secs(5),
         |_| {
-            storage
-                .entries()
-                .get("local-tts-preferences-v1")
+            std::fs::read_to_string(&prefs_path)
+                .ok()
                 .is_some_and(|raw| {
                     raw.contains(r#""readRepliesAloud":true"#) && raw.contains(r#""language":"en""#)
                 })
         },
     )?;
 
-    // Audition on headless non-iOS host must surface exact structured error.
-    app.press("local-tts-preview-btn")?;
-    app.wait_until(
-        "unsupported host error shown",
-        Duration::from_secs(5),
-        |screen| {
-            screen
-                .texts()
-                .iter()
-                .any(|text| text.contains("ERR_LOCAL_TTS_UNSUPPORTED_HOST"))
-        },
-    )?;
+    // Preview button stays disabled on headless host when no local TTS pack is ready.
+    app.wait_for("试听本地语音")?;
+    assert!(
+        app.press("local-tts-preview-btn").is_err(),
+        "preview button should remain disabled until a local TTS pack is ready"
+    );
 
     // Scroll further to verify all 3 model pack rows in landscape.
     app.scroll("voice-configuration", Points(720.0))?;

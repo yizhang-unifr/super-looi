@@ -29,6 +29,22 @@ pub const KNOWN_PACK_IDS: [&str; 3] = [
     PACK_LOOI_VITS_ZH,
 ];
 
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 4096;
+
+fn check_pack_size(stage: &str, bytes: u64, limit: u64) -> Result<(), TtsError> {
+    if bytes > limit {
+        return Err(TtsError::new(
+            stage,
+            "ERR_LOCAL_TTS_PACK_TOO_LARGE",
+            format!("Model pack exceeds the {limit} byte limit"),
+        ));
+    }
+    Ok(())
+}
+
 const PREFERRED_ZH_FSTS: [&str; 4] = ["phone.fst", "date.fst", "number.fst", "new_heteronym.fst"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +218,10 @@ pub struct InspectedPack {
     pub manifest_error: Option<String>,
 }
 
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Debug)]
 pub enum ResolvedPackFiles {
     Vits {
@@ -223,7 +242,10 @@ pub enum ResolvedPackFiles {
     },
 }
 
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Debug)]
 pub struct ResolvedPack {
     pub id: String,
@@ -593,7 +615,15 @@ pub fn extract_tar_bz2_to_staging(
         )
     })?;
 
-    for entry_result in entries {
+    let mut extracted_bytes = 0u64;
+    for (index, entry_result) in entries.enumerate() {
+        if index >= MAX_ARCHIVE_ENTRIES {
+            return Err(TtsError::new(
+                "local_tts.pack.extract",
+                "ERR_LOCAL_TTS_PACK_TOO_LARGE",
+                format!("Model pack exceeds {MAX_ARCHIVE_ENTRIES} archive entries"),
+            ));
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(TtsError::new(
                 "local_tts.pack.extract",
@@ -629,6 +659,15 @@ pub fn extract_tar_bz2_to_staging(
         let Some(rel_path) = sanitize_archive_path(&raw_path)? else {
             continue;
         };
+        extracted_bytes = extracted_bytes.saturating_add(entry.size());
+        check_pack_size(
+            "local_tts.pack.extract",
+            extracted_bytes,
+            MAX_EXTRACTED_BYTES,
+        )?;
+        if rel_path.ends_with("manifest.json") {
+            check_pack_size("local_tts.pack.extract", entry.size(), MAX_MANIFEST_BYTES)?;
+        }
         let target_path = staging.join(&rel_path);
         if entry_type.is_dir() {
             fs::create_dir_all(&target_path).map_err(|error| {
@@ -837,6 +876,12 @@ async fn download_single_file(
         ));
     }
     let file_total = response.content_length().unwrap_or(0);
+    let file_limit = if dest.ends_with("manifest.json") {
+        MAX_MANIFEST_BYTES
+    } else {
+        MAX_DOWNLOAD_BYTES.saturating_sub(base_downloaded)
+    };
+    check_pack_size("local_tts.pack.download", file_total, file_limit)?;
     if file_total > 0 {
         update_progress(progress, |p| {
             p.total_bytes = base_downloaded.saturating_add(file_total);
@@ -879,6 +924,11 @@ async fn download_single_file(
                 "Model pack download cancelled",
             ));
         }
+        check_pack_size(
+            "local_tts.pack.download",
+            downloaded.saturating_add(chunk.len() as u64),
+            file_limit,
+        )?;
         file.write_all(&chunk).map_err(|error| {
             TtsError::new(
                 "local_tts.pack.download",
@@ -1013,24 +1063,17 @@ pub async fn download_and_stage_pack(
         )
     })?;
     let trimmed_url = url.trim();
-    if !(trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://")) {
+    if !trimmed_url.starts_with("https://") {
         return Err(TtsError::new(
             "local_tts.pack.download",
             "ERR_LOCAL_TTS_INVALID_URL",
-            "Model pack URL must start with https:// or http://",
+            "Model pack URL must start with https://",
         ));
     }
     let auth_token = bearer_token
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if auth_token.is_some() && !trimmed_url.starts_with("https://") {
-        return Err(TtsError::new(
-            "local_tts.pack.download",
-            "ERR_LOCAL_TTS_INSECURE_AUTH_URL",
-            "Bearer authentication requires an https:// model pack URL",
-        ));
-    }
     let expected_sha = expected_sha256
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
@@ -1053,6 +1096,7 @@ pub async fn download_and_stage_pack(
         )
     })?;
     let client = reqwest::Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(30))
         .build()
@@ -1111,6 +1155,7 @@ pub async fn download_and_stage_pack(
     }
 
     let total_bytes = response.content_length().unwrap_or(0);
+    check_pack_size("local_tts.pack.download", total_bytes, MAX_DOWNLOAD_BYTES)?;
     update_progress(&progress, |p| {
         p.total_bytes = total_bytes;
     });
@@ -1154,6 +1199,11 @@ pub async fn download_and_stage_pack(
                     "Model pack download cancelled",
                 ));
             }
+            check_pack_size(
+                "local_tts.pack.download",
+                downloaded.saturating_add(chunk.len() as u64),
+                MAX_DOWNLOAD_BYTES,
+            )?;
             file.write_all(&chunk).map_err(|error| {
                 TtsError::new(
                     "local_tts.pack.download",
@@ -1204,7 +1254,7 @@ pub async fn download_and_stage_pack(
     let archive_for_extract = tmp_archive.clone();
     let tts_dir_for_extract = tts_dir.clone();
     let cancel_for_extract = cancel.clone();
-    let staged = nsh_core::prelude::blocking(move || {
+    let staged = tokio::task::spawn_blocking(move || {
         let res = extract_tar_bz2_to_staging(
             &archive_for_extract,
             &tts_dir_for_extract,

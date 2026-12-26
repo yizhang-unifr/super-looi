@@ -17,12 +17,12 @@ import {
   type JSX,
 } from "nsh";
 import { Button } from "nsh/base";
-import { t } from "../../i18n";
-import { StageMediaBar, StagePlaylistSheet } from "./StageMediaControls";
 import type {
   FaceStagePosture,
   StageDrawerDetent,
 } from "../../runtime/plugins/shared-types";
+import { t } from "../../i18n";
+import { StageMediaBar, StagePlaylistSheet } from "./StageMediaControls";
 import { LightToast } from "../primitives/Overlay";
 import { getPluginUiModule, listPluginUiModules } from "../plugins/registry";
 import { drawStageAmbientBackdrop, RobotFace } from "../RobotFace";
@@ -278,11 +278,11 @@ export function MorphableStage(props: MorphableStageProps) {
 
   const voiceActive = () =>
     ["connecting", "listening", "speaking"].includes(props.voiceState.phase);
+
   const playlistOpen = signal(false);
 
   const showStageMediaBar = () => {
-    if (showIntelligentUi()) return false;
-    if (!props.mediaPlayback || !props.onMediaControl || props.composeOpen) return false;
+    if (!props.mediaPlayback || !props.onMediaControl || props.composeOpen || showIntelligentUi()) return false;
     if (["listening", "speaking"].includes(props.voiceState.phase) && props.voiceState.transcript) {
       return false;
     }
@@ -295,12 +295,11 @@ export function MorphableStage(props: MorphableStageProps) {
   };
 
   const showMediaDozingOverlay = () => {
-    if (showIntelligentUi()) return false;
     const media = props.mediaPlayback;
     if (!media || (media.status !== "playing" && media.status !== "buffering")) {
       return false;
     }
-    if (voiceActive() || props.composeOpen || playlistOpen()) return false;
+    if (!showStageMediaBar() || voiceActive() || playlistOpen() || media.ducked) return false;
     if (props.activeStage && props.activeStage.presentation.active) return false;
     return true;
   };
@@ -327,6 +326,10 @@ export function MorphableStage(props: MorphableStageProps) {
   });
   cleanup(() => {
     if (zzzTimer) clearInterval(zzzTimer);
+  });
+
+  effect(() => {
+    if (!props.active || !showStageMediaBar()) playlistOpen.set(false);
   });
 
   const showResponsePreview = () => {
@@ -548,7 +551,7 @@ export function MorphableStage(props: MorphableStageProps) {
         capsuleOccludedByDrawer={capsuleOccludedByDrawer()}
         effectiveDrawerDetent={effectiveDrawerDetent()}
         allowUserSwipeCollapse={allowUserSwipeCollapse()}
-        bottomDockActive={props.composeOpen || showResponsePreview() || showWakeGuide()}
+        bottomDockActive={showStageMediaBar() || props.composeOpen || showResponsePreview() || showWakeGuide()}
         effectiveInsets={effectiveInsets()}
         layout={layout()}
         getPluginViewContext={props.getPluginViewContext}
@@ -714,35 +717,27 @@ export function MorphableStage(props: MorphableStageProps) {
             </View>
           </If>
 
-          <If
-            when={showStageMediaBar()}
-            else={
-              <If
-                when={showResponsePreview()}
-                else={
-                  <If when={showWakeGuide()}>
-                    <View style={{ pointerEvents: "auto" }}>
-                      <WakeGuideBar
-                        active={props.voiceState.phase === "standby"}
-                        configured={props.voiceConfigured}
-                        onPress={props.onToggleVoice}
-                      />
-                    </View>
-                  </If>
-                }
-              >
-                <View style={{ pointerEvents: "auto" }}>
-                  <ResponsePreview
-                    text={props.responseText}
-                    tone={props.messageTone}
-                    compactQuote={compactQuoteMode()}
-                    onOpen={props.onOpenResponse}
-                    onRetry={props.onRetryResponse}
-                  />
-                </View>
-              </If>
-            }
-          >
+          <If when={showResponsePreview()}>
+            <View style={{ pointerEvents: "auto" }}>
+              <ResponsePreview
+                text={props.responseText}
+                tone={props.messageTone}
+                compactQuote={compactQuoteMode() || (showStageMediaBar() && props.messageTone !== "error")}
+                onOpen={props.onOpenResponse}
+                onRetry={props.onRetryResponse}
+              />
+            </View>
+          </If>
+          <If when={!showResponsePreview() && !showStageMediaBar() && showWakeGuide()}>
+            <View style={{ pointerEvents: "auto" }}>
+              <WakeGuideBar
+                active={props.voiceState.phase === "standby"}
+                configured={props.voiceConfigured}
+                onPress={props.onToggleVoice}
+              />
+            </View>
+          </If>
+          <If when={showStageMediaBar()}>
             <StageMediaBar
               media={props.mediaPlayback!}
               onControl={(action) => props.onMediaControl?.(action)}
@@ -770,7 +765,6 @@ export function MorphableStage(props: MorphableStageProps) {
           </If>
         </View>
       </View>
-
       {/* Layer 50: Glass Playlist & Play-Mode Sheet */}
       <StagePlaylistSheet
         open={playlistOpen()}

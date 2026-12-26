@@ -1,7 +1,7 @@
-//! `sherpa-onnx` v2.0.3 offline TTS C-API bindings (iOS) and structured non-iOS stub.
-#[cfg(not(target_os = "ios"))]
+//! `sherpa-onnx` v2.0.3 offline TTS C-API bindings (iOS and Android) and structured desktop stub.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use super::pack::{ModelFamily, ResolvedPack, TtsError};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::atomic::AtomicU64;
 
 pub(crate) const PLAYBACK_RATE: u32 = 24_000;
@@ -16,7 +16,10 @@ pub struct GeneratedPcm {
     pub rtf: f64,
 }
 
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 fn encode_sample(sample: f32) -> [u8; 2] {
     let sample = if sample.is_finite() { sample } else { 0.0 };
     let value = (sample.clamp(-1.0, 1.0) * 32768.0)
@@ -27,7 +30,10 @@ fn encode_sample(sample: f32) -> [u8; 2] {
 
 /// Resample mono `[-1.0, 1.0]` f32 audio into mono PCM16LE bytes at `output_rate` using a
 /// Blackman-windowed sinc anti-aliasing filter (prevents 44.1 kHz -> 24 kHz high-frequency aliasing).
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub(crate) fn resample_to_pcm16(samples: &[f32], input_rate: u32, output_rate: u32) -> Vec<u8> {
     if samples.is_empty() {
         return Vec::new();
@@ -93,8 +99,8 @@ pub(crate) fn resample_to_pcm16(samples: &[f32], input_rate: u32, output_rate: u
     output
 }
 
-#[cfg(target_os = "ios")]
-mod ios {
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod mobile {
     use super::{
         super::multilingual_g2p::{
             build_ipa_alias_map, collect_known_ipa_words, encode_multilingual_text,
@@ -650,10 +656,10 @@ mod ios {
     }
 }
 
-#[cfg(target_os = "ios")]
-pub use ios::OfflineTtsEngine;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub use mobile::OfflineTtsEngine;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct OfflineTtsEngine {
     pub pack_id: String,
     pub family: ModelFamily,
@@ -661,13 +667,13 @@ pub struct OfflineTtsEngine {
     pub num_speakers: u32,
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl OfflineTtsEngine {
     pub fn load(_pack: &ResolvedPack) -> Result<Self, TtsError> {
         Err(TtsError::new(
             "local_tts.host",
             "ERR_LOCAL_TTS_UNSUPPORTED_HOST",
-            "Local TTS engine is only enabled on iOS",
+            "Local TTS engine is available on iOS and Android",
         ))
     }
 
@@ -686,7 +692,7 @@ impl OfflineTtsEngine {
         Err(TtsError::new(
             "local_tts.host",
             "ERR_LOCAL_TTS_UNSUPPORTED_HOST",
-            "Local TTS engine is only enabled on iOS",
+            "Local TTS engine is available on iOS and Android",
         ))
     }
 }

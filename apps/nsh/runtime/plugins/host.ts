@@ -28,8 +28,8 @@ import type {
   PluginSecretCapability,
   PluginSnapshot,
   PluginStorage,
-  PluginSystemCalendarCapability,
   PluginMediaWebPlayerCapability,
+  PluginSystemCalendarCapability,
   PluginTaskContext,
   PluginVisionCapability,
   PluginEmbodiedWebRtcCapability,
@@ -67,8 +67,8 @@ export interface PluginHostHardwareDrivers {
   createVisionCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginVisionCapability | undefined;
   createWebRtcCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginEmbodiedWebRtcCapability | undefined;
   createMotionCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginMotionCapability | undefined;
-  createSystemCalendarCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginSystemCalendarCapability | undefined;
   createMediaWebPlayerCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginMediaWebPlayerCapability | undefined;
+  createSystemCalendarCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginSystemCalendarCapability | undefined;
   createLanCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginLanRoomCapability | undefined;
   createSecretCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginSecretCapability | undefined;
   createNetworkCapability?: (manifest: PluginManifest, scope: EffectScope) => PluginNetworkCapability | undefined;
@@ -684,8 +684,8 @@ export class PluginHost {
       vision: this.drivers.createVisionCapability?.(manifest, scope),
       webrtc: this.drivers.createWebRtcCapability?.(manifest, scope),
       motion: this.drivers.createMotionCapability?.(manifest, scope),
-      calendar: this.drivers.createSystemCalendarCapability?.(manifest, scope),
       mediaWebPlayer: this.drivers.createMediaWebPlayerCapability?.(manifest, scope),
+      calendar: this.drivers.createSystemCalendarCapability?.(manifest, scope),
       lan: this.drivers.createLanCapability?.(manifest, scope),
       secrets,
       network,
@@ -1036,12 +1036,15 @@ export class PluginHost {
       return;
     }
 
+    // Restoring a package mounts it before start() has loaded its saved state.
+    // Disposing its scope is sufficient. stop() could checkpoint an empty session.
+    const registeredOnly = entry.lifecycle === "registered";
     entry.lifecycle = "stopping";
     this.publishSnapshot(entry);
 
     let stopError: unknown;
     try {
-      if (runtime?.stop) {
+      if (!registeredOnly && runtime?.stop) {
         await this.runLifecycleBounded(
           () => runtime.stop!(reason),
           10_000,
@@ -1413,6 +1416,17 @@ export class PluginHost {
     }
   }
 
+  private async activateReplacement(entry: ManagedPluginEntry, restoring = false) {
+    if (!restoring || entry.definition.manifest.activation !== "on_demand") {
+      return this.activateInternal(entry);
+    }
+    await this.runMigrationIfNeeded(entry);
+    entry.lifecycle = "registered";
+    if (this.services.areHardDependenciesSatisfied(entry.definition.manifest)) {
+      this.mountEntrySync(entry);
+    }
+  }
+
   private async replaceExistingDefinition(
     existingEntry: ManagedPluginEntry,
     definition: PluginDefinition<any, any>,
@@ -1460,7 +1474,7 @@ export class PluginHost {
       );
       if (wasEnabled) {
         existingEntry.enabled = true;
-        await this.activateInternal(existingEntry);
+        await this.activateReplacement(existingEntry, options.restoring);
         if ((existingEntry.lifecycle as PluginLifecycleState) === "failed") {
           const failure = existingEntry.lastError;
           throw new PluginKernelError({
@@ -1496,7 +1510,7 @@ export class PluginHost {
       existingEntry.lastError = prevLastError;
       existingEntry.enabled = wasEnabled;
       if (wasEnabled) {
-        await this.activateInternal(existingEntry).catch(() => {});
+        await this.activateReplacement(existingEntry, options.restoring).catch(() => {});
       }
       this.publishSnapshot(existingEntry);
       throw error;

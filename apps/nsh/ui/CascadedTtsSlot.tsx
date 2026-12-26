@@ -1,4 +1,3 @@
-import { localTtsVoiceById } from "../generated/looi-runtime.js";
 import { MINIMAX_TTS_VOICES } from "../runtime/voice/minimax-voices";
 import { t, translateMessage } from "../i18n";
 import { nativeErrorReason, uiMessage } from "../runtime/messages";
@@ -81,13 +80,7 @@ export function CascadedTtsSlot(props: {
     (brand) => brand.brandId === "minimax" && brand.channels.some((channel) => channel.hasApiKey),
   );
   const hasOpenAiKey = () => props.store.isVoiceProviderConfigured("openai");
-  const hasLocalTtsReady = () => {
-    const snap = props.store.localTtsState();
-    if (!snap.supported) return false;
-    const voice = localTtsVoiceById(snap.preferences.voiceId);
-    const pack = voice ? snap.packs.find((p) => p.id === voice.packId) : undefined;
-    return Boolean(pack?.installed && pack.complete && !pack.manifestError);
-  };
+  const hasLocalTtsReady = () => props.store.localTtsState().ready;
 
   const resolvedAutoTtsChannel = (): "local" | "mimo" | "minimax" | "openai" | "custom" | "system" => {
     if (hasMimoKey()) return "mimo";

@@ -43,6 +43,7 @@ bzip2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 flate2 = "1"
@@ -52,6 +53,7 @@ rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = fa
 security-framework = "=3.7.0"
 
 [target.'cfg(target_os = "ios")'.dependencies]
+tempfile = "3"
 rusqlite = { version = "0.38", features = ["bundled"] }
 nsh-platform-ios = { git = "https://github.com/longbridge/nsh", rev = "02c8f4fbae450c705340178e1ce34e49a44961c8", default-features = false }
 objc2-ui-kit = { version = "=0.3.2", features = ["UIView"] }
@@ -88,6 +90,7 @@ cc = "1"
 linkerArgs = ["-Wl,-rpath,/usr/lib/swift"]
 
 [package.metadata.nsh.ios.infoPlist]
+UIBackgroundModes = ["audio"]
 NSMicrophoneUsageDescription = "授权 LOOI 使用麦克风进行实时语音对话与语音唤醒。"
 NSLocalNetworkUsageDescription = "连接同一网络中的米家摄像头，用于实时预览和按需查看画面。"
 NSCameraUsageDescription = "授权 LOOI 调用手机前／后置摄像头，为已启用的视觉与桌面交互插件提供本地实时感知。"

@@ -17,9 +17,12 @@ import type {
 } from "../intelligent-ui/protocol.js";
 import type {
   InstalledPluginUiEntry,
+  PluginFaceLease,
+  PluginFaceRecipe,
   RuntimeDeltaEvent,
   RuntimeHydrationPayload,
 } from "../rpc/protocol.js";
+import type { MediaPlaybackPresence, MediaPlayerControlAction } from "../plugins/contracts.js";
 import type { RuntimeClient } from "./runtime-client.js";
 
 export interface RemoteProjectionState {
@@ -50,7 +53,6 @@ export interface RemoteProjectionState {
   cascadedModels: any;
   cascadedStage: any;
   appUpdate: any;
-  mediaPlayback: any;
   localTts: any;
   videoLogin: any;
   videoAuth: any;
@@ -87,7 +89,6 @@ export function createRemoteProjectionState(initial: RuntimeHydrationPayload): R
     cascadedModels: initial.cascadedModels,
     cascadedStage: undefined,
     appUpdate: initial.appUpdate,
-    mediaPlayback: initial.mediaPlayback ?? null,
     localTts: initial.localTts,
     videoLogin: initial.videoLogin,
     videoAuth: initial.videoAuth,
@@ -137,24 +138,31 @@ export function createRemoteRuntimeBridge(
     onBodyDockChanged?: (docked: boolean) => void;
     onHomeChanged?: (configuration: any, connection: any, dashboard?: any) => void;
     onDecisionChanged?: (snapshot: any) => void;
-    onFacePluginLease?: (lease: any) => void;
-    onFaceRecipeRegister?: (pluginId: string, recipe: any) => void;
+    onMediaPresence?: (presence: MediaPlaybackPresence | null) => void;
+    onFacePluginLease?: (lease: PluginFaceLease) => void;
+    onFaceRecipesReset?: (recipes: readonly PluginFaceRecipe[]) => void;
+    onFaceRecipeRegister?: (pluginId: string, recipe: PluginFaceRecipe) => void;
     onFaceRecipeClear?: (pluginId: string, expressionId?: string) => void;
     onProactiveVisual?: (title: string, body: string) => void;
-    onMediaPresence?: (presence: any) => void;
     onLocalTtsChanged?: (snapshot: any) => void;
     onVideoChanged?: (login: any, auth: any) => void;
     onTaskInteraction?: (event: Extract<RuntimeDeltaEvent, { type: "tasks.interaction" }>) => void;
     onTaskInteractionResolved?: (taskId: string, requestId: string) => void;
+    onNotify?: (message: string) => void;
   } = {},
 ): RemoteRuntimeBridge {
   const state = createRemoteProjectionState(initial);
 
+  const restoreFace = (payload: RuntimeHydrationPayload) => {
+    callbacks.onFaceRecipesReset?.(payload.pluginFaceRecipes ?? []);
+    if (payload.pluginFaceLease) callbacks.onFacePluginLease?.(payload.pluginFaceLease);
+  };
+  callbacks.onMediaPresence?.(initial.mediaPlayback ?? null);
+  restoreFace(initial);
+
   const inFlightTaskDetails = new Set<string>();
   const listeners = {
     updates: new Set<(snap: any) => void>(),
-    mediaPresence: new Set<(presence: any) => void>(),
-    localTts: new Set<(snap: any) => void>(),
     plugins: new Set<(ev: any) => void>(),
     history: new Set<(historyChanged: boolean) => void>(),
     shell: new Set<(ev: any) => void>(),
@@ -170,6 +178,8 @@ export function createRemoteRuntimeBridge(
   };
 
   const applyHydration = (payload: RuntimeHydrationPayload) => {
+    callbacks.onMediaPresence?.(payload.mediaPlayback ?? null);
+    restoreFace(payload);
     state.uiSessionId = payload.uiSessionId;
     state.watchesDevelopmentPackages = payload.watchesDevelopmentPackages;
     state.installedPluginUis = [...payload.installedPluginUis];
@@ -195,7 +205,6 @@ export function createRemoteRuntimeBridge(
     state.cascadedConfig = payload.cascadedConfig;
     state.cascadedModels = payload.cascadedModels;
     state.appUpdate = payload.appUpdate;
-    if (payload.mediaPlayback !== undefined) state.mediaPlayback = payload.mediaPlayback;
     if (payload.localTts !== undefined) state.localTts = payload.localTts;
     state.videoLogin = payload.videoLogin;
     state.videoAuth = payload.videoAuth;
@@ -203,12 +212,9 @@ export function createRemoteRuntimeBridge(
     state.toolInventory = { ...payload.toolInventory };
 
     for (const cb of listeners.updates) cb(state.appUpdate);
-    for (const cb of listeners.mediaPresence) cb(state.mediaPlayback);
     if (state.localTts !== undefined) {
-      for (const cb of listeners.localTts) cb(state.localTts);
       callbacks.onLocalTtsChanged?.(state.localTts);
     }
-    callbacks.onMediaPresence?.(state.mediaPlayback);
     for (const cb of listeners.plugins) cb({ type: "state_changed" });
     for (const cb of listeners.history) cb(true);
     for (const cb of listeners.workItems) cb({ kind: "hydrated" });
@@ -232,6 +238,9 @@ export function createRemoteRuntimeBridge(
         state.activeStage = ev.activeStage;
         state.resumableStage = ev.resumableStage;
         for (const cb of listeners.plugins) cb({ type: "state_changed" });
+        break;
+      case "ui.notify":
+        callbacks.onNotify?.(ev.message);
         break;
       case "tasks.activity":
         state.activeTasks = [...(ev.activeTasks as any[])];
@@ -289,6 +298,7 @@ export function createRemoteRuntimeBridge(
         callbacks.onVoiceAudioLevel?.(ev.level);
         break;
       case "voice.cascaded_models":
+        state.voiceConfig = ev.config;
         state.cascadedModels = ev.snapshot;
         for (const cb of listeners.cascadedModels) cb(ev.snapshot);
         break;
@@ -325,6 +335,9 @@ export function createRemoteRuntimeBridge(
         state.videoAuth = ev.auth;
         callbacks.onVideoChanged?.(ev.login, ev.auth);
         break;
+      case "media.presence":
+        callbacks.onMediaPresence?.(ev.presence);
+        break;
       case "face.plugin_lease":
         callbacks.onFacePluginLease?.(ev.lease);
         break;
@@ -337,14 +350,8 @@ export function createRemoteRuntimeBridge(
       case "proactive.visual":
         callbacks.onProactiveVisual?.(ev.title, ev.body);
         break;
-      case "media.presence":
-        state.mediaPlayback = ev.presence;
-        for (const cb of listeners.mediaPresence) cb(ev.presence);
-        callbacks.onMediaPresence?.(ev.presence);
-        break;
       case "localTts.changed":
         state.localTts = ev.snapshot;
-        for (const cb of listeners.localTts) cb(ev.snapshot);
         callbacks.onLocalTtsChanged?.(ev.snapshot);
         break;
     }
@@ -531,6 +538,8 @@ export function createRemoteRuntimeBridge(
       },
     },
     plugins: {
+      dispatchMediaControl: (control: MediaPlayerControlAction) =>
+        client.call("plugins.dispatchMediaControl", { control }),
       get watchesDevelopmentPackages() {
         return state.watchesDevelopmentPackages;
       },
@@ -572,14 +581,6 @@ export function createRemoteRuntimeBridge(
       setDeviceCameraForegroundActive: () => {},
       setDeviceMotionForegroundActive: () => {},
       setLanRoomForegroundActive: () => {},
-      mediaPlaybackPresence: () => state.mediaPlayback ?? null,
-      dispatchMediaControl: (control: unknown) => {
-        void client.call("plugins.dispatchMediaControl", { control }).catch(() => {});
-      },
-      onMediaPlaybackPresenceChange: (cb: (presence: any) => void) => {
-        listeners.mediaPresence.add(cb);
-        return () => listeners.mediaPresence.delete(cb);
-      },
     },
     workItems: {
       list: () => state.workItems,
@@ -801,14 +802,21 @@ export function createRemoteRuntimeBridge(
     },
   };
 
+  // A coalesced voice.state event may arrive after the caller reads configuration().
+  function cacheVoiceConfig(config: typeof state.voiceConfig) {
+    state.voiceConfig = config;
+    return config;
+  }
+
   const voice = {
     snapshot: () => state.voiceState,
     configuration: () => state.voiceConfig,
     cascadedConfigSnapshot: () => state.cascadedConfig,
-    cascadedModelsStatus: () => state.cascadedModels,
+    cascadedModelsStatus: async () => state.cascadedModels,
     toolInventory: () => state.toolInventory.voice,
     subscribeCascadedModels: (cb: (snap: any) => void) => {
       listeners.cascadedModels.add(cb);
+      if (state.cascadedModels) cb(state.cascadedModels);
       return () => listeners.cascadedModels.delete(cb);
     },
     subscribeCascadedStageState: (cb: (stage: any) => void) => {
@@ -837,21 +845,20 @@ export function createRemoteRuntimeBridge(
       void client.call("voice.mute", { muted }).catch(() => {});
     },
     interrupt: () => client.call("voice.interrupt", {}),
-    selectProvider: (providerId: string) => client.call("voice.selectProvider", { providerId }),
-    configure: (input: any) => client.call("voice.configure", { input }),
+    selectProvider: (providerId: string) => client.call("voice.selectProvider", { providerId }).then(cacheVoiceConfig),
+    configure: (input: any) => client.call("voice.configure", { input }).then(cacheVoiceConfig),
     clearCredentials: (providerId: string) =>
-      client.call("voice.clearCredentials", { providerId }),
-    configureVoiceId: (voiceId: string) => client.call("voice.configureVoiceId", { voiceId }),
-    setWakeEnabled: (enabled: boolean) => client.call("voice.setWakeEnabled", { enabled }),
+      client.call("voice.clearCredentials", { providerId }).then(cacheVoiceConfig),
+    configureVoiceId: (voiceId: string) => client.call("voice.configureVoiceId", { voiceId }).then(cacheVoiceConfig),
+    setWakeEnabled: (enabled: boolean) => client.call("voice.setWakeEnabled", { enabled }).then(cacheVoiceConfig),
     setWakeAutoTurnEnabled: (enabled: boolean) =>
-      client.call("voice.setWakeAutoTurnEnabled", { enabled }),
-    setWakeAckMode: (mode: string) => client.call("voice.setWakeAckMode", { mode }),
-    refreshWakeAck: () => client.call("voice.refreshWakeAck", {}),
+      client.call("voice.setWakeAutoTurnEnabled", { enabled }).then(cacheVoiceConfig),
+    setWakeAckMode: (mode: string) => client.call("voice.setWakeAckMode", { mode }).then(cacheVoiceConfig),
+    refreshWakeAck: () => client.call("voice.refreshWakeAck", {}).then(cacheVoiceConfig),
     setCascadedConfig: (patch: any) =>
       client.call("voice.setCascadedConfig", { patch }).then((snap: any) => {
-        if (snap && typeof snap === "object" && "asrMode" in snap) {
-          state.cascadedConfig = snap;
-        }
+        state.voiceConfig = snap;
+        if (snap.cascaded) state.cascadedConfig = snap.cascaded;
         return snap;
       }),
     downloadCascadedModel: (modelId: string) =>
@@ -930,10 +937,6 @@ export function createRemoteRuntimeBridge(
     speak: (text: string, options?: any) => client.call("localTts.speak", { text, options }),
     stop: () => {
       void client.call("localTts.stop", {}).catch(() => {});
-    },
-    subscribe: (cb: (snap: any) => void) => {
-      listeners.localTts.add(cb);
-      return () => listeners.localTts.delete(cb);
     },
   };
 

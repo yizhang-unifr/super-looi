@@ -1,4 +1,4 @@
-//! Mobile Sherpa-ONNX FFI backends (`SenseVoice` offline + `Zipformer` streaming).
+//! Mobile Sherpa-ONNX FFI backends (`SenseVoice` / Whisper offline + `Zipformer` streaming).
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod imp {

@@ -2,8 +2,6 @@
 //! Contains zero service-specific logic; optional plugins (e.g. youtube-music)
 //! load their own player HTML/JS and login URLs through `media.web_player`.
 
-use nsh_core::prelude::*;
-
 #[cfg(target_os = "ios")]
 mod ios_ffi {
     use std::ffi::{CStr, CString};
@@ -15,7 +13,6 @@ mod ios_ffi {
         fn looi_media_web_player_stop();
         fn looi_media_web_player_open_login(url_utf8: *const c_char, title_utf8: *const c_char);
         fn looi_media_web_player_close_login();
-        fn looi_media_web_player_is_login_open() -> i32;
         fn looi_media_web_player_drain_events_json() -> *mut c_char;
         fn looi_media_web_player_free_string(ptr: *mut c_char);
     }
@@ -52,10 +49,6 @@ mod ios_ffi {
         unsafe { looi_media_web_player_close_login() };
     }
 
-    pub fn is_login_open() -> bool {
-        unsafe { looi_media_web_player_is_login_open() != 0 }
-    }
-
     pub fn drain_events_json() -> String {
         unsafe {
             let ptr = looi_media_web_player_drain_events_json();
@@ -69,15 +62,9 @@ mod ios_ffi {
     }
 }
 
-#[class]
-pub struct MediaWebPlayerHost {}
+pub(crate) struct MediaWebPlayerHost;
 
-#[class]
 impl MediaWebPlayerHost {
-    pub fn new() -> Self {
-        Self {}
-    }
-
     pub fn supported(&self) -> bool {
         cfg!(target_os = "ios")
     }
@@ -147,17 +134,6 @@ impl MediaWebPlayerHost {
         {
             ios_ffi::close_login();
             true
-        }
-        #[cfg(not(target_os = "ios"))]
-        {
-            false
-        }
-    }
-
-    pub fn is_login_open(&self) -> bool {
-        #[cfg(target_os = "ios")]
-        {
-            ios_ffi::is_login_open()
         }
         #[cfg(not(target_os = "ios"))]
         {
