@@ -47,6 +47,12 @@ export async function dispatchWorkerRpc(
   const { runtime, voice } = server;
   const action = () => (params.action ?? server.makeAction()) as any;
 
+  function publishVoiceConfig() {
+    const config = voice.configuration();
+    emitEvent({ type: "voice.state", state: voice.snapshot(), config }, { urgent: true, coalesceKey: "voice.state" });
+    return config;
+  }
+
   switch (method) {
     // ── Runtime / Lifecycle / Hydration ─────────────────────────────────
     case "runtime.hydrate":
@@ -267,43 +273,34 @@ export async function dispatchWorkerRpc(
       return voice.snapshot();
     case "voice.selectProvider": {
       await voice.selectProvider(params.providerId);
-      const config = voice.configuration();
-      emitEvent({ type: "voice.state", state: voice.snapshot(), config }, { urgent: true, coalesceKey: "voice.state" });
-      return config;
+      return publishVoiceConfig();
     }
     case "voice.configure": {
       await voice.configure(params.input);
-      const config = voice.configuration();
-      emitEvent({ type: "voice.state", state: voice.snapshot(), config }, { urgent: true, coalesceKey: "voice.state" });
-      return config;
+      return publishVoiceConfig();
     }
     case "voice.clearCredentials": {
       await voice.clearCredentials();
-      const config = voice.configuration();
-      emitEvent({ type: "voice.state", state: voice.snapshot(), config }, { urgent: true, coalesceKey: "voice.state" });
-      return config;
+      return publishVoiceConfig();
     }
     case "voice.configureVoiceId": {
       await voice.configureVoiceId(params.voiceId);
-      const config = voice.configuration();
-      emitEvent({ type: "voice.state", state: voice.snapshot(), config }, { urgent: true, coalesceKey: "voice.state" });
-      return config;
+      return publishVoiceConfig();
     }
     case "voice.setWakeEnabled":
       await voice.setWakeEnabled(Boolean(params.enabled));
-      return voice.configuration();
+      return publishVoiceConfig();
     case "voice.setWakeAutoTurnEnabled":
       await voice.setWakeAutoTurnEnabled(Boolean(params.enabled));
-      return voice.configuration();
+      return publishVoiceConfig();
     case "voice.setWakeAckMode":
       await voice.setWakeAckMode(params.mode);
-      return voice.configuration();
+      return publishVoiceConfig();
     case "voice.refreshWakeAck":
       await voice.refreshWakeAck();
-      return voice.configuration();
+      return publishVoiceConfig();
     case "voice.setCascadedConfig":
-      await voice.setCascadedConfig(params.patch);
-      return voice.cascadedConfigSnapshot();
+      return voice.setCascadedConfig(params.patch);
     case "voice.downloadCascadedModel":
       await voice.downloadCascadedModel(params.modelId);
       return voice.cascadedModelsStatus();
@@ -478,6 +475,9 @@ export async function dispatchWorkerRpc(
     }
 
     // ── Plugins ─────────────────────────────────────────────────────────
+    case "plugins.dispatchMediaControl":
+      runtime.plugins.dispatchMediaControl(params.control);
+      return;
     case "plugins.refreshCatalog":
       await runtime.plugins.refreshCatalog({ manual: Boolean(params.force) });
       server.pushPluginsSnapshot();
@@ -625,7 +625,6 @@ export async function dispatchWorkerRpc(
     case "updates.openInstallPermissionSettings":
       return await runtime.updates.openInstallPermissionSettings();
 
-    // ── Local Offline TTS & Yahoo Foreground ────────────────────────────
     case "localTts.refresh":
       return server.localTts.refresh();
     case "localTts.installPack":
@@ -649,10 +648,6 @@ export async function dispatchWorkerRpc(
     case "yahoo.setForegroundActive":
       runtime.setYahooForegroundActive(Boolean(params.active));
       return { ok: true };
-    case "plugins.dispatchMediaControl":
-      runtime.plugins.dispatchMediaControl(params.control);
-      return { ok: true };
-
     default:
       throw Object.assign(new Error(`Unknown RPC method: ${method}`), {
         stage: "runtime.rpc",

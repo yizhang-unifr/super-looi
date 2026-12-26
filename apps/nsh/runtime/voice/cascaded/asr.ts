@@ -1,4 +1,4 @@
-import { isDefaultOpenAiAsrBaseUrl, type CascadedVoiceConfig } from "../credentials.js";
+import type { CascadedVoiceConfig } from "../credentials.js";
 import { composeTimeoutSignal } from "../timeout.js";
 import type { CascadedAudioEvent, VoiceAudioPort } from "../types.js";
 
@@ -15,7 +15,6 @@ export interface AsrPartialEvent {
 export interface AsrBackendOptions {
   readonly audio: VoiceAudioPort;
   readonly config: () => CascadedVoiceConfig;
-  readonly resolveFallbackApiKey?: () => string;
   readonly fetch?: typeof globalThis.fetch;
   readonly redactSecrets?: (text: string) => string;
 }
@@ -358,11 +357,7 @@ export class AsrBackend {
     cfg: CascadedVoiceConfig,
     options?: { readonly signal?: AbortSignal; readonly language?: string },
   ): Promise<string> {
-    const apiKey =
-      cfg.cloudAsrApiKey.trim() ||
-      (isDefaultOpenAiAsrBaseUrl(cfg.cloudAsrBaseUrl)
-        ? (this.options.resolveFallbackApiKey?.().trim() ?? "")
-        : "");
+    const apiKey = cfg.cloudAsrApiKey.trim();
     if (!apiKey) {
       throw new CascadedStageError(
         "asr.cloud",
@@ -381,9 +376,8 @@ export class AsrBackend {
     const form = new FormData();
     form.append("file", new Blob([blobPart], { type: "audio/wav" }), "utterance.wav");
     form.append("model", cfg.cloudAsrModel.trim() || DEFAULT_CLOUD_ASR_MODEL);
-    const rawLang = (options?.language ?? cfg.cloudAsrLanguage ?? "").trim();
-    if (rawLang) {
-      const lang = rawLang.split("-")[0]?.trim().toLowerCase();
+    if (options?.language) {
+      const lang = options.language.split("-")[0]?.trim();
       if (lang) form.append("language", lang);
     }
 

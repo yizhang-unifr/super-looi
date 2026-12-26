@@ -659,8 +659,8 @@ export interface PluginContext<TState = Record<string, unknown>> {
   readonly vision?: PluginVisionCapability;
   readonly webrtc?: PluginEmbodiedWebRtcCapability;
   readonly motion?: PluginMotionCapability;
-  readonly calendar?: PluginSystemCalendarCapability;
   readonly mediaWebPlayer?: PluginMediaWebPlayerCapability;
+  readonly calendar?: PluginSystemCalendarCapability;
   readonly lan?: PluginLanRoomCapability;
   readonly secrets?: PluginSecretCapability;
   readonly network?: PluginNetworkCapability;

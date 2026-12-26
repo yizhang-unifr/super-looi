@@ -8,7 +8,7 @@ function formatDecimalMB(bytes: number): string {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
-/** Independent on-demand download card for a local cascaded ASR model (SenseVoice, Whisper Small/Turbo, or Zipformer). */
+/** Independent on-demand download card for a local cascaded ASR model. */
 export function CascadedModelCard(props: {
   modelId: CascadedModelId;
   card: CascadedModelCardSnapshot | undefined;
@@ -19,30 +19,7 @@ export function CascadedModelCard(props: {
   onCancel: () => void;
   onDelete: () => void;
 }) {
-  const defaultTotal = () => {
-    switch (props.modelId) {
-      case "sensevoice": return 241_357_257;
-      case "whisper-small": return 375_485_327;
-      case "whisper-turbo": return 1_036_613_791;
-      case "zipformer": return 198_270_793;
-    }
-  };
-  const title = () => {
-    switch (props.modelId) {
-      case "sensevoice": return t("voiceCascadedAsrTitle");
-      case "whisper-small": return "Whisper Small INT8";
-      case "whisper-turbo": return "Whisper Large-v3-Turbo INT8";
-      case "zipformer": return t("voiceCascadedCaptionsTitle");
-    }
-  };
-  const techName = () => {
-    switch (props.modelId) {
-      case "sensevoice": return "SenseVoiceSmall INT8";
-      case "whisper-small": return "Whisper Small INT8";
-      case "whisper-turbo": return "Whisper Large-v3-Turbo INT8";
-      case "zipformer": return "Streaming Zipformer";
-    }
-  };
+  const title = () => props.modelId === "zipformer" ? t("voiceCascadedCaptionsTitle") : t("voiceCascadedAsrTitle");
   const description = () => {
     switch (props.modelId) {
       case "sensevoice": return t("cascadedModelSensevoiceDesc");
@@ -55,11 +32,11 @@ export function CascadedModelCard(props: {
   const isLoading = () => props.card === undefined;
   const state = () => props.card?.state ?? "not_installed";
   const installedBytes = () => props.card?.installedBytes ?? 0;
-  const totalBytes = () => props.card?.totalBytes ?? defaultTotal();
+  const totalBytes = () => props.card?.totalBytes ?? 0;
 
   const confirmDelete = async () => {
     const result = await AlertDialog.show({
-      title: t("voiceConfirmDeleteModelTitle", { name: title() }),
+      title: t("voiceConfirmDeleteModelTitle", { name: props.card?.label ?? title() }),
       description: t("voiceConfirmDeleteModelBody", { size: formatDecimalMB(totalBytes()) }),
       actions: [
         { id: "cancel", label: t("cancel"), role: "cancel" },
@@ -118,9 +95,8 @@ export function CascadedModelCard(props: {
   };
 
   const lastError = () => props.card?.lastError;
-  const showNeedsSensevoicePrompt = () =>
+  const showNeedsModelPrompt = () =>
     !isLoading() &&
-    props.modelId !== "zipformer" &&
     props.requiredForLocalAsr &&
     state() !== "ready" &&
     !props.hasCloudAsrKey;
@@ -157,10 +133,10 @@ export function CascadedModelCard(props: {
         </If>
       </View>
 
-      {/* Guidance Prompt for Local ASR SenseVoice */}
-      <If when={showNeedsSensevoicePrompt()}>
+      {/* Guidance Prompt for Local ASR */}
+      <If when={showNeedsModelPrompt()}>
         <View
-          testID="cascaded-sensevoice-required-prompt"
+          testID={`cascaded-${props.modelId}-required-prompt`}
           class="rounded-lg border border-warning/40 bg-warning/15 px-2.5 py-1.5"
         >
           <Text class="text-warning text-xs font-medium">
@@ -214,8 +190,8 @@ export function CascadedModelCard(props: {
 
       {/* Footer Metadata + Independent Actions */}
       <View class="flex-row items-center justify-between gap-2 pt-1 border-t border-border">
-        <Text class="text-muted-foreground text-xs font-mono tabular-nums" style={{ numberOfLines: 1 }}>
-          {`${techName()} · ~${formatDecimalMB(totalBytes())}`}
+        <Text class="flex-1 min-w-0 text-muted-foreground text-xs font-mono tabular-nums" style={{ numberOfLines: 1 }}>
+          {props.card ? `${props.card.label} · ~${formatDecimalMB(totalBytes())}` : ""}
         </Text>
         <If when={!isLoading()}>
           <View class="flex-row items-center gap-2 shrink-0">

@@ -6,6 +6,7 @@ import {
   LOCAL_TTS_SAMPLE_RATE,
   LocalTtsRuntime,
   detectLocalTtsLanguage,
+  enqueueLocalPcm,
   localTtsVoicesForLanguage,
   splitTtsSentences,
   type LocalTtsAudioPort,
@@ -790,10 +791,17 @@ test("LocalTtsRuntime autoLanguage routes German/English/Chinese across installe
     pollIntervalMs: 5,
   });
   assert.equal(multiOnly.isReadyForSynthesis(), true);
+  assert.equal(multiOnly.snapshot().ready, true);
+  assert.equal((await multiOnly.preview()).completed, true);
+  assert.equal(multiOnlyHost.synthCalls.at(-1)?.lang, "en");
   const deOnlyRes = await multiOnly.synthesizePcm24k("Guten Tag, wie spät ist es?");
   assert.equal(deOnlyRes.ok, true);
   assert.equal(multiOnlyHost.calls.filter((c) => c.startsWith("load:")).at(-1), "load:supertonic-3-int8");
   assert.equal(multiOnlyHost.synthCalls.at(-1)?.lang, "de");
+  multiOnly.configure({ voiceId: "looi-zh-student" });
+  assert.equal((await multiOnly.preview()).completed, true);
+  assert.equal(multiOnlyHost.synthCalls.at(-1)?.packId, "supertonic-3-int8");
+  assert.equal((await multiOnly.synthesizePcm24k("你好")).ok, true);
   multiOnly.dispose();
 
   // Student-slot-only fallback: when only looi-vits-zh is installed, autoLanguage routes to looi-vits-zh instead of uninstalled zh-vits-theresa.
@@ -839,7 +847,7 @@ test("student pack persists HF private repo URL and Vault bearer token and route
 
   assert.equal(runtime.snapshot().studentPackHasToken, false);
 
-  const hfUrl = "https://huggingface.co/zhay/sherpa-onnx-2sj-tts-multilingual/resolve/main/looi-vits-zh.tar.bz2";
+  const hfUrl = "https://huggingface.co/example/voice-pack/resolve/main/looi-vits-zh.tar.bz2";
   const firstInstall = await runtime.installPack("looi-vits-zh", {
     url: hfUrl,
     bearerToken: "hf_secret_read_token",
@@ -865,6 +873,9 @@ test("student pack persists HF private repo URL and Vault bearer token and route
   assert.equal(otherHostInstall.ok, true);
   assert.equal(host.installCalls.at(-1)?.url, otherHostUrl);
   assert.equal(host.installCalls.at(-1)?.bearerToken, undefined);
+  assert.equal(runtime.snapshot().studentPackHasToken, false);
+  await runtime.installPack("looi-vits-zh");
+  assert.equal(host.installCalls.at(-1)?.bearerToken, undefined);
 
   // Selecting looi-zh-student keeps looi-vits-zh for English/German when manifest declares those languages.
   runtime.configure({ autoLanguage: true, language: "zh", voiceId: "looi-zh-student" });
@@ -888,4 +899,123 @@ test("student pack persists HF private repo URL and Vault bearer token and route
   assert.equal(host.synthCalls.at(-1)?.lang, "zh");
 
   runtime.dispose();
+});
+
+test("local standby playback feeds eight seconds into a five-second queue", async () => {
+  const audio = createFakeAudio({ maxQueueMs: 5000, drainPerPollMs: 150 });
+  audio.port.start(false);
+  const pcm = new Uint8Array(8 * LOCAL_TTS_SAMPLE_RATE * 2);
+  const result = await enqueueLocalPcm(audio.port, pcm, () => false, { pollIntervalMs: 1 });
+  assert.equal(result, null);
+  assert.equal(audio.enqueuedChunks.reduce((n, chunk) => n + chunk.bytes, 0), pcm.length);
+});
+
+test("local playback blocks wake before ending the active session and releases it after preview", async () => {
+  const guard: boolean[] = [];
+  const runtime = new LocalTtsRuntime({
+    audio: createFakeAudio().port,
+    host: createFakeHost().port,
+    beforeStartAudio: () => guard.push(runtime.asCascadedTtsPort().isPlaybackActive()),
+    pollIntervalMs: 5,
+  });
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await runtime.preview()).completed, true);
+    assert.equal(runtime.asCascadedTtsPort().isPlaybackActive(), false);
+  }
+  assert.deepEqual(guard, [true, true]);
+});
+
+test("native cancellation during model replacement releases preview playback", async () => {
+  const audio = createFakeAudio();
+  const host = createFakeHost({
+    async synthHandler() {
+      return {
+        ok: false, cancelled: true, pcm24k: new Uint8Array(),
+        sampleRate: 24000, nativeSampleRate: 22050, durationMs: 0, synthMs: 0, rtf: 0,
+      };
+    },
+  });
+  const runtime = new LocalTtsRuntime({ audio: audio.port, host: host.port });
+  assert.equal((await runtime.preview()).cancelled, true);
+  assert.deepEqual(audio.events.slice(-2), ["clearPlayback", "stop"]);
+  assert.equal(runtime.snapshot().phase, "idle");
+});
+
+test("manual and explicitly selected student voices pin the synthesis language", async () => {
+  const host = createFakeHost({ installedPacks: ["looi-vits-zh"] });
+  const runtime = new LocalTtsRuntime({ audio: createFakeAudio().port, host: host.port, pollIntervalMs: 5 });
+  runtime.configure({ autoLanguage: false, language: "de", voiceId: "looi-de-student" });
+  const text = "Hello, how are you today?";
+  await runtime.speak(text);
+  await runtime.synthesizePcm24k(text);
+  runtime.configure({ autoLanguage: true });
+  await runtime.synthesizePcm24k(text, { voiceId: "looi-fr-student" });
+  assert.deepEqual(host.synthCalls.map((call) => call.lang), ["de", "de", "fr"]);
+});
+
+test("mixed replies switch packs per sentence without restarting playback", async () => {
+  const host = createFakeHost();
+  const audio = createFakeAudio();
+  const runtime = new LocalTtsRuntime({ host: host.port, audio: audio.port, pollIntervalMs: 5 });
+  const result = await runtime.speak("Bonjour, je suis LOOI. 你好，今天过得怎么样？");
+  assert.equal(result.completed, true);
+  assert.deepEqual(host.synthCalls.map((call) => [call.packId, call.lang]), [
+    ["supertonic-3-int8", "fr"], ["zh-vits-theresa", undefined],
+  ]);
+  assert.deepEqual(audio.events, ["start:false", "stop"]);
+});
+
+test("replacing an installed model with identical manifest metadata changes the wake key", () => {
+  const host = createFakeHost({ installedPacks: ["looi-vits-zh"] });
+  const list = host.port.listPacks;
+  let revision = "1";
+  const runtime = new LocalTtsRuntime({
+    host: { ...host.port, listPacks: () => list().map((pack) => ({ ...pack, installedRevision: revision })) },
+    audio: createFakeAudio().port,
+  });
+  const port = runtime.asCascadedTtsPort();
+  const original = port.voiceSignature();
+  revision = "2";
+  runtime.refresh();
+  assert.notEqual(port.voiceSignature(), original);
+});
+
+test("rejects plaintext student sources before saving preferences or starting downloads", async () => {
+  const host = createFakeHost();
+  const runtime = new LocalTtsRuntime({ host: host.port, audio: createFakeAudio().port });
+  const result = await runtime.installPack("looi-vits-zh", { url: "http://example.org/pack" });
+  assert.equal(result.failure?.code, "ERR_LOCAL_TTS_INVALID_URL");
+  assert.equal(host.installCalls.length, 0);
+  assert.equal(runtime.snapshot().preferences.studentPackUrl, undefined);
+});
+
+test("a kanji-only sentence inherits Japanese within the reply, including for multilingual student speech", async () => {
+  const host = createFakeHost({
+    installedPacks: ["zh-vits-theresa", "supertonic-3-int8", "looi-vits-zh"],
+    studentManifestLanguages: ["ja", "zh"],
+  });
+  const runtime = new LocalTtsRuntime({ host: host.port, audio: createFakeAudio().port, pollIntervalMs: 5 });
+  const reply = "次は東京です。東京駅。それでは始めます。会議開始。";
+  await runtime.speak(reply);
+  assert.deepEqual(host.synthCalls.map((call) => call.lang), ["ja", "ja", "ja", "ja"]);
+  await runtime.speak("早上好。");
+  assert.equal(host.synthCalls.at(-1)?.packId, "zh-vits-theresa");
+  runtime.configure({ voiceId: "looi-zh-student" });
+  await runtime.speak(reply);
+  assert.deepEqual(host.synthCalls.slice(-4).map((call) => call.lang), ["ja", "ja", "ja", "ja"]);
+});
+
+test("a Chinese translation after Japanese routes back to Chinese", async () => {
+  const host = createFakeHost({
+    installedPacks: ["zh-vits-theresa", "supertonic-3-int8", "looi-vits-zh"],
+    studentManifestLanguages: ["ja", "zh"],
+  });
+  const runtime = new LocalTtsRuntime({ host: host.port, audio: createFakeAudio().port, pollIntervalMs: 5 });
+  await runtime.speak("おはようございます。早上好。");
+  assert.deepEqual(host.synthCalls.map((call) => call.packId), ["supertonic-3-int8", "zh-vits-theresa"]);
+  runtime.configure({ voiceId: "looi-zh-student" });
+  for (const reply of ["次は東京です。下一站是东京。", "原価と利益を混同しないでください。别把成本当成利润。"]) {
+    await runtime.speak(reply);
+    assert.deepEqual(host.synthCalls.slice(-2).map((call) => call.lang), ["ja", "zh"]);
+  }
 });

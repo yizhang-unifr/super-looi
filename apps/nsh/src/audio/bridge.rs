@@ -343,7 +343,7 @@ impl VoiceAudio {
             #[cfg(target_os = "ios")]
             {
                 let want_stereo_doa = self.wake_doa_enabled && next == CaptureMode::KwsStandby;
-                if self.aec_mode == aec::AecMode::Auto
+                if self.aec_mode != aec::AecMode::System
                     && self.device_wake_doa_enabled != want_stereo_doa
                 {
                     self.restart_device_for_mode(next)?;

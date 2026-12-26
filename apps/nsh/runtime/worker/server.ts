@@ -6,12 +6,12 @@
  */
 
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
 import type { HomeSemanticIndex } from "@super-looi/home-devices";
-import { RobotFaceController } from "@super-looi/runtime/face";
+import { RobotFaceController, getFaceExpressionBehavior } from "@super-looi/runtime/face";
 import { isWithinQuietHours } from "@super-looi/runtime/schedule";
 import type { UserActionRef } from "@super-looi/contracts";
 import { MobileRuntime } from "../application.js";
+import fs from "node:fs";
 import { LocalTtsRuntime } from "../local-tts.js";
 import { PresentationController } from "../intelligent-ui/controller.js";
 import { createDefaultStreamRunner } from "../intelligent-ui/generator.js";
@@ -22,7 +22,7 @@ import { VoiceRuntime } from "../voice/runtime.js";
 import { VoiceTaskCoordinator } from "../voice/task-coordinator.js";
 import { VoiceMemoryObserver } from "../voice/memory-observer.js";
 import type { VoiceState } from "../voice/types.js";
-import type { InstalledPluginUiEntry, RuntimeDeltaEvent, RuntimeHydrationPayload } from "../rpc/protocol.js";
+import type { InstalledPluginUiEntry, PluginFaceRecipe, RuntimeDeltaEvent, RuntimeHydrationPayload } from "../rpc/protocol.js";
 import {
   createWorkerAppUpdateHost,
   createWorkerBleHost,
@@ -85,7 +85,6 @@ export class WorkerRuntimeServer {
   readonly lanRoomHost = createWorkerLanRoomHost();
   readonly xiaomiCameraHost = createWorkerXiaomiCameraHost();
   readonly updateHost = createWorkerAppUpdateHost();
-  readonly mediaWebPlayerHost = createWorkerMediaWebPlayerHost();
   readonly localTtsHost = createWorkerLocalTtsHost();
 
   readonly runtime: MobileRuntime;
@@ -96,6 +95,7 @@ export class WorkerRuntimeServer {
   readonly voiceMemoryObserver: VoiceMemoryObserver;
   readonly videoAccount: VideoAccount;
   readonly pluginFaceDriver: RobotFaceController;
+  private readonly pluginFaceRecipes = new Map<string, PluginFaceRecipe>();
   readonly intelligentUi: PresentationController;
 
   readonly uiContext: WorkerUiContextState = {
@@ -158,7 +158,7 @@ export class WorkerRuntimeServer {
 
     // Plugin face bridge: forwards plugin dynamic recipes & active face expression state to UI VM #1.
     this.pluginFaceDriver = new RobotFaceController({
-      onStateChange: () => {
+      onPluginLayersChange: () => {
         emitEvent(
           { type: "face.plugin_lease", lease: this.pluginFaceDriver.getPluginLayerSummary() },
           { urgent: false, coalesceKey: "face.plugin_lease" },
@@ -166,13 +166,16 @@ export class WorkerRuntimeServer {
       },
     });
     this.pluginFaceDriver.attachRecipeSyncBridge((id, recipe) => {
-      const pluginId = id.split(":")[0] ?? id;
+      const pluginId = id.split(":")[1]!;
       if (recipe) {
+        const entry = { id, recipe, behavior: getFaceExpressionBehavior(id) };
+        this.pluginFaceRecipes.set(id, entry);
         emitEvent(
-          { type: "face.recipe_register", pluginId, recipe: { id, recipe } },
+          { type: "face.recipe_register", pluginId, recipe: entry },
           { urgent: true },
         );
       } else {
+        this.pluginFaceRecipes.delete(id);
         emitEvent(
           { type: "face.recipe_clear", pluginId, expressionId: id },
           { urgent: true },
@@ -186,8 +189,8 @@ export class WorkerRuntimeServer {
     this.runtime.plugins.attachNativeEmbodiedWebRtc(this.embodiedWebRtcHost as any);
     this.runtime.plugins.attachNativeDeviceMotion(this.deviceMotionHost as any);
     this.runtime.plugins.attachNativeLanRoom(this.lanRoomHost as any);
+    this.runtime.plugins.attachNativeMediaWebPlayerHost(createWorkerMediaWebPlayerHost());
     this.runtime.plugins.attachNativeSystemCalendarHost(this.calendarHost as any);
-    this.runtime.plugins.attachNativeMediaWebPlayerHost(this.mediaWebPlayerHost as any);
     this.runtime.updates.attachNativeInstaller(this.updateHost as any);
     this.runtime.home.attachCamera(this.xiaomiCameraHost as any);
     this.runtime.body.attachNativeBle(this.ble as any);
@@ -224,13 +227,12 @@ export class WorkerRuntimeServer {
       this.voice?.setMarketNote(text);
     };
     this.runtime.setYahooForegroundActive(true);
-
     const localTtsPrefsPath = "/home/agent/local-tts-prefs.json";
     let lastLocalTtsReady = false;
     let lastLocalTtsVoiceSig = "";
     this.localTts = new LocalTtsRuntime({
-      host: this.localTtsHost as any,
-      audio: this.audio as any,
+      host: this.localTtsHost,
+      audio: this.audio,
       secretStore: this.vault,
       storage: {
         get: () => {
@@ -254,7 +256,7 @@ export class WorkerRuntimeServer {
           { type: "localTts.changed", snapshot },
           { urgent: false, coalesceKey: "localTts.changed" },
         );
-        const nowReady = this.localTts?.isReadyForSynthesis() ?? false;
+        const nowReady = snapshot.ready;
         const nowVoiceSig = this.localTts?.asCascadedTtsPort().voiceSignature() ?? "";
         const readyChanged = nowReady !== lastLocalTtsReady;
         const voiceChanged = nowVoiceSig !== lastLocalTtsVoiceSig;
@@ -412,25 +414,25 @@ export class WorkerRuntimeServer {
       return result;
     };
 
+    const mediaPlaying = () => {
+      const status = this.runtime.plugins.mediaPlaybackPresence()?.status;
+      return status === "playing" || status === "buffering";
+    };
     this.voice = new VoiceRuntime({
       vault: this.vault,
       audio: this.audio,
       connect: connectWorkerWebSocket as any,
       tracer: this.runtime.tracer,
-      llmModelManager: () => this.runtime.agent.models,
       intentRouter: this.intentRouter,
+      openUrl: openExternalUrl,
+      yahooStream: () => this.runtime.voiceYahooStream(),
       emergencyStopBody: () => this.runtime.emergencyStop("user_stop"),
-      canAutoStandby: () => {
-        const mediaStatus = this.runtime.plugins.mediaPlaybackPresence()?.status;
-        return (
-          this.uiContext.lifecycle === "active" &&
-          (this.uiContext.activeSpace === "face" || this.uiContext.activeSpace === "voice") &&
-          !this.uiContext.homeLoggingIn &&
-          !this.uiContext.oauthRunning &&
-          mediaStatus !== "playing" &&
-          mediaStatus !== "buffering"
-        );
-      },
+      canAutoStandby: () => !mediaPlaying() &&
+        this.uiContext.lifecycle === "active" &&
+        (this.uiContext.activeSpace === "face" || this.uiContext.activeSpace === "voice") &&
+        !this.uiContext.homeLoggingIn && !this.uiContext.oauthRunning,
+      resolveIdleSleepMs: () => mediaPlaying() ? 15_000 : undefined,
+      llmModelManager: () => this.runtime.agent.models,
       cascadedModelsDir: "/home/voice-models",
       wakeAckCacheDir: "/home/voice-wake-ack",
       conversationId: () => this.runtime.agent.voiceConversationId(),
@@ -441,14 +443,7 @@ export class WorkerRuntimeServer {
       taskBridge: this.voiceTaskCoordinator,
       home: () => this.runtime.home.voiceHome(),
       schedule: () => this.runtime.schedule.voiceSchedule(),
-      openUrl: openExternalUrl,
-      yahooStream: () => this.runtime.voiceYahooStream(),
-      localTts: () => this.localTts.asCascadedTtsPort(),
-      idleSleepMs: 25_000,
-      resolveIdleSleepMs: () => {
-        const status = this.runtime.plugins.mediaPlaybackPresence()?.status;
-        return status === "playing" || status === "buffering" ? 15_000 : 25_000;
-      },
+      localTts: this.localTts.asCascadedTtsPort(),
       isQuietHoursNow: () => this.runtime.schedule.isQuietHoursNow(),
       controlBody: async (actionName: string, durationMs?: number, extra?: any) => {
         const receipt = await this.runtime.body.control(
@@ -504,12 +499,9 @@ export class WorkerRuntimeServer {
       evaluateVoiceUserTurn: (text: string) => this.runtime.plugins.evaluateVoiceUserTurn(text),
       assembleVoiceTurn: (text: string) => this.runtime.plugins.assembleVoiceTurn(text),
       onState: (state: VoiceState) => {
+        const active = ["connecting", "listening", "speaking"].includes(state.phase);
+        this.runtime.plugins.setMediaAudioFocus(active ? "ducked" : "full");
         this.voiceState = state;
-        const voiceNeedsDucking =
-          state.phase === "connecting" ||
-          state.phase === "listening" ||
-          state.phase === "speaking";
-        this.runtime.plugins.setMediaAudioFocus(voiceNeedsDucking ? "ducked" : "full");
         emitEvent(
           {
             type: "voice.state",
@@ -910,7 +902,7 @@ export class WorkerRuntimeServer {
     this.unsubs.push(
       this.voice.subscribeCascadedModels((snapshot) => {
         emitEvent(
-          { type: "voice.cascaded_models", snapshot },
+          { type: "voice.cascaded_models", snapshot, config: this.voice.configuration() },
           { urgent: false, coalesceKey: "voice.cascaded_models" },
         );
       }),
@@ -948,6 +940,9 @@ export class WorkerRuntimeServer {
     });
     this.unsubs.push(
       this.runtime.plugins.onMediaPlaybackPresenceChange((presence) => {
+        if (presence?.status === "playing" || presence?.status === "buffering") {
+          this.voice.stopStandby();
+        }
         emitEvent({ type: "media.presence", presence }, { urgent: true });
       }),
     );
@@ -1266,15 +1261,17 @@ export class WorkerRuntimeServer {
 
   pushTasksActivity(historyChanged: boolean): void {
     const activeTasks = this.runtime.agent.activeTasks();
+    const errors: string[] = [];
+    const recordFailure = (stage: string, error: unknown) => {
+      const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      errors.push(`${stage}: ${reason}`);
+    };
     let page: unknown;
     if (historyChanged) {
       try {
         page = this.runtime.agent.history.page(this.uiContext.taskPageOffset);
       } catch (error) {
-        console.error(
-          "[looi-runtime-vm] tasks.activity history.page failed:",
-          error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-        );
+        recordFailure("history.page", error);
       }
     }
     let selectedTask: unknown;
@@ -1282,10 +1279,7 @@ export class WorkerRuntimeServer {
       try {
         selectedTask = this.runtime.agent.history.details(this.uiContext.selectedTaskId);
       } catch (error) {
-        console.error(
-          "[looi-runtime-vm] tasks.activity history.details failed:",
-          error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-        );
+        recordFailure("history.details", error);
       }
     }
     emitEvent(
@@ -1298,6 +1292,11 @@ export class WorkerRuntimeServer {
       },
       { urgent: activeTasks.length === 0 || historyChanged, coalesceKey: "tasks.activity" },
     );
+    if (errors.length) {
+      const message = errors.join("\n");
+      console.error("[looi-runtime-vm] tasks.activity", message);
+      emitEvent({ type: "ui.notify", message }, { urgent: true, coalesceKey: "tasks.history.error" });
+    }
   }
 
   pushBodySnapshot(): void {
@@ -1394,18 +1393,19 @@ export class WorkerRuntimeServer {
       scheduleExactAlarm: this.runtime.schedule.exactAlarmStatus(),
       pendingInteractions: this.runtime.schedule.pendingInteractions(),
       homeConfiguration: this.runtime.home.configuration(),
+      mediaPlayback: this.runtime.plugins.mediaPlaybackPresence(),
       homeConnection: this.runtime.home.connection(),
       homeDashboard: this.runtime.home.cachedDashboard(this.uiContext.locale),
       bodyConfiguration: this.runtime.body.configuration(),
       bodyStatus: this.runtime.body.status(),
       voiceState: this.voice.snapshot(),
       voiceConfig: this.voice.configuration(),
-      cascadedConfig: this.voice.cascadedConfigSnapshot(),
-      cascadedModels: this.voice.cascadedModelsStatus(),
-      appUpdate: this.runtime.updates.snapshot(),
-      mediaPlayback: this.runtime.plugins.mediaPlaybackPresence(),
-      pluginFaceLease: this.pluginFaceDriver.getPluginLayerSummary(),
       localTts: this.localTts.snapshot(),
+      cascadedConfig: this.voice.cascadedConfigSnapshot(),
+      cascadedModels: this.voice.cascadedModelsSnapshot(),
+      appUpdate: this.runtime.updates.snapshot(),
+      pluginFaceLease: this.pluginFaceDriver.getPluginLayerSummary(),
+      pluginFaceRecipes: [...this.pluginFaceRecipes.values()],
       videoLogin: this.videoLogin,
       videoAuth: this.videoAuth,
       systemPermissions: {

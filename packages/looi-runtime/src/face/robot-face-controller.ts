@@ -97,6 +97,7 @@ export class RobotFaceController {
   private bodyState: BodySupervisorState = "disconnected";
   private emergencyStopHandler?: EmergencyStopHandler;
   private onStateChange?: () => void;
+  private readonly onPluginLayersChange?: () => void;
   private blinkTimers: Array<ReturnType<typeof setTimeout>> = [];
   private nextLeaseId = 1;
   private nextLeaseSeq = 1;
@@ -114,10 +115,12 @@ export class RobotFaceController {
     options: {
       emergencyStopHandler?: EmergencyStopHandler;
       onStateChange?: () => void;
+      onPluginLayersChange?: () => void;
     } = {},
   ) {
     this.emergencyStopHandler = options.emergencyStopHandler;
     this.onStateChange = options.onStateChange;
+    this.onPluginLayersChange = options.onPluginLayersChange;
   }
 
   public getState(): RobotFaceState {
@@ -375,6 +378,8 @@ export class RobotFaceController {
   ): void {
     const emitOnGazeChange = options.emitOnGazeChange ?? true;
     const resetInterruptedBlink = options.resetInterruptedBlink ?? false;
+    // A masked layer can change without changing the rendered face.
+    this.onPluginLayersChange?.();
     const ordered = [...this.leases.values()].sort((a, b) => {
       if (a.priority !== b.priority) return a.priority - b.priority;
       return b.seq - a.seq;

@@ -221,6 +221,170 @@ test("TtsBackend MiMo WAV header stripping + resampling, OpenAI PCM streaming, a
   assert.equal(emitted.reduce((s, c) => s + c.byteLength, 0), 8);
 });
 
+test("TtsBackend local offline TTS channel supports auto fallback, PCM24k streaming, abort, and unconfigured errors", async () => {
+  const vault = makeVault();
+  const store = new VoiceCredentialStore(vault);
+  const harness = makeAudioHarness();
+  let localReady = false;
+  const synthesized: string[] = [];
+  const samplePcm = new Uint8Array(4800).fill(7);
+
+  const localTts = {
+    isReady: () => localReady,
+    async synthesizePcm24k(text: string, opts: { readonly lang?: string; readonly signal: AbortSignal }) {
+      synthesized.push(text);
+      if (opts.signal.aborted) return { ok: false as const, cancelled: true };
+      if (text === "FAIL_SYNTH") {
+        return {
+          ok: false as const,
+          cancelled: false,
+          failure: { stage: "local_tts.engine.synthesize", code: "ERR_SYNTH_BOOM", reason: "mock synth failure" },
+        };
+      }
+      return { ok: true as const, pcm24k: samplePcm };
+    },
+  };
+
+  // 1. Explicit local when not ready throws ERR_LOCAL_TTS_UNCONFIGURED.
+  const ttsExplicit = new TtsBackend({
+    audio: harness.audio,
+    vault,
+    credentials: store,
+    config: () => ({ ...store.cascadedConfig, ttsSource: "local" }),
+    localTts,
+  });
+  assert.throws(
+    () => ttsExplicit.resolveTarget(),
+    (error: unknown) => error instanceof CascadedStageError && error.stage === "tts.local" && error.code === "ERR_LOCAL_TTS_UNCONFIGURED",
+  );
+
+  // 2. Auto falls back to system when local is not ready, and upgrades to local once ready.
+  const ttsAuto = new TtsBackend({
+    audio: harness.audio,
+    vault,
+    credentials: store,
+    config: () => ({ ...store.cascadedConfig, ttsSource: "auto" }),
+    localTts,
+  });
+  assert.equal(ttsAuto.resolveTarget().channel, "system");
+  localReady = true;
+  const resolved = ttsAuto.resolveTarget();
+  assert.equal(resolved.channel, "local");
+  assert.equal(resolved.stage, "tts.local");
+  assert.equal(resolved.canDuck, true);
+
+  // 3. Streams 24 kHz PCM into onPcmChunk.
+  const chunks: Uint8Array[] = [];
+  await ttsAuto.synthesizeChunk("你好世界", resolved, {
+    lang: "zh-CN",
+    signal: new AbortController().signal,
+    onPcmChunk: (pcm) => chunks.push(pcm),
+  });
+  assert.deepEqual(synthesized, ["你好世界"]);
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0]?.byteLength, samplePcm.byteLength);
+
+  // 4. Structured failure propagates exact code, stage, and reason.
+  await assert.rejects(
+    () =>
+      ttsAuto.synthesizeChunk("FAIL_SYNTH", resolved, {
+        lang: "zh-CN",
+        signal: new AbortController().signal,
+        onPcmChunk: () => {},
+      }),
+    (error: unknown) =>
+      error instanceof CascadedStageError &&
+      error.stage === "tts.local" &&
+      error.code === "ERR_SYNTH_BOOM" &&
+      error.message.includes("local_tts.engine.synthesize"),
+  );
+
+  // 5. Aborted signal rejects with ERR_TTS_ABORTED.
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () =>
+      ttsAuto.synthesizeChunk("被打断", resolved, {
+        lang: "zh-CN",
+        signal: ac.signal,
+        onPcmChunk: () => {},
+      }),
+    (error: unknown) => error instanceof CascadedStageError && error.stage === "tts.local" && error.code === "ERR_TTS_ABORTED",
+  );
+
+  // 6. VoiceCredentialStore.isProviderReady reflects isLocalTtsReady when ttsSource === "local".
+  store.setCascadedConfig({ asrMode: "local", ttsSource: "local" });
+  assert.equal(store.isProviderReady("cascaded", { isLocalAsrReady: true, isLocalTtsReady: false }), false);
+  assert.equal(store.isProviderReady("cascaded", { isLocalAsrReady: true, isLocalTtsReady: true }), true);
+
+  // 7. LocalTtsRuntime.synthesizePcm24k serializes concurrent calls, emits loaded model state, and aborts queued/in-flight calls.
+  let loadedPack = "";
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let cancelCount = 0;
+  const order: string[] = [];
+  const emittedModels: string[] = [];
+  const fakeHost: LocalTtsNativePort = {
+    supported: () => true,
+    storageDir: () => "/tmp/tts",
+    listPacks: () => [
+      { id: "zh-vits-theresa", family: "vits", installed: true, complete: true, missingFiles: [], bytesOnDisk: 100 },
+    ],
+    downloadStatus: () => ({ active: false, packId: "", stage: "", downloadedBytes: 0, totalBytes: 0, errorCode: "", errorReason: "" }),
+    modelStatus: () => ({ loaded: Boolean(loadedPack), packId: loadedPack, family: loadedPack ? "vits" : "", sampleRate: 22050, numSpeakers: 804, speaking: false }),
+    installPack: async () => ({ ok: true, packId: "zh-vits-theresa" }),
+    cancelDownload: () => {},
+    removePack: async () => ({ ok: true, packId: "zh-vits-theresa" }),
+    loadModel: async (packId) => {
+      loadedPack = packId;
+      return { ok: true, packId, family: "vits", sampleRate: 22050, numSpeakers: 804 };
+    },
+    unloadModel: async () => {
+      loadedPack = "";
+      return { loaded: false, packId: "", family: "", sampleRate: 0, numSpeakers: 0, speaking: false };
+    },
+    synthesize: async (text) => {
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      order.push(`start:${text}`);
+      await new Promise((r) => setTimeout(r, 15));
+      order.push(`end:${text}`);
+      inFlight -= 1;
+      return { ok: true, cancelled: false, pcm24k: new Uint8Array([1, 2, 3, 4]), nativeSampleRate: 22050, durationMs: 10, synthMs: 5, rtf: 0.5 };
+    },
+    cancel: () => {
+      cancelCount += 1;
+    },
+  };
+  const localRuntime = new LocalTtsRuntime({
+    host: fakeHost,
+    audio: harness.audio,
+    onState: (snap) => {
+      if (snap.model.loaded) emittedModels.push(snap.model.packId);
+    },
+  });
+  const port = localRuntime.asCascadedTtsPort();
+  assert.equal(port.isReady(), true);
+  const acQueued = new AbortController();
+  const [r1, r2, r3] = await Promise.all([
+    port.synthesizePcm24k("第一句", { signal: new AbortController().signal }),
+    port.synthesizePcm24k("第二句", { signal: new AbortController().signal }),
+    (() => {
+      acQueued.abort();
+      return port.synthesizePcm24k("已取消", { signal: acQueued.signal });
+    })(),
+  ]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(r3.ok, false);
+  assert.equal(r3.ok === false && r3.cancelled, true);
+  assert.equal(maxConcurrent, 1, "concurrent synthesizePcm24k calls must be strictly serialized");
+  assert.deepEqual(order, ["start:第一句", "end:第一句", "start:第二句", "end:第二句"]);
+  assert.ok(emittedModels.includes("zh-vits-theresa"), "loadModel inside synthesizePcm24k must emit updated model state");
+  assert.equal(cancelCount, 0);
+  localRuntime.dispose();
+});
+
 test("TtsSynthesisQueue enforces prefetch concurrency <= 2 and strict in-order emission", async () => {
   const h = makeAudioHarness();
   const vault = makeVault({ voice: JSON.stringify({ cascaded: { ttsSource: "custom", ttsCustomBaseUrl: "https://tts.test/v1" } }) });
@@ -469,8 +633,9 @@ test("VoiceAudio class this-binding, local ASR standby gating, cross-channel voi
     cancelModelDownload() { this.assertThis(); }
     inspectModelDir(reqJson: string) {
       this.assertThis();
-      const req = JSON.parse(reqJson) as { files: Array<{ name: string; size: number }> };
-      return JSON.stringify({ state: installed ? "ready" : "not_installed", installedBytes: installed ? 10 : 0, totalBytes: 10, missingBytes: installed ? 0 : 10, files: req.files.map((f) => ({ name: f.name, size: f.size, ready: installed, partBytes: 0 })) });
+      const req = JSON.parse(reqJson) as { modelId: string; files: Array<{ name: string; size: number }> };
+      const ready = installed && req.modelId === "sensevoice";
+      return JSON.stringify({ state: ready ? "ready" : "not_installed", installedBytes: ready ? 10 : 0, totalBytes: 10, missingBytes: ready ? 0 : 10, files: req.files.map((f) => ({ name: f.name, size: f.size, ready, partBytes: 0 })) });
     }
     deleteModelDir() { this.assertThis(); installed = false; }
     drainCapture() { this.assertThis(); return []; }
@@ -516,237 +681,90 @@ test("VoiceAudio class this-binding, local ASR standby gating, cross-channel voi
   const ttsTarget = new TtsBackend({ audio, vault, credentials: store, config: () => ({ ...store.cascadedConfig, ttsSource: "openai", ttsVoiceId: "default_zh" }) }).resolveTarget();
   assert.equal(ttsTarget.voiceId, "alloy");
 
+  assert.equal(runtime.setCascadedConfig({ localAsrModel: "whisper-turbo" }).hasKey, false);
+  assert.equal(runtime.setCascadedConfig({ localAsrModel: "sensevoice" }).hasKey, true);
   await runtime.deleteCascadedModel("sensevoice");
   assert.equal(runtime.configuration().hasKey, false);
   assert.equal(runtime.snapshot().phase, "idle");
   runtime.close();
 });
 
-test("TtsBackend local offline TTS channel supports auto fallback, PCM24k streaming, abort, and unconfigured errors", async () => {
-  const vault = makeVault();
-  const store = new VoiceCredentialStore(vault);
-  const harness = makeAudioHarness();
-  let localReady = false;
-  const synthesized: string[] = [];
-  const samplePcm = new Uint8Array(4800).fill(7);
+test("runCascadedLlmTurn uses the manager's main candidate for missing or disabled bindings, and emitCascadedSessionFailure localizes unconfigured and interrupted errors", async () => {
+  await withMockServer(async (req, res) => {
+    for await (const _ of req) {}
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(
+      'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hallo!"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
+  }, async (baseUrl) => {
+    for (const tiers of [{}, { main: { providerId: "disabled-plugin", modelId: "old" } }]) {
+      const vault = makeVault({
+        model: JSON.stringify({
+          version: 3,
+          deviceId: "dev1",
+          conversationId: "conv1",
+          tiers,
+          custom: { api: "openai-completions", baseUrl, modelId: "auto-main-model" },
+          credentials: { custom: { type: "api_key", key: "sk-auto-tier" } },
+        }),
+      });
+      const fakeManager = {
+        resolveTierPlan: () => ({
+          tier: "main",
+          candidates: [{ providerId: "custom", modelId: "auto-main-model", authType: "api_key", routingSource: "provider-recommended" }],
+          skippedDetails: [],
+        }),
+        secretValues: () => ["sk-auto-tier"],
+      } as unknown as Parameters<typeof runCascadedLlmTurn>[0]["llmModelManager"];
 
-  const localTts = {
-    isReady: () => localReady,
-    async synthesizePcm24k(text: string, opts: { readonly lang?: string; readonly signal: AbortSignal }) {
-      synthesized.push(text);
-      if (opts.signal.aborted) return { ok: false as const, cancelled: true };
-      if (text === "FAIL_SYNTH") {
-        return {
-          ok: false as const,
-          cancelled: false,
-          failure: { stage: "local_tts.engine.synthesize", code: "ERR_SYNTH_BOOM", reason: "mock synth failure" },
-        };
-      }
-      return { ok: true as const, pcm24k: samplePcm };
-    },
-  };
-
-  // 1. Explicit local when not ready throws ERR_LOCAL_TTS_UNCONFIGURED.
-  const ttsExplicit = new TtsBackend({
-    audio: harness.audio,
-    vault,
-    credentials: store,
-    config: () => ({ ...store.cascadedConfig, ttsSource: "local" }),
-    localTts,
-  });
-  assert.throws(
-    () => ttsExplicit.resolveTarget(),
-    (error: unknown) => error instanceof CascadedStageError && error.stage === "tts.local" && error.code === "ERR_LOCAL_TTS_UNCONFIGURED",
-  );
-
-  // 2. Auto falls back to system when local is not ready, and upgrades to local once ready.
-  const ttsAuto = new TtsBackend({
-    audio: harness.audio,
-    vault,
-    credentials: store,
-    config: () => ({ ...store.cascadedConfig, ttsSource: "auto" }),
-    localTts,
-  });
-  assert.equal(ttsAuto.resolveTarget().channel, "system");
-  localReady = true;
-  const resolved = ttsAuto.resolveTarget();
-  assert.equal(resolved.channel, "local");
-  assert.equal(resolved.stage, "tts.local");
-  assert.equal(resolved.canDuck, true);
-
-  // 3. Streams 24 kHz PCM into onPcmChunk.
-  const chunks: Uint8Array[] = [];
-  await ttsAuto.synthesizeChunk("你好世界", resolved, {
-    lang: "zh-CN",
-    signal: new AbortController().signal,
-    onPcmChunk: (pcm) => chunks.push(pcm),
-  });
-  assert.deepEqual(synthesized, ["你好世界"]);
-  assert.equal(chunks.length, 1);
-  assert.equal(chunks[0]?.byteLength, samplePcm.byteLength);
-
-  // 4. Structured failure propagates exact code, stage, and reason.
-  await assert.rejects(
-    () =>
-      ttsAuto.synthesizeChunk("FAIL_SYNTH", resolved, {
-        lang: "zh-CN",
+      const res = await runCascadedLlmTurn({
+        vault,
+        llmModelManager: fakeManager,
+        language: "zh-CN",
+        history: [],
+        userText: "Hallo",
+        tools: [],
+        onTextDelta: () => {},
         signal: new AbortController().signal,
-        onPcmChunk: () => {},
-      }),
-    (error: unknown) =>
-      error instanceof CascadedStageError &&
-      error.stage === "tts.local" &&
-      error.code === "ERR_SYNTH_BOOM" &&
-      error.message.includes("local_tts.engine.synthesize"),
-  );
-
-  // 5. Aborted signal rejects with ERR_TTS_ABORTED.
-  const ac = new AbortController();
-  ac.abort();
-  await assert.rejects(
-    () =>
-      ttsAuto.synthesizeChunk("被打断", resolved, {
-        lang: "zh-CN",
-        signal: ac.signal,
-        onPcmChunk: () => {},
-      }),
-    (error: unknown) => error instanceof CascadedStageError && error.stage === "tts.local" && error.code === "ERR_TTS_ABORTED",
-  );
-
-  // 6. VoiceCredentialStore.isProviderReady reflects isLocalTtsReady when ttsSource === "local".
-  store.setCascadedConfig({ asrMode: "local", ttsSource: "local" });
-  assert.equal(store.isProviderReady("cascaded", { isLocalAsrReady: true, isLocalTtsReady: false }), false);
-  assert.equal(store.isProviderReady("cascaded", { isLocalAsrReady: true, isLocalTtsReady: true }), true);
-
-  // 7. LocalTtsRuntime.synthesizePcm24k serializes concurrent calls, emits loaded model state, and aborts queued/in-flight calls.
-  let loadedPack = "";
-  let inFlight = 0;
-  let maxConcurrent = 0;
-  let cancelCount = 0;
-  const order: string[] = [];
-  const emittedModels: string[] = [];
-  const fakeHost: LocalTtsNativePort = {
-    supported: () => true,
-    storageDir: () => "/tmp/tts",
-    listPacks: () => [
-      { id: "zh-vits-theresa", family: "vits", installed: true, complete: true, missingFiles: [], bytesOnDisk: 100 },
-    ],
-    downloadStatus: () => ({ active: false, packId: "", stage: "", downloadedBytes: 0, totalBytes: 0, errorCode: "", errorReason: "" }),
-    modelStatus: () => ({ loaded: Boolean(loadedPack), packId: loadedPack, family: loadedPack ? "vits" : "", sampleRate: 22050, numSpeakers: 804, speaking: false }),
-    installPack: async () => ({ ok: true, packId: "zh-vits-theresa" }),
-    cancelDownload: () => {},
-    removePack: async () => ({ ok: true, packId: "zh-vits-theresa" }),
-    loadModel: async (packId) => {
-      loadedPack = packId;
-      return { ok: true, packId, family: "vits", sampleRate: 22050, numSpeakers: 804 };
-    },
-    unloadModel: async () => {
-      loadedPack = "";
-      return { loaded: false, packId: "", family: "", sampleRate: 0, numSpeakers: 0, speaking: false };
-    },
-    synthesize: async (text) => {
-      inFlight += 1;
-      maxConcurrent = Math.max(maxConcurrent, inFlight);
-      order.push(`start:${text}`);
-      await new Promise((r) => setTimeout(r, 15));
-      order.push(`end:${text}`);
-      inFlight -= 1;
-      return { ok: true, cancelled: false, pcm24k: new Uint8Array([1, 2, 3, 4]), nativeSampleRate: 22050, durationMs: 10, synthMs: 5, rtf: 0.5 };
-    },
-    cancel: () => {
-      cancelCount += 1;
-    },
-  };
-  const localRuntime = new LocalTtsRuntime({
-    host: fakeHost,
-    audio: harness.audio,
-    onState: (snap) => {
-      if (snap.model.loaded) emittedModels.push(snap.model.packId);
-    },
+      });
+      assert.equal(res.text, "Hallo!");
+    }
   });
-  const port = localRuntime.asCascadedTtsPort();
-  assert.equal(port.isReady(), true);
-  const acQueued = new AbortController();
-  const [r1, r2, r3] = await Promise.all([
-    port.synthesizePcm24k("第一句", { signal: new AbortController().signal }),
-    port.synthesizePcm24k("第二句", { signal: new AbortController().signal }),
-    (() => {
-      acQueued.abort();
-      return port.synthesizePcm24k("已取消", { signal: acQueued.signal });
-    })(),
-  ]);
-  assert.equal(r1.ok, true);
-  assert.equal(r2.ok, true);
-  assert.equal(r3.ok, false);
-  assert.equal(r3.ok === false && r3.cancelled, true);
-  assert.equal(maxConcurrent, 1, "concurrent synthesizePcm24k calls must be strictly serialized");
-  assert.deepEqual(order, ["start:第一句", "end:第一句", "start:第二句", "end:第二句"]);
-  assert.ok(emittedModels.includes("zh-vits-theresa"), "loadModel inside synthesizePcm24k must emit updated model state");
-  assert.equal(cancelCount, 0);
-  localRuntime.dispose();
-});
 
-test("Cloud ASR auto-detects multilingual/German speech by omitting language field and reuses OpenAI key on default endpoint", async () => {
-  const vault = makeVault({
-    model: JSON.stringify({
-      version: 3,
-      tiers: { main: { providerId: "openai", modelId: "gpt-4o-mini", authType: "api_key" } },
-      credentials: { openai: { type: "api_key", key: "sk-openai-shared-key" } },
+  let uiMessage = "";
+  let rawFailure: { stage: string; code?: string } | undefined;
+  const cfg = new VoiceCredentialStore(makeVault({})).cascadedConfig;
+  emitCascadedSessionFailure(
+    {
+      onSessionError: (msg, failure) => {
+        uiMessage = msg;
+        rawFailure = failure;
+      },
+    },
+    "sess_unconfigured",
+    cfg,
+    "llm.stream",
+    new CascadedStageError("llm.stream", "No active LLM model or cascaded LLM override is configured", {
+      code: "ERR_LLM_UNCONFIGURED",
     }),
-    voice: JSON.stringify({
-      providerId: "cascaded",
-      cascaded: { asrMode: "cloud", cloudAsrBaseUrl: "", cloudAsrModel: "gpt-4o-mini-transcribe", cloudAsrLanguage: "" },
-    }),
-  });
-  const credentials = new VoiceCredentialStore(vault);
+  );
+  assert.ok(uiMessage.startsWith("@looi:runtimeCascadedLlmUnconfigured|"), uiMessage);
+  assert.equal(rawFailure?.stage, "llm.stream");
+  assert.equal(rawFailure?.code, "ERR_LLM_UNCONFIGURED");
 
-  // Default OpenAI endpoint reuses model vault OpenAI key and marks cascaded ready without duplicating key.
-  assert.equal(credentials.resolveCloudAsrApiKey(), "sk-openai-shared-key");
-  assert.equal(credentials.cascadedSnapshot().hasCloudAsrApiKey, true);
-  assert.equal(credentials.cascadedSnapshot().cloudAsrUsesOpenAiKey, true);
-  assert.equal(credentials.isProviderReady("cascaded"), true);
-
-  // Non-OpenAI endpoint (e.g. Groq) or insecure/non-standard HTTP/port OpenAI URL must NOT reuse the OpenAI key.
-  for (const unsafeUrl of [
-    "https://api.groq.com/openai/v1",
-    "http://api.openai.com/v1",
-    "https://api.openai.com:8443/v1",
-  ]) {
-    credentials.setCascadedConfig({ cloudAsrBaseUrl: unsafeUrl });
-    assert.equal(credentials.resolveCloudAsrApiKey(), "", `should not reuse OpenAI key for ${unsafeUrl}`);
-    assert.equal(credentials.cascadedSnapshot().hasCloudAsrApiKey, false);
-    assert.equal(credentials.cascadedSnapshot().cloudAsrUsesOpenAiKey, false);
-    assert.equal(credentials.isProviderReady("cascaded"), false);
-  }
-
-  // Reset to OpenAI endpoint and verify multipart payload omits `language` in auto-detect mode, then includes `de` when pinned.
-  credentials.setCascadedConfig({ cloudAsrBaseUrl: "https://api.openai.com/v1", cloudAsrLanguage: "" });
-  const capturedBodies: string[] = [];
-  const capturedAuth: string[] = [];
-  const asr = new AsrBackend({
-    audio: makeAudioHarness().audio,
-    config: () => credentials.cascadedConfig,
-    resolveFallbackApiKey: () => credentials.resolveCloudAsrApiKey(),
-    fetch: async (_url, init) => {
-      capturedAuth.push(new Headers(init?.headers).get("Authorization") ?? "");
-      const form = init?.body as FormData;
-      const entries: string[] = [];
-      for (const [k, v] of form.entries()) {
-        entries.push(`${k}=${typeof v === "string" ? v : "<file>"}`);
-      }
-      capturedBodies.push(entries.join("&"));
-      return Response.json({ text: "Guten Morgen, wie geht es dir?" });
+  let interruptedUiMsg = "";
+  emitCascadedSessionFailure(
+    {
+      onSessionError: (msg) => {
+        interruptedUiMsg = msg;
+      },
     },
-  });
-
-  const autoText = await asr.transcribe(new Uint8Array(640), 16000);
-  assert.equal(autoText, "Guten Morgen, wie geht es dir?");
-  assert.equal(capturedAuth[0], "Bearer sk-openai-shared-key");
-  assert.ok(!capturedBodies[0]!.includes("language="), `auto-detect should omit language field, got: ${capturedBodies[0]}`);
-
-  credentials.setCascadedConfig({ cloudAsrLanguage: "de" });
-  await asr.transcribe(new Uint8Array(640), 16000);
-  assert.ok(capturedBodies[1]!.includes("language=de"), `pinned language=de expected, got: ${capturedBodies[1]}`);
+    "sess_interrupted",
+    cfg,
+    "audio.pipeline",
+    new Error("iOS audio interrupted: AVAudioSessionRouteChangeNotification (reason=2)"),
+  );
+  assert.ok(interruptedUiMsg.startsWith("@looi:runtimeVoiceAudioInterrupted|"), interruptedUiMsg);
 });
 
 test("CascadedVoiceSession routes localAsrModel (whisper-small / whisper-turbo / sensevoice) to native senseVoiceDir", async () => {
@@ -793,82 +811,4 @@ test("CascadedVoiceSession routes localAsrModel (whisper-small / whisper-turbo /
   } finally {
     session.dispose("immediate");
   }
-});
-
-test("runCascadedLlmTurn falls back to manager resolveTierPlan('main') when envelope.tiers.main is unset, and emitCascadedSessionFailure localizes unconfigured and interrupted errors", async () => {
-  await withMockServer(async (req, res) => {
-    for await (const _ of req) {}
-    res.writeHead(200, { "Content-Type": "text/event-stream" });
-    res.end(
-      'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hallo!"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
-    );
-  }, async (baseUrl) => {
-    // Vault has custom credentials but NO explicit `tiers.main` binding (simulates auto-recommended tier after OAuth/key setup).
-    const vault = makeVault({
-      model: JSON.stringify({
-        version: 3,
-        deviceId: "dev1",
-        conversationId: "conv1",
-        tiers: {},
-        custom: { api: "openai-completions", baseUrl, modelId: "auto-main-model" },
-        credentials: { custom: { type: "api_key", key: "sk-auto-tier" } },
-      }),
-    });
-    const fakeManager = {
-      resolveTierPlan: () => ({
-        tier: "main",
-        candidates: [{ providerId: "custom", modelId: "auto-main-model", authType: "api_key", routingSource: "provider-recommended" }],
-        skippedDetails: [],
-      }),
-      secretValues: () => ["sk-auto-tier"],
-    } as unknown as Parameters<typeof runCascadedLlmTurn>[0]["llmModelManager"];
-
-    const res = await runCascadedLlmTurn({
-      vault,
-      llmModelManager: fakeManager,
-      language: "zh-CN",
-      history: [],
-      userText: "Hallo",
-      tools: [],
-      onTextDelta: () => {},
-      signal: new AbortController().signal,
-    });
-    assert.equal(res.text, "Hallo!");
-  });
-
-  // When genuinely unconfigured, emitCascadedSessionFailure emits localized UI token while preserving raw stage/code.
-  let uiMessage = "";
-  let rawFailure: { stage: string; code?: string } | undefined;
-  const cfg = new VoiceCredentialStore(makeVault({})).cascadedConfig;
-  emitCascadedSessionFailure(
-    {
-      onSessionError: (msg, failure) => {
-        uiMessage = msg;
-        rawFailure = failure;
-      },
-    },
-    "sess_unconfigured",
-    cfg,
-    "llm.stream",
-    new CascadedStageError("llm.stream", "No active LLM model or cascaded LLM override is configured", {
-      code: "ERR_LLM_UNCONFIGURED",
-    }),
-  );
-  assert.ok(uiMessage.startsWith("@looi:runtimeCascadedLlmUnconfigured|"), uiMessage);
-  assert.equal(rawFailure?.stage, "llm.stream");
-  assert.equal(rawFailure?.code, "ERR_LLM_UNCONFIGURED");
-
-  let interruptedUiMsg = "";
-  emitCascadedSessionFailure(
-    {
-      onSessionError: (msg) => {
-        interruptedUiMsg = msg;
-      },
-    },
-    "sess_interrupted",
-    cfg,
-    "audio.pipeline",
-    new Error("iOS audio interrupted: AVAudioSessionRouteChangeNotification (reason=2)"),
-  );
-  assert.ok(interruptedUiMsg.startsWith("@looi:runtimeVoiceAudioInterrupted|"), interruptedUiMsg);
 });

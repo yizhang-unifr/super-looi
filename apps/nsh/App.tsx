@@ -55,19 +55,11 @@ function App() {
     }
   });
 
-  const responseText = () => {
-    if (
-      ["listening", "speaking"].includes(store.voiceState().phase) &&
-      store.voiceState().transcript
-    ) {
-      return store.voiceState().transcript;
-    }
-    const media = store.mediaPlayback();
-    if (media && (media.status === "playing" || media.status === "buffering")) {
-      return t("mediaNowPlayingSubtitle", { title: media.title });
-    }
-    return store.message();
-  };
+  const responseText = () =>
+    ["listening", "speaking"].includes(store.voiceState().phase) &&
+    store.voiceState().transcript
+      ? store.voiceState().transcript
+      : store.message();
 
   let lastComposeNonce = 0;
   effect(() => {
@@ -165,11 +157,11 @@ function App() {
             toastItem={store.faceToastItem()}
             onInspectToast={() => inspectToast(store.activeToastDetail())}
             voiceState={store.voiceState()}
+            mediaPlayback={store.mediaPlayback()}
+            onMediaControl={store.dispatchMediaControl}
             voiceConfigured={store.voiceConfigured()}
             voiceAudioLevel={store.voiceAudioLevel()}
             voiceProviderLabel={store.voiceProviderLabel()}
-            mediaPlayback={store.mediaPlayback()}
-            onMediaControl={(action) => store.dispatchMediaControl(action)}
             wakeGuideDismissed={store.wakeGuideDismissed()}
             responseText={responseText()}
             messageTone={store.messageTone()}

@@ -182,15 +182,17 @@ impl VoiceAudio {
         init_buffers.bind_webrtc_tap(&self.webrtc_tap);
         if let Ok(mut prev) = old_shared.lock() {
             init_buffers.preserve_wake_detection_from(&mut prev);
-            prev.retired = true;
-            prev.kws_notify.notify_all();
-            prev.gate_notify.notify_all();
-            prev.fastpath_notify.notify_all();
         }
         init_buffers.switch_mode(target_mode);
         self.shared = Arc::new(Mutex::new(init_buffers));
         if let Ok(mut active) = self.active_shared.lock() {
             *active = self.shared.clone();
+        }
+        if let Ok(mut prev) = old_shared.lock() {
+            prev.retired = true;
+            prev.kws_notify.notify_all();
+            prev.gate_notify.notify_all();
+            prev.fastpath_notify.notify_all();
         }
         #[cfg(target_os = "android")]
         let started = platform::Audio::start(self.shared.clone(), self.aec_mode, true, false);

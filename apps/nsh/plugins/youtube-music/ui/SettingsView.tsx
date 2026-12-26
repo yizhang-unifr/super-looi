@@ -22,7 +22,7 @@ export function YouTubeMusicSettingsView(props: {
 
   const submitSearch = (enqueue: boolean) => {
     const q = queryDraft().trim();
-    if (!q || busy()) return;
+    if (!q || busy() || !state().supported) return;
     queryDraft.set("");
     void run({ type: "play_query", query: q, enqueue });
   };
@@ -39,21 +39,16 @@ export function YouTubeMusicSettingsView(props: {
 
   return (
     <View class="gap-4">
-      {/* YouTube Premium Login Card */}
       <View class="rounded-2xl border border-border bg-card p-4 gap-3">
         <View class="flex-row items-center justify-between gap-3">
           <View class="flex-1 min-w-0 gap-1">
             <Text class="text-foreground text-sm font-semibold">
-              {isZh() ? "YouTube Premium 账号" : "YouTube Premium Account"}
+              {isZh() ? "YouTube 账号" : "YouTube account"}
             </Text>
             <Text class="text-muted-foreground text-xs">
-              {state().premiumLoginCompleted
-                ? isZh()
-                  ? "已在应用内登录，共享 WebKit Cookie 以免广告后台播放。"
-                  : "Signed in inside the app. Shares WebKit cookies for ad-free background playback."
-                : isZh()
-                  ? "登录后可免广告播放 YouTube / YouTube Music；未登录也可直接试听。"
-                  : "Sign in for ad-free YouTube / YouTube Music playback; also works without sign-in."}
+              {isZh()
+                ? "在 YouTube Music 登录或查看 Premium 会员状态。受浏览器隐私设置影响，嵌入播放器可能仍以访客身份播放。"
+                : "Sign in to YouTube Music or check Premium status. Browser privacy settings may keep the embedded player signed out."}
             </Text>
           </View>
           <Button
@@ -63,13 +58,7 @@ export function YouTubeMusicSettingsView(props: {
             class="min-h-11 px-4 rounded-xl bg-primary items-center justify-center active:opacity-80 disabled:opacity-40"
           >
             <Text class="text-primary-foreground text-xs font-semibold">
-              {state().premiumLoginCompleted
-                ? isZh()
-                  ? "切换 / 重新登录"
-                  : "Re-sign In"
-                : isZh()
-                  ? "登录 YouTube"
-                  : "Sign In"}
+              {isZh() ? "打开 YouTube 登录" : "Open YouTube sign-in"}
             </Text>
           </Button>
         </View>
@@ -91,7 +80,7 @@ export function YouTubeMusicSettingsView(props: {
           />
           <Button
             testID="ytm-play-search"
-            disabled={!queryDraft().trim() || busy()}
+            disabled={!state().supported || !queryDraft().trim() || busy()}
             onPress={() => submitSearch(false)}
             class="min-h-11 px-4 rounded-xl bg-primary items-center justify-center active:opacity-80 disabled:opacity-40"
           >
@@ -101,7 +90,7 @@ export function YouTubeMusicSettingsView(props: {
           </Button>
           <Button
             testID="ytm-enqueue-search"
-            disabled={!queryDraft().trim() || busy()}
+            disabled={!state().supported || !queryDraft().trim() || busy()}
             onPress={() => submitSearch(true)}
             class="min-h-11 px-3.5 rounded-xl border border-border bg-secondary items-center justify-center active:opacity-80 disabled:opacity-40"
           >
@@ -151,7 +140,7 @@ export function YouTubeMusicSettingsView(props: {
         <View class="flex-row flex-wrap items-center gap-2">
           <Button
             testID="ytm-prev"
-            disabled={state().history.length === 0 || busy()}
+            disabled={busy() || (state().history.length === 0 && state().playlist.length < 2)}
             onPress={() => void run({ type: "previous" })}
             class="min-h-11 px-3.5 rounded-xl border border-border bg-secondary items-center justify-center active:opacity-80 disabled:opacity-40"
           >
@@ -166,7 +155,7 @@ export function YouTubeMusicSettingsView(props: {
             class="min-h-11 px-4 rounded-xl bg-primary items-center justify-center active:opacity-80 disabled:opacity-40"
           >
             <Text class="text-primary-foreground text-xs font-semibold">
-              {state().status === "playing"
+              {state().status === "playing" || state().status === "loading"
                 ? isZh()
                   ? "暂停"
                   : "Pause"
@@ -177,7 +166,7 @@ export function YouTubeMusicSettingsView(props: {
           </Button>
           <Button
             testID="ytm-next"
-            disabled={state().queue.length === 0 || busy()}
+            disabled={busy() || (state().queue.length === 0 && state().playlist.length < 2)}
             onPress={() => void run({ type: "next" })}
             class="min-h-11 px-3.5 rounded-xl border border-border bg-secondary items-center justify-center active:opacity-80 disabled:opacity-40"
           >

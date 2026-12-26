@@ -47,10 +47,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
     self.webView = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:config];
     self.webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.webView.navigationDelegate = self;
-    // Use a standard mobile Safari-compatible user agent so Google sign-in does not reject embedded webviews.
-    self.webView.customUserAgent =
-        @"Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 "
-        @"(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
     [self.view addSubview:self.webView];
 
     self.navigationItem.rightBarButtonItem =
@@ -83,7 +79,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 @property(nonatomic, weak) UINavigationController *loginNavController;
 @property(nonatomic, strong) NSLock *queueLock;
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *eventQueue;
-@property(atomic, assign) BOOL loginOpen;
 @end
 
 @implementation LooiMediaWebPlayerManager
@@ -102,7 +97,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
     if (self) {
         _queueLock = [[NSLock alloc] init];
         _eventQueue = [NSMutableArray array];
-        _loginOpen = NO;
     }
     return self;
 }
@@ -217,9 +211,10 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 - (void)evalJs:(NSString *)script {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.playerWebView) return;
-        [self.playerWebView evaluateJavaScript:script
+        WKWebView *webView = self.playerWebView;
+        [webView evaluateJavaScript:script
                              completionHandler:^(id _Nullable result, NSError *_Nullable error) {
-                                 if (error) {
+                                 if (error && webView == self.playerWebView) {
                                      [self enqueueEvent:@{
                                          @"kind" : @"error",
                                          @"code" : @"ERR_MEDIA_WEB_PLAYER_JS_EVAL",
@@ -233,7 +228,15 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 - (void)stopPlayer {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.playerWebView) return;
-        [self.playerWebView loadHTMLString:@"<html><body></body></html>" baseURL:nil];
+        [self.playerWebView removeFromSuperview];
+        self.playerWebView = nil;
+        [self.queueLock lock];
+        NSIndexSet *obsolete = [self.eventQueue indexesOfObjectsPassingTest:
+            ^BOOL(NSDictionary *event, NSUInteger index, BOOL *stop) {
+                return [event[@"kind"] isEqualToString:@"message"];
+            }];
+        [self.eventQueue removeObjectsAtIndexes:obsolete];
+        [self.queueLock unlock];
     });
 }
 
@@ -252,7 +255,7 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
             return;
         }
         NSURL *url = [NSURL URLWithString:urlString];
-        if (!url) {
+        if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host.length) {
             [self enqueueEvent:@{
                 @"kind" : @"error",
                 @"code" : @"ERR_MEDIA_WEB_PLAYER_INVALID_URL",
@@ -266,7 +269,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
         loginVC.title = title.length > 0 ? title : @"Sign In";
         __weak typeof(self) weakSelf = self;
         loginVC.onDismissCallback = ^{
-            weakSelf.loginOpen = NO;
             weakSelf.loginNavController = nil;
             [weakSelf enqueueEvent:@{@"kind" : @"login_closed"}];
         };
@@ -276,7 +278,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
         nav.modalPresentationStyle = UIModalPresentationPageSheet;
         nav.presentationController.delegate = self;
         self.loginNavController = nav;
-        self.loginOpen = YES;
         [presenter presentViewController:nav
                                 animated:YES
                               completion:^{
@@ -289,13 +290,11 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
     dispatch_async(dispatch_get_main_queue(), ^{
         UINavigationController *nav = self.loginNavController;
         if (!nav) {
-            self.loginOpen = NO;
             return;
         }
         __weak typeof(self) weakSelf = self;
         [nav dismissViewControllerAnimated:YES
                                 completion:^{
-                                    weakSelf.loginOpen = NO;
                                     weakSelf.loginNavController = nil;
                                     [weakSelf enqueueEvent:@{@"kind" : @"login_closed"}];
                                 }];
@@ -305,7 +304,6 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 #pragma mark - UIAdaptivePresentationControllerDelegate
 
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
-    self.loginOpen = NO;
     self.loginNavController = nil;
     [self enqueueEvent:@{@"kind" : @"login_closed"}];
 }
@@ -314,6 +312,7 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
+    if (message.webView != self.playerWebView || !message.frameInfo.isMainFrame) return;
     if (![message.name isEqualToString:kLooiMediaHandlerName]) return;
     id body = message.body;
     if ([body isKindOfClass:[NSDictionary class]]) {
@@ -323,7 +322,7 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
         }];
     } else if ([body isKindOfClass:[NSString class]]) {
         NSData *data = [(NSString *)body dataUsingEncoding:NSUTF8StringEncoding];
-        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
         if ([parsed isKindOfClass:[NSDictionary class]]) {
             [self enqueueEvent:@{
                 @"kind" : @"message",
@@ -343,7 +342,7 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 - (void)webView:(WKWebView *)webView
     didFailNavigation:(WKNavigation *)navigation
             withError:(NSError *)error {
-    if (error.code == NSURLErrorCancelled) return;
+    if (webView != self.playerWebView || error.code == NSURLErrorCancelled) return;
     [self enqueueEvent:@{
         @"kind" : @"error",
         @"code" : @"ERR_MEDIA_WEB_PLAYER_NAVIGATION",
@@ -354,7 +353,7 @@ static const NSUInteger kLooiMaxQueuedEvents = 256;
 - (void)webView:(WKWebView *)webView
     didFailProvisionalNavigation:(WKNavigation *)navigation
                        withError:(NSError *)error {
-    if (error.code == NSURLErrorCancelled) return;
+    if (webView != self.playerWebView || error.code == NSURLErrorCancelled) return;
     [self enqueueEvent:@{
         @"kind" : @"error",
         @"code" : @"ERR_MEDIA_WEB_PLAYER_NAVIGATION",
@@ -400,12 +399,6 @@ void looi_media_web_player_open_login(const char *url_utf8, const char *title_ut
 void looi_media_web_player_close_login(void) {
     @autoreleasepool {
         [[LooiMediaWebPlayerManager shared] closeLogin];
-    }
-}
-
-int32_t looi_media_web_player_is_login_open(void) {
-    @autoreleasepool {
-        return [LooiMediaWebPlayerManager shared].loginOpen ? 1 : 0;
     }
 }
 

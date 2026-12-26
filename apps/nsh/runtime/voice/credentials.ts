@@ -1,10 +1,10 @@
+import type { CascadedLocalAsrModelId } from "./cascaded/model-types.js";
 import type { Vault } from "../vault.js";
 import { MOSS_DEFAULT_VOICE_ID } from "../../voice-defaults.js";
 import { readModelVaultApiKey } from "../openai-setup.js";
 import { normalizeWakeAckMode, type WakeAckMode } from "./wake-ack/catalog.js";
 
 export type CascadedAsrMode = "local" | "cloud";
-export type CascadedLocalAsrModelId = "sensevoice" | "whisper-small" | "whisper-turbo";
 export type CascadedTtsSource = "auto" | "local" | "mimo" | "minimax" | "openai" | "custom" | "system";
 export type CascadedPausePreset = "fast" | "balanced" | "patient";
 
@@ -19,7 +19,6 @@ export interface CascadedVoiceConfig {
   cloudAsrBaseUrl: string;
   cloudAsrApiKey: string;
   cloudAsrModel: string;
-  cloudAsrLanguage: string;
   llmOverride: CascadedLlmOverride | null;
   ttsSource: CascadedTtsSource;
   ttsVoiceId: string;
@@ -35,10 +34,8 @@ export interface CascadedVoiceConfigurationSnapshot {
   localAsrModel: CascadedLocalAsrModelId;
   cloudAsrBaseUrl: string;
   hasCloudAsrApiKey: boolean;
-  cloudAsrUsesOpenAiKey: boolean;
   cloudAsrKeyHint?: string;
   cloudAsrModel: string;
-  cloudAsrLanguage: string;
   llmOverride: CascadedLlmOverride | null;
   ttsSource: CascadedTtsSource;
   ttsVoiceId: string;
@@ -60,8 +57,8 @@ export interface VoiceConfigurationSnapshot {
   cascaded?: CascadedVoiceConfigurationSnapshot;
 }
 
-const VALID_ASR_MODES = new Set<CascadedAsrMode>(["local", "cloud"]);
 const VALID_LOCAL_ASR_MODELS = new Set<CascadedLocalAsrModelId>(["sensevoice", "whisper-small", "whisper-turbo"]);
+const VALID_ASR_MODES = new Set<CascadedAsrMode>(["local", "cloud"]);
 const VALID_TTS_SOURCES = new Set<CascadedTtsSource>(["auto", "local", "mimo", "minimax", "openai", "custom", "system"]);
 const VALID_PAUSE_PRESETS = new Set<CascadedPausePreset>(["fast", "balanced", "patient"]);
 const MIMO_MODEL_PROVIDERS = [
@@ -78,7 +75,6 @@ function defaultCascadedConfig(): CascadedVoiceConfig {
     cloudAsrBaseUrl: "",
     cloudAsrApiKey: "",
     cloudAsrModel: "",
-    cloudAsrLanguage: "",
     llmOverride: null,
     ttsSource: "auto",
     ttsVoiceId: "",
@@ -88,23 +84,6 @@ function defaultCascadedConfig(): CascadedVoiceConfig {
     pausePreset: "balanced",
     streamingSubtitleEnabled: false,
   };
-}
-
-export function isDefaultOpenAiAsrBaseUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return true;
-  try {
-    const parsed = new URL(trimmed);
-    return (
-      parsed.protocol === "https:" &&
-      parsed.hostname.toLowerCase() === "api.openai.com" &&
-      !parsed.port &&
-      !parsed.username &&
-      !parsed.password
-    );
-  } catch {
-    return false;
-  }
 }
 
 const trimString = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
@@ -171,7 +150,6 @@ function normalizePersistedCascadedConfig(raw: unknown): CascadedVoiceConfig {
     cloudAsrBaseUrl: trimString(r.cloudAsrBaseUrl),
     cloudAsrApiKey: trimString(r.cloudAsrApiKey),
     cloudAsrModel: trimString(r.cloudAsrModel),
-    cloudAsrLanguage: trimString(r.cloudAsrLanguage).toLowerCase(),
     llmOverride,
     ttsSource: VALID_TTS_SOURCES.has(r.ttsSource as CascadedTtsSource) ? (r.ttsSource as CascadedTtsSource) : defaults.ttsSource,
     ttsVoiceId: trimString(r.ttsVoiceId),
@@ -290,30 +268,16 @@ export class VoiceCredentialStore {
       : Boolean(this.resolveApiKey(providerId));
   }
 
-  resolveCloudAsrApiKey(cfg: CascadedVoiceConfig = this.cascadedState): string {
-    const explicit = cfg.cloudAsrApiKey.trim();
-    if (explicit) return explicit;
-    if (isDefaultOpenAiAsrBaseUrl(cfg.cloudAsrBaseUrl)) {
-      return this.resolveApiKey("openai").trim();
-    }
-    return "";
-  }
-
   cascadedSnapshot(): CascadedVoiceConfigurationSnapshot {
-    const explicitKey = this.cascadedState.cloudAsrApiKey.trim();
-    const effectiveKey = this.resolveCloudAsrApiKey(this.cascadedState);
-    const cloudAsrUsesOpenAiKey = !explicitKey && Boolean(effectiveKey);
-    const cloudHint = keyHintFor(effectiveKey);
+    const cloudHint = keyHintFor(this.cascadedState.cloudAsrApiKey);
     const ttsCustomHint = keyHintFor(this.cascadedState.ttsCustomApiKey);
     return {
       asrMode: this.cascadedState.asrMode,
       localAsrModel: this.cascadedState.localAsrModel,
       cloudAsrBaseUrl: this.cascadedState.cloudAsrBaseUrl,
-      hasCloudAsrApiKey: Boolean(effectiveKey),
-      cloudAsrUsesOpenAiKey,
+      hasCloudAsrApiKey: Boolean(this.cascadedState.cloudAsrApiKey),
       ...(cloudHint ? { cloudAsrKeyHint: cloudHint } : {}),
       cloudAsrModel: this.cascadedState.cloudAsrModel,
-      cloudAsrLanguage: this.cascadedState.cloudAsrLanguage,
       llmOverride: this.cascadedState.llmOverride ? { ...this.cascadedState.llmOverride } : null,
       ttsSource: this.cascadedState.ttsSource,
       ttsVoiceId: this.cascadedState.ttsVoiceId,
@@ -410,13 +374,6 @@ export class VoiceCredentialStore {
     if (patch.cloudAsrBaseUrl !== undefined) next.cloudAsrBaseUrl = validateOptionalUrl(patch.cloudAsrBaseUrl, "cloudAsrBaseUrl");
     if (patch.cloudAsrApiKey !== undefined) next.cloudAsrApiKey = validateOptionalSecret(patch.cloudAsrApiKey, "cloudAsrApiKey");
     if (patch.cloudAsrModel !== undefined) next.cloudAsrModel = validateOptionalLine(patch.cloudAsrModel, "cloudAsrModel");
-    if (patch.cloudAsrLanguage !== undefined) {
-      const lang = validateOptionalLine(patch.cloudAsrLanguage, "cloudAsrLanguage", 16).toLowerCase();
-      if (lang && !/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/.test(lang)) {
-        throw new Error(`Invalid cloudAsrLanguage: ${lang}`);
-      }
-      next.cloudAsrLanguage = lang;
-    }
     if (patch.llmOverride !== undefined) {
       if (patch.llmOverride === null) {
         next.llmOverride = null;
@@ -476,14 +433,14 @@ export class VoiceCredentialStore {
     const asrReady =
       this.cascadedState.asrMode === "local"
         ? isLocalAsrReady
-        : Boolean(this.resolveCloudAsrApiKey(this.cascadedState));
+        : Boolean(this.cascadedState.cloudAsrApiKey);
     if (!asrReady) return false;
     switch (this.cascadedState.ttsSource) {
+      case "local":
+        return isLocalTtsReady;
       case "auto":
       case "system":
         return true;
-      case "local":
-        return isLocalTtsReady;
       case "minimax":
         return ["minimax-cn", "minimax"].some((id) => Boolean(this.resolveModelVaultKey(id)));
       case "mimo":

@@ -257,7 +257,6 @@ export interface VoiceRuntimeOptions {
   schedule?: () => import("./tools/schedule.js").VoiceSchedule | undefined;
   openUrl?: (url: string) => Promise<OpenUrlResult>;
   yahooStream?: () => YahooStreamController | undefined;
-  localTts?: () => import("./cascaded/tts.js").CascadedLocalTtsPort | undefined;
   isQuietHoursNow?: () => boolean;
   /** Live situational brief (time, personal memory, tasks, schedules, home overview). */
   ambientContext?: () => string;
@@ -276,12 +275,13 @@ export interface VoiceRuntimeOptions {
   ) => void;
   /** Optional override for conversation idle sleep timeout in ms (defaults to 12000ms). */
   idleSleepMs?: number;
-  resolveIdleSleepMs?: () => number;
+  resolveIdleSleepMs?: () => number | undefined;
   vault: Vault;
   /** Shared logical conversation used by the backend task runtime. */
   conversationId?: () => string;
   defaultLanguage?: () => "zh-CN" | "en-US";
   audio: VoiceAudioPort;
+  localTts?: import("./cascaded/tts.js").CascadedLocalTtsPort;
   canAutoStandby?: () => boolean;
   /** Prerecorded 16 kHz mono PCM input for a real MOSS preview turn; never microphone capture. */
   previewInput?: () => Promise<Uint8Array>;
