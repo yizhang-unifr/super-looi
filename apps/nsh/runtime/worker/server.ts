@@ -34,6 +34,7 @@ import {
   createWorkerLanRoomHost,
   createWorkerLocalTtsHost,
   createWorkerMediaWebPlayerHost,
+  phoneDriver,
   createWorkerScheduleHost,
   createWorkerVault,
   createWorkerVoiceAudio,
@@ -132,6 +133,7 @@ export class WorkerRuntimeServer {
     const platformOs = typeof __looi_platform_os === "string" ? __looi_platform_os : "macos";
 
     this.runtime = new MobileRuntime(this.vault, () => {}, {
+      phoneDriver,
       platform: platformOs,
       connect: connectWorkerWebSocket,
       developmentPackages: createWorkerDevelopmentPackages(),

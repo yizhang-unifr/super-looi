@@ -24,6 +24,7 @@ mod local_tts;
 mod login_browser;
 mod media_web_player;
 mod oauth_browser;
+mod phone;
 mod runtime_host;
 mod schedule_native;
 mod url_opener;
