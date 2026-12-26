@@ -431,18 +431,12 @@ fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() 
         },
     )?;
 
-    // Audition on headless non-iOS host must surface exact structured error.
-    app.press("local-tts-preview-btn")?;
-    app.wait_until(
-        "unsupported host error shown",
-        Duration::from_secs(5),
-        |screen| {
-            screen
-                .texts()
-                .iter()
-                .any(|text| text.contains("ERR_LOCAL_TTS_UNSUPPORTED_HOST"))
-        },
-    )?;
+    // Preview button stays disabled on headless host when no local TTS pack is ready.
+    app.wait_for("试听本地语音")?;
+    assert!(
+        app.press("local-tts-preview-btn").is_err(),
+        "preview button should remain disabled until a local TTS pack is ready"
+    );
 
     // Scroll further to verify all 3 model pack rows in landscape.
     app.scroll("voice-configuration", Points(720.0))?;
