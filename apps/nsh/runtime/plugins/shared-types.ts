@@ -66,7 +66,7 @@ export interface PluginServiceDependency {
   readonly optional?: boolean;
 }
 
-export const HOST_PLUGIN_API_VERSION = 11;
+export const HOST_PLUGIN_API_VERSION = 12;
 
 export interface RemoteManagementOrigin {
   readonly kind: "remote_management";
@@ -811,12 +811,22 @@ export interface NativeLanRoomPort {
   dispose?(): void;
 }
 
+export interface PluginWebSocketOptions {
+  readonly headers?: Record<string, string>;
+  /** SHA-256 of the leaf certificate DER. Requires wss and takes precedence over TOFU. */
+  readonly tlsPinnedSha256?: string;
+  /** Explicit first connection to a self-signed peer. Save tlsPeerSha256 for subsequent connections. */
+  readonly tlsTofu?: boolean;
+}
+
 export interface PluginWebSocketConnection {
   write(data: string | Uint8Array): Promise<void>;
   read(): Promise<string | Uint8Array | null>;
   close(code?: number | null, reason?: string | null): Promise<void>;
   readonly closeCode?: number | null;
   readonly closeReason?: string | null;
+  readonly tlsPeerSha256?: string | null;
+  readonly droppedDataFrames?: number;
   dispose?(): void;
 }
 

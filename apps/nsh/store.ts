@@ -10,6 +10,7 @@ export type { XiaomiVideoLoginStep, XiaomiVideoLoginState, XiaomiVideoAuthState 
 import { nativeErrorReason, uiMessage } from "./runtime/messages";
 import { HomePowerState } from "./runtime/home-power-state";
 import { bindLocale, resolveLocale, t, translateMessage, type LanguagePreference } from "./i18n";
+import { createWorkspaceFiles } from "./store-workspace";
 import { INITIAL_LLM_SNAPSHOT, localizeLlmSnapshot } from "./store-models";
 import {
   createToastController,
@@ -26,7 +27,6 @@ import { clearDynamicFaceRecipe, registerDynamicFaceRecipe } from "./ui/face-rec
 import { decisionProviders } from "./runtime/decision-catalog";
 import { redactSecret } from "./runtime/openai-setup";
 import type { PluginViewContext } from "./ui/plugins/ui-contracts";
-import type { MediaPlaybackPresence, MediaPlayerControlAction } from "./runtime/plugins/contracts";
 import { createIntelligentUiController } from "./ui/stage/intelligent-ui/controller";
 import {
   Clipboard,
@@ -47,7 +47,6 @@ import {
 import {
   LooiRuntimeHost,
   MiotLoginBrowser,
-  WorkspaceFileHost,
 } from "super-looi/native";
 import {
   appendTaskShellOutput,
@@ -59,7 +58,6 @@ import {
   type NativeShellOutput,
   type VoiceRuntime,
   type VoiceTaskCoordinator,
-  type LocalTtsRuntime,
   LOCAL_TTS_PACKS,
   type LocalTtsOpResult,
   type LocalTtsPackId,
@@ -123,7 +121,6 @@ import {
   type NativePermissionStatusResult,
   type NativeScheduleExactAlarmStatus,
   type NativeScheduleHost,
-  type OpenUrlResult,
   type CreateWorkItemInput,
   type UpdateWorkItemInput,
   type WorkItem,
@@ -135,27 +132,6 @@ import { buildWorkItemAdvancePrompt } from "./ui/work-item-view-model";
 type TraceContext = { traceId: string; parentSpanId?: string; traceName: string; sessionId?: string };
 
 export type TasksSubView = "checklist" | "sessions" | "files";
-export interface WorkspaceFileListItem {
-  readonly virtualPath: string;
-  readonly name: string;
-  readonly root: string;
-  readonly sizeBytes: number;
-  readonly modifiedAtMs: number;
-  readonly isText: boolean;
-}
-export interface WorkspaceFilePreviewItem {
-  readonly virtualPath: string;
-  readonly name: string;
-  readonly content: string;
-  readonly sizeBytes: number;
-  readonly truncated: boolean;
-  readonly isBinary: boolean;
-}
-export interface WorkspaceFileSyncInfo {
-  readonly supported: boolean;
-  readonly syncedCount: number;
-  readonly destinationLabel: string;
-}
 
 export type TraceExportUiFeedback = {
   readonly kind: "success" | "warning" | "error";
@@ -223,9 +199,8 @@ const WAKE_GUIDE_DISMISSED_KEY = "wake-guide-dismissed";
 const LANGUAGE_PREFERENCE_KEY = "language-preference";
 const APPEARANCE_PREFERENCE_KEY = "appearance-preference";
 const TASK_APPROVAL_MODE_KEY = "task-approval-mode";
-const LOCAL_TTS_PREFS_STORAGE_KEY = "local-tts-preferences-v1";
-
 const INITIAL_LOCAL_TTS_SNAPSHOT: LocalTtsSnapshot = {
+  ready: false,
   supported: false,
   storageDir: "",
   phase: "idle",
@@ -273,9 +248,7 @@ const DEFAULT_CASCADED_CONFIG_SNAPSHOT: CascadedVoiceConfigurationSnapshot = {
   localAsrModel: "sensevoice",
   cloudAsrBaseUrl: "",
   hasCloudAsrApiKey: false,
-  cloudAsrUsesOpenAiKey: false,
   cloudAsrModel: "",
-  cloudAsrLanguage: "",
   llmOverride: null,
   ttsSource: "auto",
   ttsVoiceId: "",
@@ -424,6 +397,11 @@ export function createAppStore() {
     });
     if (returnStack.length > 8) returnStack.shift();
   };
+  const mediaPlayback = signal<import("./runtime/plugins/contracts").MediaPlaybackPresence | null>(null);
+  const mediaPlaying = computed(() => {
+    const status = mediaPlayback()?.status;
+    return status === "playing" || status === "buffering";
+  });
   const voiceState = signal<VoiceState>({
     phase: "idle",
     muted: false,
@@ -434,8 +412,6 @@ export function createAppStore() {
     error: "",
   });
   const voiceAudioLevel = signal(0);
-  const mediaPlayback = signal<MediaPlaybackPresence | null>(null);
-  let unsubscribeMediaPresence: (() => void) | undefined;
   const voiceConfigured = signal(false);
   const voiceConfiguredProviders = signal<Record<string, boolean>>({});
   const voiceKeyHint = signal("");
@@ -504,7 +480,6 @@ export function createAppStore() {
   let localTtsNextCallId = 0;
   const localTtsActiveCallIds = new Set<number>();
   let localTts: any;
-  let localTtsPendingPatch: Partial<LocalTtsPreferences> | null = null;
   const isLocalTtsActive = () =>
     localTtsBusy() ||
     localTtsState().phase === "loading" ||
@@ -947,18 +922,14 @@ export function createAppStore() {
       },
     );
   });
-  const isMediaPlaying = () => {
-    const media = mediaPlayback();
-    return Boolean(media && (media.status === "playing" || media.status === "buffering"));
-  };
   const canAutoStandby = () =>
+    !mediaPlaying() &&
     ready() &&
     lifecycle() === "active" &&
     (activeSpace() === "face" || activeSpace() === "voice") &&
     !homeLoggingIn() &&
     !oauthFlow().running &&
-    !isLocalTtsActive() &&
-    !isMediaPlaying();
+    !isLocalTtsActive();
   let homeLogin: MiotLoginFlow | undefined;
   const bodyConfiguration = signal<BodyConfiguration>({
     mode: "real_ble",
@@ -994,22 +965,6 @@ export function createAppStore() {
   let bodyDriveOperation = 0;
   let bodyConnectionOperation = 0;
   const tasksSubView = signal<TasksSubView>("checklist");
-  const workspaceFiles = signal<WorkspaceFileListItem[]>([]);
-  const selectedWorkspaceFile = signal<WorkspaceFilePreviewItem | null>(null);
-  const workspaceFilesLoading = signal(false);
-  const workspaceFileSharing = signal(false);
-  const workspaceFilesSyncInfo = signal<WorkspaceFileSyncInfo | null>(null);
-  let workspaceFileHost: WorkspaceFileHost | undefined;
-  const ensureWorkspaceFileHost = (): WorkspaceFileHost | undefined => {
-    if (workspaceFileHost) return workspaceFileHost;
-    try {
-      workspaceFileHost = new WorkspaceFileHost();
-      return workspaceFileHost;
-    } catch (error) {
-      notify(nativeErrorReason(error));
-      return undefined;
-    }
-  };
   const workItems = signal<WorkItemSummary[]>([]);
   const selectedWorkItemId = signal<string | undefined>(undefined);
   const selectedWorkItem = signal<WorkItem | undefined>(undefined);
@@ -1176,13 +1131,11 @@ export function createAppStore() {
   const driver = new RobotFaceController({
     onStateChange: () => syncFaceVisualState(),
   });
-  const pluginFgFaceLease = driver.acquireLayerLease(FACE_PRIORITY.PLUGIN_FOREGROUND);
-  const pluginBgFaceLease = driver.acquireLayerLease(FACE_PRIORITY.PLUGIN_BACKGROUND);
-  const applyPluginFaceLease = (lease: any) => {
-    pluginFgFaceLease.setExpression(lease?.foreground?.expression ?? null);
-    pluginFgFaceLease.setGaze(lease?.foreground?.gaze ?? null);
-    pluginBgFaceLease.setExpression(lease?.background?.expression ?? null);
-    pluginBgFaceLease.setGaze(lease?.background?.gaze ?? null);
+  const pluginForeground = driver.acquireLayerLease(FACE_PRIORITY.PLUGIN_FOREGROUND);
+  const pluginBackground = driver.acquireLayerLease(FACE_PRIORITY.PLUGIN_BACKGROUND);
+  const pluginRecipes = new Map<string, () => void>();
+  const registerPluginRecipe = ({ id, recipe, behavior }: import("./runtime/rpc/protocol").PluginFaceRecipe) => {
+    pluginRecipes.set(id, driver.registerDynamicExpression(id, recipe, behavior));
   };
   driver.attachRecipeSyncBridge((id, recipe) => {
     if (recipe) {
@@ -1576,7 +1529,7 @@ export function createAppStore() {
     void runtime?.schedule.setForegroundActive(active).catch(() => {});
     const baseConversational = !active
       ? null
-      : voiceState().phase === "speaking" || localTtsState().phase === "speaking"
+      : voiceState().phase === "speaking"
         ? "speaking"
         : voiceState().phase === "listening"
           ? "listening"
@@ -1604,7 +1557,7 @@ export function createAppStore() {
       homeLogin?.cancel();
       stopLocalTtsInternal();
       void stopBodyNow();
-      if (voice && voice.snapshot().phase !== "idle") voice.stop();
+      if (voiceState().phase !== "idle") voice?.stop();
       else voice?.stopIdleCue();
       // Layer 1 (realtime voice I/O, camera, motion, body servos, login browser) stops when backgrounded.
       // Layer 2 (VoiceTaskCoordinator) and Layer 3 (Task Agent runs) survive app backgrounding under native keep-alive.
@@ -1687,17 +1640,14 @@ export function createAppStore() {
     if (space === "face" && state.purpose === "preview") {
       standbyArmed = false;
       voice.endSession();
-    } else if (isMediaPlaying()) {
-      // Keep AVAudioSession out of VoiceChat standby while background music plays
-      // so stereo volume stays consistent across Face and Settings, and waking via
-      // the Wake button naturally attenuates music via iOS VPIO without pausing it.
-      if (state.phase === "standby" || state.phase === "permission" || (state.phase === "idle" && standbyArmed)) {
-        standbyArmed = false;
-        voice.stopStandby();
+    } else if (mediaPlaying()) {
+      clearWakeErrorRecovery(true);
+      standbyArmed = false;
+    } else if (state.wakeEnabled && state.phase === "idle") {
+      if (!isLocalTtsActive()) {
+        standbyArmed = true;
+        void voice.enterStandby();
       }
-    } else if (!isLocalTtsActive() && state.wakeEnabled && state.phase === "idle") {
-      standbyArmed = true;
-      void voice.enterStandby();
       voice.prewarm();
     } else if (
       state.wakeEnabled &&
@@ -1771,19 +1721,13 @@ export function createAppStore() {
     bootState.set("starting");
     bootError.set("");
     try {
-      const [
-        savedLanguage,
-        savedAppearance,
-        savedWakeGuide,
-        savedTaskApprovalMode,
-        savedLocalTtsPrefs,
-      ] = await Promise.all([
-        Storage.getItem(LANGUAGE_PREFERENCE_KEY),
-        Storage.getItem(APPEARANCE_PREFERENCE_KEY),
-        Storage.getItem(WAKE_GUIDE_DISMISSED_KEY),
-        Storage.getItem(TASK_APPROVAL_MODE_KEY),
-        Storage.getItem(LOCAL_TTS_PREFS_STORAGE_KEY),
-      ]);
+      const [savedLanguage, savedAppearance, savedWakeGuide, savedTaskApprovalMode] =
+        await Promise.all([
+          Storage.getItem(LANGUAGE_PREFERENCE_KEY),
+          Storage.getItem(APPEARANCE_PREFERENCE_KEY),
+          Storage.getItem(WAKE_GUIDE_DISMISSED_KEY),
+          Storage.getItem(TASK_APPROVAL_MODE_KEY),
+        ]);
       if (!alive) return;
       if (
         !languagePreferenceTouched &&
@@ -1838,8 +1782,7 @@ export function createAppStore() {
         host,
         {
           openUrl: async (url) => {
-            const res = await openUrl(url);
-            return Boolean(res?.opened);
+            await openUrl(url);
           },
           onDelta: (ev) => {
             if (!alive) return;
@@ -1966,18 +1909,27 @@ export function createAppStore() {
         onDecisionChanged: (snap) => {
           if (alive && snap) decisionSettings.set(snap);
         },
+        onMediaPresence: (presence) => mediaPlayback.set(presence),
+        onFaceRecipesReset: (recipes) => {
+          if (!alive) return;
+          for (const unregister of pluginRecipes.values()) unregister();
+          pluginRecipes.clear();
+          recipes.forEach(registerPluginRecipe);
+        },
         onFaceRecipeRegister: (_pluginId, payload) => {
-          if (alive && payload?.id && payload?.recipe) {
-            registerDynamicFaceRecipe(payload.id, payload.recipe);
-          }
+          if (alive) registerPluginRecipe(payload);
         },
         onFaceRecipeClear: (_pluginId, expressionId) => {
-          if (alive && expressionId) {
-            clearDynamicFaceRecipe(expressionId as `plugin:${string}:${string}`);
-          }
+          if (!alive || !expressionId) return;
+          pluginRecipes.get(expressionId)?.();
+          pluginRecipes.delete(expressionId);
         },
-        onFacePluginLease: (lease) => {
-          if (alive) applyPluginFaceLease(lease);
+        onFacePluginLease: ({ foreground, background }) => {
+          if (!alive) return;
+          pluginForeground.setExpression(foreground.expression);
+          pluginForeground.setGaze(foreground.gaze);
+          pluginBackground.setExpression(background.expression);
+          pluginBackground.setGaze(background.gaze);
         },
         onProactiveVisual: (title, body) => {
           if (!alive || lifecycle() !== "active") return;
@@ -1987,9 +1939,6 @@ export function createAppStore() {
               ? t("scheduleRunNotifyToast", { title, summary: body })
               : body || title,
           );
-        },
-        onMediaPresence: (presence) => {
-          if (alive) mediaPlayback.set(presence);
         },
         onLocalTtsChanged: (snap) => {
           if (alive && snap) localTtsState.set(snap);
@@ -2004,6 +1953,22 @@ export function createAppStore() {
             homeSubView.set(targetView === "video_login" ? "services" : targetView);
             cameraRetry.update((value) => value + 1);
           }
+        },
+        onNotify: (text) => {
+          if (!alive) return;
+          // Replacing an Undo toast would commit its deferred deletion.
+          const toast = toastCtrl.activeToast();
+          if (toast?.action) {
+            const label = ` · ${t("taskHistory")}: ${t("traceFailed")}`;
+            toastCtrl.activeToast.set({
+              ...toast,
+              text: toast.text.endsWith(label) ? toast.text : toast.text + label,
+              detail: text,
+              tone: "error",
+            });
+            return;
+          }
+          notify(text, { tone: "error" });
         },
         onTaskInteraction: (ev) => {
           if (!alive) return;
@@ -2029,31 +1994,8 @@ export function createAppStore() {
       runtime = opened;
       voice = bridge.voice as VoiceRuntime;
       localTts = bridge.localTts;
-      mediaPlayback.set(opened.plugins.mediaPlaybackPresence());
-      if (initial.pluginFaceLease) {
-        applyPluginFaceLease(initial.pluginFaceLease);
-      }
       if (bridge.localTts?.snapshot()) {
         localTtsState.set(bridge.localTts.snapshot());
-      }
-      let initialLocalTtsPatch: Partial<LocalTtsPreferences> | null = null;
-      if (savedLocalTtsPrefs) {
-        try {
-          const parsed = JSON.parse(savedLocalTtsPrefs) as Partial<LocalTtsPreferences>;
-          if (parsed && typeof parsed === "object") initialLocalTtsPatch = parsed;
-        } catch {}
-      }
-      const pendingLocalTtsPatch = localTtsPendingPatch as Partial<LocalTtsPreferences> | null;
-      if (pendingLocalTtsPatch) {
-        initialLocalTtsPatch = { ...(initialLocalTtsPatch ?? {}), ...pendingLocalTtsPatch };
-        localTtsPendingPatch = null;
-      }
-      if (initialLocalTtsPatch) {
-        void Promise.resolve(bridge.localTts?.configure(initialLocalTtsPatch))
-          .then((snap) => {
-            if (alive && snap) localTtsState.set(snap);
-          })
-          .catch(() => {});
       }
       void syncInstalledPluginUis(initial.installedPluginUis);
       refreshSystemPermissions(false);
@@ -2350,7 +2292,6 @@ export function createAppStore() {
     unsubscribeScheduleInteractions?.();
     stopDevelopmentPoll();
     unsubscribePlugins?.();
-    unsubscribeMediaPresence?.();
     unsubscribeAppUpdate?.();
     if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
     unsubscribeCascadedModels?.();
@@ -2366,10 +2307,10 @@ export function createAppStore() {
     if (shellFlushTimer) clearTimeout(shellFlushTimer);
     if (taskActivityCoalesceTimer) clearTimeout(taskActivityCoalesceTimer);
     homeLogin?.cancel();
-    driver.attachRecipeSyncBridge(undefined);
-    pluginFgFaceLease.release();
-    pluginBgFaceLease.release();
+    pluginForeground.release();
+    pluginBackground.release();
     driver.dispose();
+    driver.attachRecipeSyncBridge(undefined);
     // Detach UI subscriptions only: process-global Runtime VM #2 keeps running background tasks.
     runtimeClient?.detach();
   });
@@ -2385,10 +2326,6 @@ export function createAppStore() {
     },
     activeStage: () => activeStage(),
     resumableStage: () => resumableStage(),
-    mediaPlayback: () => mediaPlayback(),
-    dispatchMediaControl(control: MediaPlayerControlAction) {
-      runtime?.plugins.dispatchMediaControl(control);
-    },
     registerStageBackInterceptor(fn: (() => boolean) | null) {
       stageBackInterceptor = fn;
     },
@@ -2494,6 +2431,9 @@ export function createAppStore() {
     refreshPlugin: (id: string) => pluginAction(id, host => host.plugins.refresh(id)),
     configurePlugin: (id: string, values: Record<string, string>) => pluginAction(id, host => host.plugins.configure(id, plugins().find(item => item.id === id)?.enabled ?? true, values, action())),
     changePluginPackage: (id: string, operation: "install" | "update" | "uninstall") => pluginAction(id, host => host.plugins.changePackage(id, operation, action())),
+    mediaPlayback: () => mediaPlayback(),
+    dispatchMediaControl: (control: import("./runtime/plugins/contracts").MediaPlayerControlAction) =>
+      pluginAction("youtube-music", host => host.plugins.dispatchMediaControl(control), { allowConcurrent: true }),
     appUpdate: () => appUpdate(),
     pluginsCheckingUpdates: () => pluginsCheckingUpdates(),
     pluginsUpdatingAll: () => pluginsUpdatingAll(),
@@ -2905,7 +2845,7 @@ export function createAppStore() {
       return await remoteBridge.permissions.openSettings("app");
     },
     async openSystemSettingsFor(
-      kind: HostSystemPermissionKind | "bluetooth" | "microphone" | "app",
+      kind: HostSystemPermissionKind | "bluetooth" | "microphone" | "app" | "phone",
     ) {
       if (!remoteBridge) return false;
       return await remoteBridge.permissions.openSettings(kind);
@@ -3528,6 +3468,7 @@ export function createAppStore() {
       const prevConfig = cascadedConfig();
       cascadedConfig.update((prev) => ({
         ...prev,
+        ...(patch.localAsrModel !== undefined ? { localAsrModel: patch.localAsrModel } : {}),
         ...(patch.asrMode !== undefined ? { asrMode: patch.asrMode } : {}),
         ...(patch.llmOverride !== undefined ? { llmOverride: patch.llmOverride } : {}),
         ...(patch.ttsSource !== undefined ? { ttsSource: patch.ttsSource } : {}),
@@ -3640,28 +3581,8 @@ export function createAppStore() {
       localTts?.refresh();
     },
     configureLocalTts(patch: Partial<LocalTtsPreferences>) {
-      const nextPrefs = { ...localTtsState().preferences, ...patch };
-      localTtsState.update((prev) => ({
-        ...prev,
-        preferences: nextPrefs,
-      }));
-      void Storage.setItem(LOCAL_TTS_PREFS_STORAGE_KEY, JSON.stringify(nextPrefs)).catch(() => {});
-      if (!localTts) {
-        localTtsPendingPatch = { ...(localTtsPendingPatch ?? {}), ...patch };
-        return;
-      }
-      void Promise.resolve(localTts.configure(patch))
-        .then((snap) => {
-          if (!alive || !snap) return;
-          localTtsState.set(snap);
-          if (snap.preferences) {
-            void Storage.setItem(
-              LOCAL_TTS_PREFS_STORAGE_KEY,
-              JSON.stringify(snap.preferences),
-            ).catch(() => {});
-          }
-        })
-        .catch(() => {});
+      if (!localTts) return;
+      void localTts.configure(patch).catch(fail);
     },
     async installLocalTtsPack(
       packId: LocalTtsPackId,
@@ -4911,12 +4832,6 @@ export function createAppStore() {
         notify(feedback.title);
         return feedback;
       }
-      try {
-        const synced = ensureWorkspaceFileHost()?.syncToFilesApp();
-        if (synced) workspaceFilesSyncInfo.set(synced);
-      } catch (error) {
-        notify(nativeErrorReason(error));
-      }
       const feedback: TraceExportUiFeedback = {
         kind: "success",
         title: t("traceExportedFileTitle"),
@@ -4929,95 +4844,12 @@ export function createAppStore() {
       notify(feedback.title);
       return feedback;
     },
-    workspaceFiles: () => workspaceFiles(),
-    selectedWorkspaceFile: () => selectedWorkspaceFile(),
-    workspaceFilesLoading: () => workspaceFilesLoading(),
-    workspaceFileSharing: () => workspaceFileSharing(),
-    workspaceFilesSyncInfo: () => workspaceFilesSyncInfo(),
-    refreshWorkspaceFiles(syncFilesApp = true) {
-      const host = ensureWorkspaceFileHost();
-      if (!host) return;
-      workspaceFilesLoading.set(true);
-      try {
-        if (syncFilesApp) {
-          try {
-            workspaceFilesSyncInfo.set(host.syncToFilesApp());
-          } catch (error) {
-            notify(nativeErrorReason(error));
-          }
-        }
-        const entries = host.list();
-        workspaceFiles.set(entries);
-        const currentPath = selectedWorkspaceFile()?.virtualPath;
-        const nextPath =
-          currentPath && entries.some((entry) => entry.virtualPath === currentPath)
-            ? currentPath
-            : entries[0]?.virtualPath;
-        if (nextPath) {
-          try {
-            selectedWorkspaceFile.set(host.readPreview(nextPath));
-          } catch (error) {
-            selectedWorkspaceFile.set(null);
-            notify(nativeErrorReason(error));
-          }
-        } else {
-          selectedWorkspaceFile.set(null);
-        }
-      } catch (error) {
-        notify(nativeErrorReason(error));
-      } finally {
-        workspaceFilesLoading.set(false);
-      }
-    },
-    selectWorkspaceFile(virtualPath: string) {
-      const host = ensureWorkspaceFileHost();
-      if (!host) return;
-      try {
-        selectedWorkspaceFile.set(host.readPreview(virtualPath));
-      } catch (error) {
-        notify(nativeErrorReason(error));
-      }
-    },
-    async shareWorkspaceFile(virtualPath: string) {
-      const host = ensureWorkspaceFileHost();
-      if (!host || workspaceFileSharing()) return;
-      workspaceFileSharing.set(true);
-      try {
-        const result = await host.shareFile(virtualPath);
-        if (result.shared) {
-          notify(t("workspaceFileSharedToast"));
-        } else if (result.failure) {
-          notify(
-            t("workspaceFileShareFailedToast", {
-              reason: `[${result.failure.stage} ${result.failure.code}] ${result.failure.reason}`,
-            }),
-          );
-        }
-      } catch (error) {
-        notify(t("workspaceFileShareFailedToast", { reason: nativeErrorReason(error) }));
-      } finally {
-        workspaceFileSharing.set(false);
-      }
-    },
-    async copyWorkspaceFileContent() {
-      const preview = selectedWorkspaceFile();
-      if (!preview || preview.isBinary || !preview.content) return;
-      try {
-        const status = await Clipboard.writeText(preview.content);
-        if (status !== "failed") {
-          notify(t("workspaceFileCopiedToast"));
-        }
-      } catch (error) {
-        notify(nativeErrorReason(error));
-      }
-    },
+    workspaceFiles: createWorkspaceFiles(),
     tasksSubView: () => tasksSubView(),
     setTasksSubView(view: TasksSubView) {
       tasksSubView.set(view);
       if (view === "sessions" && ready()) {
         api.refreshTasks(tasks().offset);
-      } else if (view === "files") {
-        api.refreshWorkspaceFiles(true);
       }
     },
     workItems: () => workItems(),
@@ -5889,12 +5721,8 @@ export function createAppStore() {
                 ...(result.taskId ? { taskId: result.taskId } : {}),
               })
               .catch(() => {});
-          } else if (
-            !agentOnly &&
-            result.answer.trim() &&
-            localTtsState().preferences.readRepliesAloud
-          ) {
-            void api.speakLocalTts(result.answer).catch(() => {});
+          } else if (result.answer.trim() && localTtsState().preferences.readRepliesAloud) {
+            void api.speakLocalTts(result.answer).catch(fail);
           }
         }
         if (result.taskId) {
@@ -5943,15 +5771,16 @@ export function createAppStore() {
         }
         if (alive) {
           textTaskRunning.set(false);
+          voiceTaskCoordinator?.notifyExternalIdle();
           if (activeSendTaskId) {
             activeTasks.update((items) => items.filter((item) => item.id !== activeSendTaskId));
+            clearInteractionsForTask(activeSendTaskId);
+          } else if (activeVoiceTaskCount() === 0) {
+            clearInteractionsBySource("foreground");
           }
-          if (status() === "@looi:runtimeAgentIsThinking") {
+          if (activeTasks().length === 0 && status() === "@looi:runtimeAgentIsThinking") {
             status.set("@looi:runtimeStandingBy");
           }
-          voiceTaskCoordinator?.notifyExternalIdle();
-          if (activeSendTaskId) clearInteractionsForTask(activeSendTaskId);
-          else if (activeVoiceTaskCount() === 0) clearInteractionsBySource("foreground");
           syncBodyStatus(runtime.body.status());
         }
       }

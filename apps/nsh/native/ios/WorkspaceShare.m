@@ -104,17 +104,11 @@ void looi_ios_share_file(const char *path_cstr, void *ctx, LooiShareCallback cb)
               cb(ctx, 1, "");
             }
           };
-      __weak UIActivityViewController *weakActivity = activity;
-      [presenter presentViewController:activity
-                              animated:YES
-                            completion:^{
-                              UIActivityViewController *strongActivity = weakActivity;
-                              if (!completedOnce &&
-                                  (!strongActivity || strongActivity.presentingViewController == nil)) {
-                                completedOnce = YES;
-                                cb(ctx, -3, "UIKit declined to present share sheet");
-                              }
-                            }];
+      [presenter presentViewController:activity animated:YES completion:nil];
+      if (!completedOnce && !activity.presentingViewController) {
+        completedOnce = YES;
+        cb(ctx, -3, "UIKit declined to present share sheet");
+      }
     }
   });
 }

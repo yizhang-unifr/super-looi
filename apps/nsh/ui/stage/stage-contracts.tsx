@@ -5,10 +5,6 @@ import type {
   VoiceState,
 } from "../../generated/looi-runtime.js";
 import type {
-  MediaPlaybackPresence,
-  MediaPlayerControlAction,
-} from "../../runtime/plugins/contracts";
-import type {
   PluginStagePresentation,
   ResumableStageView,
   StageDrawerDetent,
@@ -47,11 +43,11 @@ export interface MorphableStageProps {
   readonly toastItem?: ActiveToast | null;
   readonly onInspectToast?: () => void;
   readonly voiceState: VoiceState;
+  readonly mediaPlayback?: import("../../runtime/plugins/contracts").MediaPlaybackPresence | null;
+  readonly onMediaControl?: (action: import("../../runtime/plugins/contracts").MediaPlayerControlAction) => void;
   readonly voiceConfigured?: boolean;
   readonly voiceAudioLevel: number;
   readonly voiceProviderLabel: string;
-  readonly mediaPlayback?: MediaPlaybackPresence | null;
-  readonly onMediaControl?: (action: MediaPlayerControlAction) => void;
   readonly wakeGuideDismissed: boolean;
   readonly responseText: string;
   readonly messageTone?: "reply" | "error";

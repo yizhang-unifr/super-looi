@@ -2,65 +2,22 @@ import { t, translateMessage } from "../i18n";
 import { nativeErrorReason, uiMessage } from "../runtime/messages";
 import { Clipboard, effect, signal, Text, View } from "nsh";
 import { AlertDialog, Button, Input } from "nsh/base";
-import {
-  isDefaultOpenAiAsrBaseUrl,
-  type CascadedLocalAsrModelId,
-  type CascadedModelId,
-  type CascadedPausePreset,
-  type CascadedVoiceConfig,
+import type {
+  CascadedLocalAsrModelId,
+  CascadedModelId,
+  CascadedPausePreset,
+  CascadedVoiceConfig,
 } from "../generated/looi-runtime.js";
 import type { createAppStore } from "../store";
 import { CascadedModelCard } from "./CascadedModelCard";
 import { CascadedTtsSlot } from "./CascadedTtsSlot";
 import { ActionButton, SelectField, ToggleSwitch } from "./Controls";
 
-const LOCAL_ASR_MODEL_OPTIONS: ReadonlyArray<{
-  value: CascadedLocalAsrModelId;
-  title: string;
-}> = [
-  { value: "sensevoice", title: "SenseVoiceSmall INT8 (ZH/EN/JA/KO · 241 MB)" },
-  { value: "whisper-small", title: "Whisper Small INT8 (DE/ZH/EN · 375 MB)" },
-  { value: "whisper-turbo", title: "Whisper Large-v3-Turbo INT8 (DE/ZH/EN · 1.04 GB)" },
+const LOCAL_MODELS: Array<{ value: CascadedLocalAsrModelId; title: string }> = [
+  { value: "sensevoice", title: "SenseVoiceSmall INT8 · 241 MB" },
+  { value: "whisper-small", title: "Whisper Small INT8 · 375 MB" },
+  { value: "whisper-turbo", title: "Whisper Large-v3-Turbo INT8 · 1.04 GB" },
 ];
-
-const ALL_CASCADED_MODEL_IDS: readonly CascadedModelId[] = [
-  "sensevoice",
-  "whisper-small",
-  "whisper-turbo",
-  "zipformer",
-];
-
-const CLOUD_ASR_PRESETS = [
-  {
-    id: "openai-4o-mini",
-    label: "OpenAI 4o-mini",
-    baseUrl: "https://api.openai.com/v1",
-    model: "gpt-4o-mini-transcribe",
-  },
-  {
-    id: "openai-whisper",
-    label: "OpenAI Whisper",
-    baseUrl: "https://api.openai.com/v1",
-    model: "whisper-1",
-  },
-  {
-    id: "groq-whisper",
-    label: "Groq Turbo",
-    baseUrl: "https://api.groq.com/openai/v1",
-    model: "whisper-large-v3-turbo",
-  },
-] as const;
-
-const CLOUD_ASR_LANGUAGE_OPTIONS = [
-  { value: "", labelKey: "cascadedAsrCloudLanguageAuto" as const },
-  { value: "de", title: "Deutsch (de)" },
-  { value: "zh", title: "中文 (zh)" },
-  { value: "en", title: "English (en)" },
-  { value: "fr", title: "Français (fr)" },
-  { value: "ja", title: "日本語 (ja)" },
-  { value: "it", title: "Italiano (it)" },
-  { value: "ko", title: "한국어 (ko)" },
-] as const;
 
 const PAUSE_PRESETS: ReadonlyArray<{
   id: CascadedPausePreset;
@@ -71,7 +28,7 @@ const PAUSE_PRESETS: ReadonlyArray<{
   { id: "patient", labelKey: "cascadedPausePatient" },
 ];
 
-/** Landscape-friendly settings panel for Cascaded Voice mode (3 slots, pause presets, streaming toggle, and 2 model cards). */
+/** Landscape-friendly settings panel for Cascaded Voice mode (3 slots, pause presets, streaming toggle, and model cards). */
 export function CascadedVoiceSettings(props: {
   store: ReturnType<typeof createAppStore>;
 }) {
@@ -191,10 +148,7 @@ export function CascadedVoiceSettings(props: {
     if (savingCloudAsr()) return;
     asrError.set("");
     const key = cloudAsrKeyDraft().trim();
-    const url = cloudAsrUrlDraft().trim();
-    const canReuseOpenAiKey = isDefaultOpenAiAsrBaseUrl(url) && props.store.isVoiceProviderConfigured("openai");
-    const hasExplicitOrReusedKey = Boolean(key) || (cfg().hasCloudAsrApiKey && !cfg().cloudAsrUsesOpenAiKey) || canReuseOpenAiKey;
-    if (!hasExplicitOrReusedKey) {
+    if (!key && !cfg().hasCloudAsrApiKey) {
       asrError.set("@looi:cascadedAsrCloudMissingHint");
       return;
     }
@@ -202,7 +156,7 @@ export function CascadedVoiceSettings(props: {
     try {
       await props.store.updateCascadedConfig({
         asrMode: "cloud",
-        cloudAsrBaseUrl: url,
+        cloudAsrBaseUrl: cloudAsrUrlDraft().trim(),
         cloudAsrModel: cloudAsrModelDraft().trim(),
         ...(key ? { cloudAsrApiKey: key } : {}),
       });
@@ -250,7 +204,7 @@ export function CascadedVoiceSettings(props: {
 
   return (
     <View testID="cascaded-voice-settings" class="gap-3">
-      {/* Slot 1: Recognition (Local SenseVoice vs Cloud ASR) */}
+      {/* Slot 1: Recognition (Local ASR vs Cloud ASR) */}
       <View class="rounded-xl border border-border bg-background p-3 gap-2">
         <View class="flex-row items-center justify-between gap-2">
           <Text role="header" class="text-foreground text-xs font-bold">{t("cascadedAsrSection")}</Text>
@@ -284,25 +238,16 @@ export function CascadedVoiceSettings(props: {
         </View>
 
         <If when={cfg().asrMode === "local"}>
-          <View class="gap-1.5">
-            <SelectField
-              testID="cascaded-local-asr-model"
-              accessibilityLabel={t("cascadedAsrLocalModelLabel")}
-              compact={true}
-              disabled={!props.store.ready()}
-              items={LOCAL_ASR_MODEL_OPTIONS.map((opt) => ({
-                value: opt.value,
-                title: opt.title,
-              }))}
-              value={cfg().localAsrModel}
-              onChange={(value) => {
-                patchConfig({ localAsrModel: value as CascadedLocalAsrModelId });
-              }}
-            />
-            <Text class="text-muted-foreground text-xs">{t("cascadedAsrLocalGermanHint")}</Text>
-          </View>
+          <SelectField
+            testID="cascaded-local-asr-model"
+            accessibilityLabel={t("cascadedAsrLocalModelLabel")}
+            compact={true}
+            disabled={!props.store.ready()}
+            items={LOCAL_MODELS}
+            value={cfg().localAsrModel}
+            onChange={(value) => void patchConfig({ localAsrModel: value })}
+          />
         </If>
-
         <If when={cfg().asrMode === "local" && models()?.[cfg().localAsrModel]?.state !== "ready" && !cfg().hasCloudAsrApiKey}>
           <View class="flex-row items-center justify-between gap-2">
             <Text class="text-muted-foreground text-xs flex-1 min-w-0">{t("cascadedAsrNeedModelOrCloudPrompt")}</Text>
@@ -320,43 +265,8 @@ export function CascadedVoiceSettings(props: {
         <If when={cfg().asrMode === "cloud"}>
           <View class="gap-2 pt-1 border-t border-border">
             <Text class={cfg().hasCloudAsrApiKey ? "text-verified text-xs" : "text-warning text-xs"}>
-              {cfg().cloudAsrUsesOpenAiKey
-                ? t("cascadedAsrCloudOpenAiReusedHint")
-                : cfg().hasCloudAsrApiKey
-                  ? t("cascadedAsrCloudSavedHint")
-                  : t("cascadedAsrCloudMissingHint")}
+              {cfg().hasCloudAsrApiKey ? t("cascadedAsrCloudSavedHint") : t("cascadedAsrCloudMissingHint")}
             </Text>
-            <View class="flex-row items-center gap-1.5 flex-wrap">
-              <Text class="text-muted-foreground text-xs">{t("cascadedAsrCloudPresetHint")}</Text>
-              {CLOUD_ASR_PRESETS.map((preset) => (
-                <Button
-                  testID={`cascaded-cloud-asr-preset-${preset.id}`}
-                  hitSlop={4}
-                  onPress={() => {
-                    cloudAsrUrlDraft.set(preset.baseUrl);
-                    cloudAsrModelDraft.set(preset.model);
-                    asrError.set("");
-                  }}
-                  class="min-h-7 px-2 rounded-lg border border-border bg-card items-center justify-center active:bg-muted"
-                >
-                  <Text class="text-foreground text-xs">{preset.label}</Text>
-                </Button>
-              ))}
-            </View>
-            <SelectField
-              testID="cascaded-cloud-asr-language"
-              accessibilityLabel={t("cascadedAsrCloudLanguageLabel")}
-              compact={true}
-              disabled={!props.store.ready()}
-              items={CLOUD_ASR_LANGUAGE_OPTIONS.map((opt) => ({
-                value: opt.value,
-                title: "labelKey" in opt ? t(opt.labelKey) : opt.title,
-              }))}
-              value={cfg().cloudAsrLanguage}
-              onChange={(value) => {
-                patchConfig({ cloudAsrLanguage: value });
-              }}
-            />
             <View class="flex-row gap-2">
               <View class="flex-1 min-w-0 gap-1">
                 <Text class="text-muted-foreground text-xs">{t("cascadedAsrCloudUrlLabel")}</Text>
@@ -414,7 +324,7 @@ export function CascadedVoiceSettings(props: {
               <Text role="alert" class="text-destructive text-xs">{translateMessage(asrError())}</Text>
             </If>
             <View class="flex-row items-center justify-end gap-2">
-              <If when={cfg().hasCloudAsrApiKey && !cfg().cloudAsrUsesOpenAiKey}>
+              <If when={cfg().hasCloudAsrApiKey}>
                 <ActionButton
                   label={t("voiceClearKey")}
                   testID="cascaded-cloud-asr-clear"
@@ -573,20 +483,21 @@ export function CascadedVoiceSettings(props: {
             </View>
 
             {/* Optional Local Models & Memory Release */}
-            {ALL_CASCADED_MODEL_IDS.filter(
-              (modelId) => !(cfg().asrMode === "local" && cfg().localAsrModel === modelId),
-            ).map((modelId) => (
-              <CascadedModelCard
-                modelId={modelId}
-                card={models()?.[modelId]}
-                requiredForLocalAsr={false}
-                hasCloudAsrKey={cfg().hasCloudAsrApiKey}
-                busyAction={modelActionBusy() === modelId}
-                onDownload={() => void runModelOp(modelId, "download")}
-                onCancel={() => void runModelOp(modelId, "cancel")}
-                onDelete={() => void runModelOp(modelId, "delete")}
-              />
+            {LOCAL_MODELS.map(({ value }) => (
+              <If when={cfg().asrMode !== "local" || cfg().localAsrModel !== value}>
+                <CascadedModelCard
+                  modelId={value}
+                  card={models()?.[value]}
+                  requiredForLocalAsr={false}
+                  hasCloudAsrKey={cfg().hasCloudAsrApiKey}
+                  busyAction={modelActionBusy() === value}
+                  onDownload={() => void runModelOp(value, "download")}
+                  onCancel={() => void runModelOp(value, "cancel")}
+                  onDelete={() => void runModelOp(value, "delete")}
+                />
+              </If>
             ))}
+            <CascadedModelCard modelId="zipformer" card={models()?.zipformer} requiredForLocalAsr={false} hasCloudAsrKey={cfg().hasCloudAsrApiKey} busyAction={modelActionBusy() === "zipformer"} onDownload={() => void runModelOp("zipformer", "download")} onCancel={() => void runModelOp("zipformer", "cancel")} onDelete={() => void runModelOp("zipformer", "delete")} />
             <View class="flex-row items-center justify-between gap-2 rounded-xl border border-border bg-background px-3 py-2">
               <Text class="flex-1 text-muted-foreground text-xs">{t("cascadedMemoryHint")}</Text>
               <ActionButton testID="cascaded-release-memory" compact={true} busy={releasingModels()} label={releasingModels() ? t("cascadedMemoryReleasing") : t("cascadedMemoryRelease")} disabled={releasingModels() || !["idle", "standby", "error"].includes(props.store.voiceState().phase)} onPress={() => void releaseModels()} />

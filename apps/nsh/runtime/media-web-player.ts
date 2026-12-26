@@ -10,7 +10,7 @@ import type {
 } from "./plugins/contracts.js";
 import { PluginKernelError } from "./plugins/errors.js";
 
-/** Structural contract matching `MediaWebPlayerHost` from `"super-looi/native"`. */
+/** Worker adapter for the native media_web_player service. */
 export interface NativeMediaWebPlayerHost {
   supported(): boolean;
   loadHtml(html: string, baseUrl: string): boolean;
@@ -18,7 +18,6 @@ export interface NativeMediaWebPlayerHost {
   stop(): boolean;
   openLogin(url: string, title?: string): boolean;
   closeLogin(): boolean;
-  isLoginOpen(): boolean;
   drainEventsJson(): string;
 }
 
@@ -30,7 +29,6 @@ export interface NativeMediaWebPlayerPort {
   stop(): Promise<void> | void;
   openLogin(url: string, title?: string): Promise<void> | void;
   closeLogin(): Promise<void> | void;
-  isLoginOpen?(): boolean;
   drainEvents(): readonly MediaWebPlayerEvent[];
 }
 
@@ -83,7 +81,6 @@ export function createNativeMediaWebPlayerPort(
     closeLogin: () => {
       host.closeLogin();
     },
-    isLoginOpen: () => Boolean(host.isLoginOpen()),
     drainEvents: () => parseEventsJson(host.drainEventsJson()),
   };
 }
@@ -97,6 +94,7 @@ const EVENT_POLL_INTERVAL_MS = 100;
 export class MediaWebPlayerBroker {
   private port: NativeMediaWebPlayerPort | null = null;
   private closed = false;
+  private loginPending = false;
   private focus: MediaAudioFocus = "full";
   private presence: MediaPlaybackPresence | null = null;
   private presenceOwnerPluginId: string | null = null;
@@ -223,6 +221,11 @@ export class MediaWebPlayerBroker {
     }
     if (!events.length) return;
     for (const event of events) {
+      if (event.kind === "login_closed" || event.code === "ERR_MEDIA_WEB_PLAYER_NO_VIEW_CONTROLLER" ||
+          event.code === "ERR_MEDIA_WEB_PLAYER_INVALID_URL") {
+        this.loginPending = false;
+        this.syncPolling();
+      }
       for (const listener of [...this.eventListeners]) {
         try {
           listener(event);
@@ -245,10 +248,21 @@ export class MediaWebPlayerBroker {
 
   async loadHtml(pluginId: string, html: string, baseUrl: string): Promise<void> {
     const port = this.requirePort("media.web_player.loadHtml", pluginId);
+    if (baseUrl !== "https://com.superlooi.app/") {
+      throw new PluginKernelError({
+        stage: "media.web_player.loadHtml",
+        code: "ERR_MEDIA_WEB_PLAYER_ORIGIN",
+        pluginId,
+        reason: "The player must use the app origin",
+      });
+    }
     this.playerOwnerPluginId = pluginId;
+    this.syncPolling();
     try {
       await port.loadHtml(html, baseUrl);
     } catch (error) {
+      this.playerOwnerPluginId = null;
+      this.syncPolling();
       throw new PluginKernelError({
         stage: "media.web_player.loadHtml",
         code: "ERR_MEDIA_WEB_PLAYER_LOAD_FAILED",
@@ -280,6 +294,7 @@ export class MediaWebPlayerBroker {
       return;
     }
     this.playerOwnerPluginId = null;
+    this.syncPolling();
     if (this.closed || !this.port) return;
     try {
       await this.port.stop();
@@ -290,6 +305,8 @@ export class MediaWebPlayerBroker {
     const port = this.requirePort("media.web_player.openLogin", pluginId);
     try {
       await port.openLogin(url, title);
+      this.loginPending = true;
+      this.syncPolling();
     } catch (error) {
       throw new PluginKernelError({
         stage: "media.web_player.openLogin",
@@ -309,7 +326,8 @@ export class MediaWebPlayerBroker {
   }
 
   private syncPolling(): void {
-    const shouldPoll = !this.closed && Boolean(this.port) && this.eventListeners.size > 0;
+    const shouldPoll = !this.closed && this.port && this.eventListeners.size > 0 &&
+      (this.playerOwnerPluginId !== null || this.loginPending);
     if (shouldPoll && !this.pollTimer) {
       this.pollTimer = setInterval(() => this.pumpEvents(), EVENT_POLL_INTERVAL_MS);
       (this.pollTimer as ReturnType<typeof setInterval> & { unref?: () => void }).unref?.();
@@ -327,6 +345,7 @@ export class MediaWebPlayerBroker {
       this.pollTimer = undefined;
     }
     try {
+      void this.port?.closeLogin();
       void this.port?.stop();
     } catch {}
     this.presence = null;
@@ -345,16 +364,19 @@ export function createMediaWebPlayerCapability(
   pluginScope: EffectScope,
   broker: MediaWebPlayerBroker,
 ): PluginMediaWebPlayerCapability | undefined {
-  if (!manifest.permissions.includes("media.web_player")) {
+  // The player can execute scripts in a persistent WebKit data store.
+  if (manifest.id !== "youtube-music" || !manifest.author.verified ||
+      !manifest.permissions.includes("media.web_player")) {
     return undefined;
   }
 
   pluginScope.onDispose(() => {
+    void broker.closeLogin();
     void broker.stop(manifest.id);
   });
 
   return {
-    supported: () => broker.supported(),
+    supported: () => pluginScope.active && broker.supported(),
     loadHtml: (html, baseUrl) => broker.loadHtml(manifest.id, html, baseUrl),
     evalJs: (script) => broker.evalJs(manifest.id, script),
     stop: () => broker.stop(manifest.id),
@@ -373,13 +395,17 @@ export function createMediaWebPlayerCapability(
       targetScope.onDispose(dispose);
       return dispose;
     },
-    setPlaybackPresence: (presence) => broker.setPlaybackPresence(manifest.id, presence),
+    setPlaybackPresence: (presence) => {
+      if (pluginScope.active) broker.setPlaybackPresence(manifest.id, presence);
+    },
     onControlAction: (listener, scope) => {
       const dispose = broker.subscribeControlActions(listener);
       const targetScope = scope ?? pluginScope;
       targetScope.onDispose(dispose);
       return dispose;
     },
-    requestVoiceStandby: () => broker.requestVoiceStandby(),
+    requestVoiceStandby: () => {
+      if (pluginScope.active) broker.requestVoiceStandby();
+    },
   };
 }

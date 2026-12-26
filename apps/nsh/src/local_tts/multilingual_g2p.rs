@@ -11,7 +11,10 @@ pub const ALIAS_PREFIX: &str = "zxipa";
 
 /// Collect every lexicon headword whose first phoneme is an `ipa_*` token (real `espeak-ng` IPA
 /// entries rather than English CMUdict entries).
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub fn collect_known_ipa_words(lexicon_txt: &str) -> HashSet<String> {
     let mut set = HashSet::new();
     for line in lexicon_txt.lines() {
@@ -59,7 +62,10 @@ pub fn build_ipa_alias_map(tokens_txt: &str) -> HashMap<String, String> {
 }
 
 /// Format extra lexicon lines (`<alias> <token> 0`) for every entry in `alias_map`.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub fn format_augmented_lexicon_entries(alias_map: &HashMap<String, String>) -> String {
     let mut entries: Vec<(&String, &String)> = alias_map.iter().collect();
     entries.sort_by(|a, b| a.1.cmp(b.1));
@@ -1652,7 +1658,10 @@ fn detect_number_language(chars: &[char], num_start: usize, default_lang: &str) 
 
 /// Normalize ASCII numbers into spoken words matching the language immediately preceding each
 /// number (or `default_lang` at sentence start) across all 7 student TTS languages.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub fn normalize_numbers_by_context(text: &str, default_lang: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -1683,23 +1692,27 @@ pub fn normalize_numbers_by_context(text: &str, default_lang: &str) -> String {
             None
         };
 
-        // Parse integer part (allowing thousands commas like 1,234,567).
+        let grouping = match num_lang {
+            "de" | "it" => '.',
+            "fr" => ' ',
+            _ => ',',
+        };
         let mut int_digits = String::new();
-        let mut has_comma = false;
+        let mut grouped = false;
         while i < n {
             if chars[i].is_ascii_digit() {
                 int_digits.push(chars[i]);
                 i += 1;
-            } else if !euro_decimal_comma
-                && chars[i] == ','
-                && !int_digits.is_empty()
+            } else if chars[i] == grouping
+                && (grouped || (1..=3).contains(&int_digits.len()))
+                && !int_digits.starts_with('0')
                 && i + 3 < n
                 && chars[i + 1].is_ascii_digit()
                 && chars[i + 2].is_ascii_digit()
                 && chars[i + 3].is_ascii_digit()
                 && (i + 4 == n || !chars[i + 4].is_ascii_digit())
             {
-                has_comma = true;
+                grouped = true;
                 i += 1;
             } else {
                 break;
@@ -1724,7 +1737,7 @@ pub fn normalize_numbers_by_context(text: &str, default_lang: &str) -> String {
             i += 1;
         }
         let is_year = sign.is_none()
-            && !has_comma
+            && !grouped
             && frac_digits.is_empty()
             && !is_percent
             && int_digits.len() == 4
@@ -1885,7 +1898,10 @@ pub fn normalize_numbers_by_context(text: &str, default_lang: &str) -> String {
 /// Normalize ASCII numbers (integers, decimals, percentages, signed values, years, and
 /// comma-grouped numbers) into spoken Mandarin Chinese so `MeloTtsLexicon` without `rule_fsts`
 /// never drops digits as OOV (`Ignore OOV '119'`).
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "ios", target_os = "android", test)),
+    allow(dead_code)
+)]
 pub fn normalize_zh_numbers(text: &str) -> String {
     normalize_numbers_by_context(text, "zh")
 }
@@ -1968,6 +1984,21 @@ ipa_ː 174\nipa_̃ 175\n";
         }
         assert!(encode_multilingual_text("你好世界", "zh", &aliases, &known).is_none());
         assert!(encode_multilingual_text("Hello world", "en", &aliases, &known).is_none());
+    }
+
+    #[test]
+    fn reads_grouped_amounts_with_the_local_decimal_separator() {
+        for (lang, grouped, plain) in [
+            ("de", "1.234,56", "1234,56"),
+            ("it", "1.234.567,89", "1234567,89"),
+            ("en", "1,234.56", "1234.56"),
+            ("de", "0.125", "0,125"),
+        ] {
+            assert_eq!(
+                normalize_numbers_by_context(grouped, lang),
+                normalize_numbers_by_context(plain, lang)
+            );
+        }
     }
 
     #[test]

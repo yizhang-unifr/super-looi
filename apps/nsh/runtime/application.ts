@@ -17,6 +17,7 @@ import {
   SUPER_LOOI_APP_INSTRUCTIONS,
   SUPER_LOOI_CUSTOM_PROMPT,
 } from "./agent/prompt-context.js";
+import { PhoneController } from "./phone/controller.js";
 import { BodyRuntime } from "./body.js";
 import { LooiBodyAdapter } from "./wake-orientation/base-controller.js";
 import { WakeOrientationCoordinator } from "./wake-orientation/coordinator.js";
@@ -48,6 +49,11 @@ import {
   type GitHubCredentials,
   type OpenUrlResult,
 } from "./tools/index.js";
+import {
+  YahooStream,
+  type YahooStreamConnect,
+  type YahooStreamController,
+} from "./yahoo-stream.js";
 import { createWorkItemsFacade, type WorkItemsFacade } from "./work-items-facade.js";
 import { DecisionModels } from "./decision.js";
 import { extractPluginFailure } from "./plugins/errors.js";
@@ -59,11 +65,6 @@ import {
 import { TaskTraceExporter } from "./trace-export.js";
 import type { Vault } from "./vault.js";
 import { directVoiceToolName } from "./voice-tool-history.js";
-import {
-  YahooStream,
-  type YahooStreamConnect,
-  type YahooStreamController,
-} from "./yahoo-stream.js";
 
 function formatScheduleWhen(iso: string): string {
   const date = new Date(iso);
@@ -102,29 +103,31 @@ export class MobileRuntime {
   readonly github: GitHubCredentials;
   onMarketNote?: (text: string) => void;
   private readonly yahooStream: YahooStream;
+  private urlOpener?: { open(url: string): Promise<OpenUrlResult> };
   readonly updates: AppUpdateController;
   readonly traceExport: TaskTraceExporter;
   readonly memoryStateDirectory = "/home/agent";
   private readonly workItemStore: WorkItemStore;
   readonly workItems: WorkItemsFacade;
+  readonly phone?: PhoneController;
   private closed = false;
   private closing?: Promise<void>;
-  private urlOpener?: { open(url: string): Promise<OpenUrlResult> };
 
   constructor(
     private readonly vault: Vault,
     private readonly releaseHost: () => void,
-    options: {
+    options?: {
       developmentPackages?: import("./plugins/distribution.js").DevelopmentPackages;
       connect?: PluginWebSocketConnector;
       preparePluginUi?: import("./plugins/distribution.js").PluginUiLoader;
       onPluginUiLifecycle?: (event: import("./plugins/distribution.js").PluginUiLifecycleEvent) => void;
+      phoneDriver?: import("./phone/driver.js").PhoneDriver;
       platform?: string;
-    } = {},
+    },
   ) {
     try {
       this.yahooStream = new YahooStream({
-        connect: options.connect as YahooStreamConnect | undefined,
+        connect: options?.connect as YahooStreamConnect | undefined,
         onMarketNote: (line) => {
           this.onMarketNote?.(line);
         },
@@ -155,6 +158,7 @@ export class MobileRuntime {
         },
       });
 
+      if (options?.phoneDriver) this.phone = new PhoneController(this.database, options.phoneDriver);
       this.decision = new DecisionModels(vault);
       this.plugins = new PluginController({
         decide: async (pluginId, request) => {
@@ -188,7 +192,7 @@ export class MobileRuntime {
         traceContext: () => this.agent?.activeForegroundTraceContext("plugin"),
         connectWebSocket: options?.connect,
         createManagementCapability: (manifest, scope) =>
-          createManagementCapability(manifest, scope, () => this.management),
+          createManagementCapability(manifest, scope, () => this.management, this.phone),
         preparePluginUi: options?.preparePluginUi,
         onPluginUiLifecycle: options?.onPluginUiLifecycle,
         developmentPackages: options?.developmentPackages,
@@ -283,6 +287,7 @@ export class MobileRuntime {
       });
 
       this.agent = new AgentRuntime({
+        phone: this.phone,
         vault,
         catalog: this.plugins.modelProviderCatalog,
         database: this.database,
@@ -294,13 +299,7 @@ export class MobileRuntime {
         isClosed: () => this.closed,
         customPrompt: SUPER_LOOI_CUSTOM_PROMPT,
         systemPrompt: SUPER_LOOI_APP_INSTRUCTIONS,
-        additionalTools: [
-          createGitHubPrStatusTool({ vault: this.vault }),
-          createArxivSearchTool(),
-          createYahooQuoteTool(),
-          createOpenDeezerTool({ openUrl: (url) => this.openUrl(url) }),
-          createYahooStreamTool({ stream: this.yahooStream }),
-        ],
+        additionalTools: [createGitHubPrStatusTool({ vault: this.vault })],
         approvalRequiredTools: ["control_home_device"],
         resolveTaskTools: (context) => {
           const pluginContribution = this.plugins.contribution({
@@ -364,6 +363,10 @@ export class MobileRuntime {
                   })
                 : []),
               ...scheduleTools,
+              createArxivSearchTool(),
+              createYahooQuoteTool(),
+              createOpenDeezerTool({ openUrl: (url) => this.openUrl(url) }),
+              createYahooStreamTool({ stream: this.yahooStream }),
             ],
             ...(pluginContribution.skillPaths
               ? { skillPaths: pluginContribution.skillPaths }
@@ -472,32 +475,6 @@ export class MobileRuntime {
     }
   }
 
-  attachUrlOpener(opener: { open(url: string): Promise<OpenUrlResult> }): void {
-    this.urlOpener = opener;
-  }
-
-  setYahooForegroundActive(active: boolean): void {
-    this.yahooStream.setForegroundActive(active);
-  }
-
-  voiceYahooStream(): YahooStreamController {
-    return this.yahooStream;
-  }
-
-  private openUrl(url: string): Promise<OpenUrlResult> {
-    if (!this.urlOpener) {
-      return Promise.resolve({
-        opened: false,
-        failure: {
-          stage: "deezer.open.host",
-          code: "ERR_URL_OPEN_UNAVAILABLE",
-          reason: "UrlOpener is not attached",
-        },
-      });
-    }
-    return this.urlOpener.open(url);
-  }
-
   /**
    * Refreshes App self-updates (GitHub Releases API) and production plugin catalog
    * (static catalog.json) concurrently and independently so API rate limits on one do
@@ -526,6 +503,33 @@ export class MobileRuntime {
 
   private assertOpen(): void {
     if (this.closed) throw new Error("@looi:runtimeRuntimeClosed");
+  }
+
+  attachUrlOpener(opener: { open(url: string): Promise<OpenUrlResult> }): void {
+    this.urlOpener = opener;
+  }
+
+  setYahooForegroundActive(active: boolean): void {
+    this.yahooStream.setForegroundActive(active);
+  }
+
+  voiceYahooStream(): YahooStreamController {
+    return this.yahooStream;
+  }
+
+  private openUrl(url: string): Promise<OpenUrlResult> {
+    if (!this.urlOpener) {
+      return Promise.resolve({
+        opened: false,
+        url,
+        failure: {
+          stage: "deezer.open.host",
+          code: "ERR_URL_OPENER_UNAVAILABLE",
+          reason: "UrlOpener is not attached",
+        },
+      });
+    }
+    return this.urlOpener.open(url);
   }
 
   /**
@@ -705,6 +709,7 @@ export class MobileRuntime {
     reason: "user_stop" | "undocked" | "lease_expired" = "user_stop",
   ): Promise<void> {
     if (this.closed) return;
+    this.phone?.stopActive();
     await Promise.all([
       this.wakeOrientation.preempt("voice_stop").catch(() => {}),
       this.body.stop(reason).catch(() => {}),
@@ -716,6 +721,7 @@ export class MobileRuntime {
       return this.agent.cancelForeground(taskId, reason);
     }
     this.home.cancelMiotLogin();
+    this.phone?.stopActive();
     this.home.suspend();
     void this.body.control({ action: "stop" });
     return this.agent.cancelForeground(undefined, reason);
@@ -725,6 +731,7 @@ export class MobileRuntime {
     if (this.closing) return this.closing;
     this.closed = true;
     this.yahooStream.close();
+    this.phone?.close();
     this.proactive.close();
     this.updates.close();
     this.wakeOrientation.close();

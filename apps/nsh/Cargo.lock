@@ -2807,9 +2807,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libbz2-rs-sys"
-version = "0.2.7"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5314d1d545fce0307c770d791adf20d997e0b63b64e1ffeed8a920e290eabe4"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
 
 [[package]]
 name = "libc"
@@ -3192,8 +3192,12 @@ dependencies = [
  "quickjs-jit",
  "quickjs-jit-stdlib",
  "rc4",
+ "rcgen",
  "reqwest",
  "rusqlite",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
  "salsa20",
  "secret-service",
  "security-framework",
@@ -3206,6 +3210,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
  "uuid",

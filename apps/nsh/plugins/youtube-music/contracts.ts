@@ -23,7 +23,6 @@ export interface YouTubeMusicState {
   readonly history: readonly YouTubeTrack[];
   readonly volume: number;
   readonly ducked: boolean;
-  readonly premiumLoginCompleted: boolean;
   readonly loginSheetOpen: boolean;
   readonly lastQuery: string;
   readonly lastError?: string;

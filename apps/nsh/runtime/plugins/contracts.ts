@@ -96,6 +96,7 @@ import {
   type PluginTurnContextBlock,
   type PluginVoiceTool,
   type PluginWebSocketConnection,
+  type PluginWebSocketOptions,
   type RemoteManagementOrigin,
   type ResumableStageView,
   type StageDrawerDetent,
@@ -151,6 +152,7 @@ export {
   type PluginTurnContextBlock,
   type PluginVoiceTool,
   type PluginWebSocketConnection,
+  type PluginWebSocketOptions,
   type RemoteManagementOrigin,
   type ResumableStageView,
   type StageDrawerDetent,
@@ -211,7 +213,7 @@ export interface PluginSecretCapability {
 export interface PluginNetworkCapability {
   connectWebSocket(
     url: string,
-    options?: { readonly headers?: Record<string, string> },
+    options?: PluginWebSocketOptions,
     scope?: EffectScope,
   ): Promise<PluginWebSocketConnection>;
 }
@@ -657,8 +659,8 @@ export interface PluginContext<TState = Record<string, unknown>> {
   readonly vision?: PluginVisionCapability;
   readonly webrtc?: PluginEmbodiedWebRtcCapability;
   readonly motion?: PluginMotionCapability;
-  readonly calendar?: PluginSystemCalendarCapability;
   readonly mediaWebPlayer?: PluginMediaWebPlayerCapability;
+  readonly calendar?: PluginSystemCalendarCapability;
   readonly lan?: PluginLanRoomCapability;
   readonly secrets?: PluginSecretCapability;
   readonly network?: PluginNetworkCapability;

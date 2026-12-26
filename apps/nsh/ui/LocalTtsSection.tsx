@@ -24,7 +24,7 @@ function formatMegabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** Section 4 of VoiceSpaceView: on-device iOS sherpa-onnx TTS pack management, voice selection, and audition. */
+/** Section 4 of VoiceSpaceView: on-device sherpa-onnx TTS pack management, voice selection, and audition. */
 export function LocalTtsSection(props: {
   store: ReturnType<typeof createAppStore>;
 }) {
@@ -45,7 +45,8 @@ export function LocalTtsSection(props: {
     if (current.phase === "loading") return t("localTtsStatusLoading");
     if (current.phase === "speaking") return t("localTtsStatusSpeaking");
     if (current.download.active) return t("localTtsStatusDownloading");
-    if (!current.supported) return t("localTtsIosOnlyBadge");
+    if (!current.supported) return t("localTtsMobileOnlyBadge");
+    if (!current.ready) return t("localTtsStatusMissing");
     if (current.model.loaded) return t("localTtsStatusLoaded");
     return t("localTtsStatusReady");
   };
@@ -56,7 +57,7 @@ export function LocalTtsSection(props: {
     if (current.phase === "loading" || current.download.active) {
       return "w-2 h-2 rounded-full bg-warning shrink-0";
     }
-    if (current.phase === "speaking" || current.model.loaded || current.supported) {
+    if (current.phase === "speaking" || current.ready) {
       return "w-2 h-2 rounded-full bg-verified shrink-0";
     }
     return "w-2 h-2 rounded-full bg-border shrink-0";
@@ -127,7 +128,7 @@ export function LocalTtsSection(props: {
   const downloadStudentPack = () => {
     if (!props.store.ready() || tts().download.active) return;
     const rawUrl = (studentUrlDraft() ?? prefs().studentPackUrl ?? "").trim();
-    if (!rawUrl || !(rawUrl.startsWith("https://") || rawUrl.startsWith("http://"))) {
+    if (!rawUrl.startsWith("https://")) {
       props.store.notify(t("localTtsStudentUrlInvalid"));
       return;
     }
@@ -270,7 +271,7 @@ export function LocalTtsSection(props: {
         <Button
           testID="local-tts-preview-btn"
           hitSlop={6}
-          disabled={!props.store.ready()}
+          disabled={!props.store.ready() || (!active() && !tts().ready)}
           onPress={() => {
             if (active()) {
               props.store.stopLocalTts();
@@ -357,7 +358,7 @@ export function LocalTtsSection(props: {
           const isDownloadingThis = () =>
             tts().download.active && tts().download.packId === spec.id;
           const isInstalled = () =>
-            Boolean(packStatus()?.installed && packStatus()?.complete);
+            Boolean(packStatus()?.installed && packStatus()?.complete && !packStatus()?.manifestError);
 
           return (
             <View

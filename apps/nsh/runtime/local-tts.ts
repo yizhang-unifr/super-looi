@@ -26,12 +26,17 @@ export interface LocalTtsPackStatus {
   readonly complete: boolean;
   readonly missingFiles: string[];
   readonly bytesOnDisk: number;
+  readonly installedRevision?: string | null;
   readonly manifestSid?: number | null;
   readonly manifestSampleRate?: number | null;
   readonly manifestName?: string | null;
   readonly manifestVersion?: string | null;
   readonly manifestLanguages?: readonly string[] | null;
   readonly manifestError?: string | null;
+}
+
+function isUsablePack(pack: LocalTtsPackStatus): boolean {
+  return pack.installed && pack.complete && !pack.manifestError;
 }
 
 export interface LocalTtsDownloadStatus {
@@ -150,6 +155,7 @@ export const LOCAL_TTS_PACKS: readonly LocalTtsPackSpec[] = Object.freeze([
     languages: ["zh"],
     downloadUrl:
       "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-zh-hf-theresa.tar.bz2",
+    expectedSha256: "f337638c49689e1d87135c4e224daa1aacc0109e784b1cf78eafb1b14a1d9e92",
     approxBytes: 120_596_617,
   },
   {
@@ -574,6 +580,7 @@ export type LocalTtsPhase = "idle" | "loading" | "speaking" | "error";
 
 export interface LocalTtsSnapshot {
   readonly supported: boolean;
+  readonly ready: boolean;
   readonly storageDir: string;
   readonly phase: LocalTtsPhase;
   readonly speakingText: string;
@@ -679,14 +686,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function sameUrlOrigin(a: string, b: string): boolean {
-  try {
-    return new URL(a).origin === new URL(b).origin;
-  } catch {
-    return false;
-  }
-}
-
 /** Coordinates on-device TTS pack management, single-model switching, and 24 kHz VoiceAudio playback. */
 export class LocalTtsRuntime {
   private readonly host: LocalTtsNativePort;
@@ -743,6 +742,7 @@ export class LocalTtsRuntime {
   snapshot(): LocalTtsSnapshot {
     return {
       supported: this.host.supported(),
+      ready: this.isReadyForSynthesis(),
       storageDir: this.host.storageDir(),
       phase: this.phase,
       speakingText: this.speakingText,
@@ -753,7 +753,7 @@ export class LocalTtsRuntime {
       })),
       download: { ...this.download },
       model: { ...this.model },
-      studentPackHasToken: this.hasStoredStudentToken(),
+      studentPackHasToken: Boolean(this.storedStudentToken(this.preferences.studentPackUrl)),
       lastFirstChunkMs: this.lastFirstChunkMs,
       lastSynthMs: this.lastSynthMs,
       lastRtf: this.lastRtf,
@@ -818,37 +818,13 @@ export class LocalTtsRuntime {
     return this.snapshot();
   }
 
-  private hasStoredStudentToken(): boolean {
+  private storedStudentToken(url?: string): string | undefined {
+    if (!url) return undefined;
     try {
       const value = this.secretStore?.get(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY);
-      return typeof value === "string" && value.trim().length > 0;
-    } catch {
-      return false;
-    }
-  }
-
-  private resolveAndPersistStudentToken(
-    targetUrl: string,
-    previousUrl: string | undefined,
-    explicit?: string,
-  ): string | undefined {
-    if (explicit !== undefined) {
-      const trimmed = explicit.trim();
-      try {
-        if (trimmed) {
-          this.secretStore?.set(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY, trimmed);
-        } else {
-          this.secretStore?.remove(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY);
-        }
-      } catch {}
-      return trimmed || undefined;
-    }
-    if (!previousUrl || !sameUrlOrigin(targetUrl, previousUrl)) {
-      return undefined;
-    }
-    try {
-      const stored = this.secretStore?.get(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY)?.trim();
-      return stored || undefined;
+      if (!value) return undefined;
+      const { origin, token } = JSON.parse(value);
+      return origin === new URL(url).origin ? token : undefined;
     } catch {
       return undefined;
     }
@@ -882,10 +858,40 @@ export class LocalTtsRuntime {
       this.emit();
       return { ok: false, failure };
     }
-    const bearerToken =
-      packId === "looi-vits-zh"
-        ? this.resolveAndPersistStudentToken(url, previousStudentUrl, options.bearerToken)
-        : options.bearerToken?.trim() || undefined;
+    let bearerToken: string | undefined;
+    if (packId === "looi-vits-zh") {
+      try {
+        const source = new URL(url);
+        if (source.protocol !== "https:") {
+          this.error = {
+            stage: "local_tts.pack.download",
+            code: "ERR_LOCAL_TTS_INVALID_URL",
+            reason: "Model pack URL must start with https://",
+          };
+          this.emit();
+          return { ok: false, failure: this.error };
+        }
+        if (options.bearerToken === undefined) {
+          bearerToken = this.storedStudentToken(url);
+        } else if (!options.bearerToken.trim()) {
+          this.secretStore?.remove(LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY);
+        } else {
+          bearerToken = options.bearerToken.trim();
+          this.secretStore?.set(
+            LOCAL_TTS_STUDENT_TOKEN_SECRET_KEY,
+            JSON.stringify({ origin: source.origin, token: bearerToken }),
+          );
+        }
+      } catch (error) {
+        this.error = {
+          stage: "local_tts.pack.configure",
+          code: "ERR_LOCAL_TTS_SOURCE",
+          reason: error instanceof Error ? error.message : String(error),
+        };
+        this.emit();
+        return { ok: false, failure: this.error };
+      }
+    }
     if (packId === "looi-vits-zh" && options.url?.trim()) {
       const trimmedUrl = options.url.trim();
       if (this.preferences.studentPackUrl !== trimmedUrl) {
@@ -997,13 +1003,16 @@ export class LocalTtsRuntime {
   async preview(
     options: LocalTtsSpeakOptions & { sampleText?: string } = {},
   ): Promise<LocalTtsSpeakResult> {
-    const resolved = this.resolveVoice(options);
+    const selected = this.resolveVoice(options);
+    const resolved = this.isPackReady(selected.packId)
+      ? selected
+      : this.resolveVoiceForText(localTtsPreviewSample(selected.language), options);
     const sample =
       options.sampleText?.trim() || localTtsPreviewSample(resolved.language);
     return this.speak(sample, {
       ...options,
       language: resolved.language,
-      voiceId: options.voiceId ?? (options.language ? resolved.id : undefined),
+      voiceId: options.voiceId ?? (options.language || selected.id !== resolved.id ? resolved.id : undefined),
       customZhSid:
         options.customZhSid !== undefined
           ? options.customZhSid
@@ -1014,16 +1023,14 @@ export class LocalTtsRuntime {
   }
 
   private isPackReady(packId: LocalTtsPackId): boolean {
-    const status = this.packs.find((p) => p.id === packId);
-    return Boolean(status?.installed && status.complete && !status.manifestError);
+    return this.packs.some((pack) => pack.id === packId && isUsablePack(pack));
   }
 
   /** Returns true when the host supports local TTS and the active (or any auto-routable) voice pack is installed and complete. */
   isReadyForSynthesis(options: LocalTtsSpeakOptions = {}): boolean {
     if (this.disposed || !this.host.supported()) return false;
-    this.packs = this.host.listPacks();
     if (!options.voiceId && !options.language && this.preferences.autoLanguage) {
-      return this.packs.some((p) => p.installed && p.complete && !p.manifestError);
+      return this.packs.some(isUsablePack);
     }
     const voice = this.resolveVoice(options);
     return this.isPackReady(voice.packId);
@@ -1040,11 +1047,13 @@ export class LocalTtsRuntime {
     | { readonly ok: true; readonly pcm24k: Uint8Array }
     | { readonly ok: false; readonly cancelled: boolean; readonly failure?: LocalTtsFailure }
   > {
+    const generation = this.generation;
+    const cancelled = () => this.disposed || this.generation !== generation || options.signal?.aborted;
     const run = async (): Promise<
       | { readonly ok: true; readonly pcm24k: Uint8Array }
       | { readonly ok: false; readonly cancelled: boolean; readonly failure?: LocalTtsFailure }
     > => {
-      if (this.disposed || options.signal?.aborted) {
+      if (cancelled()) {
         return { ok: false, cancelled: true };
       }
       const trimmed = text.trim();
@@ -1058,96 +1067,17 @@ export class LocalTtsRuntime {
           failure: {
             stage: "local_tts.host",
             code: "ERR_LOCAL_TTS_UNSUPPORTED_HOST",
-            reason: "Local TTS engine is only enabled on iOS",
+            reason: "Local TTS engine is available on iOS and Android",
           },
         };
       }
       this.packs = this.host.listPacks();
       const voice = this.resolveVoiceForText(trimmed, options);
       const speed = clampSpeed(options.speed, this.preferences.speed);
-      const packStatus = this.packs.find((p) => p.id === voice.packId);
-      if (!packStatus?.installed) {
-        return {
-          ok: false,
-          cancelled: false,
-          failure: {
-            stage: "local_tts.pack.resolve",
-            code: "ERR_LOCAL_TTS_PACK_NOT_INSTALLED",
-            reason: `Local TTS pack '${voice.packId}' is not installed`,
-          },
-        };
-      }
-      if (packStatus.manifestError) {
-        return {
-          ok: false,
-          cancelled: false,
-          failure: {
-            stage: "local_tts.pack.manifest",
-            code: "ERR_LOCAL_TTS_INVALID_MANIFEST",
-            reason: packStatus.manifestError,
-          },
-        };
-      }
-      if (!packStatus.complete) {
-        return {
-          ok: false,
-          cancelled: false,
-          failure: {
-            stage: "local_tts.pack.resolve",
-            code: "ERR_LOCAL_TTS_INCOMPLETE_PACK",
-            reason: `Local TTS pack '${voice.packId}' is missing files: ${packStatus.missingFiles.join(", ")}`,
-          },
-        };
-      }
-
-      this.model = this.host.modelStatus();
-      let effectiveSid = voice.sid;
-      if (voice.packId === "zh-vits-theresa") {
-        const customSid =
-          options.customZhSid !== undefined
-            ? clampZhSid(options.customZhSid)
-            : options.voiceId === undefined
-              ? this.preferences.customZhSid
-              : null;
-        if (customSid !== null) effectiveSid = customSid;
-      } else if (voice.packId === "looi-vits-zh" && packStatus.manifestSid != null) {
-        effectiveSid = packStatus.manifestSid;
-      }
-
-      if (!this.model.loaded || this.model.packId !== voice.packId) {
-        this.loadingPackId = voice.packId;
-        let loadRes: LocalTtsLoadResult;
-        try {
-          loadRes = await this.host.loadModel(voice.packId);
-        } finally {
-          if (this.loadingPackId === voice.packId) {
-            this.loadingPackId = null;
-          }
-        }
-        this.model = this.host.modelStatus();
-        this.emit();
-        if (this.disposed || options.signal?.aborted) {
-          return { ok: false, cancelled: true };
-        }
-        if (!loadRes.ok) {
-          return {
-            ok: false,
-            cancelled: false,
-            failure: loadRes.failure ?? {
-              stage: "local_tts.engine.load",
-              code: "ERR_LOCAL_TTS_ENGINE_INIT",
-              reason: `Failed to load local TTS pack '${voice.packId}'`,
-            },
-          };
-        }
-        if (voice.packId === "looi-vits-zh" && loadRes.manifestSid != null) {
-          effectiveSid = loadRes.manifestSid;
-        }
-      }
-
-      if (this.disposed || options.signal?.aborted) {
-        return { ok: false, cancelled: true };
-      }
+      const prepared = await this.prepareVoice(voice, options, generation);
+      if (cancelled()) return { ok: false, cancelled: true };
+      if (!prepared.ok) return prepared;
+      const { effectiveSid } = prepared;
 
       const onAbort = () => {
         this.host.cancel();
@@ -1155,18 +1085,14 @@ export class LocalTtsRuntime {
       options.signal?.addEventListener("abort", onAbort, { once: true });
       this.activeCascadedSynth += 1;
       try {
-        const synthLang =
-          voice.supertonicLang ??
-          (voice.packId === "looi-vits-zh"
-            ? (options.language ?? this.detectChunkLanguage(trimmed, voice.language))
-            : undefined);
+        const synthLang = this.synthesisLanguage(voice, options, trimmed);
         const synthRes = await this.host.synthesize(
           trimmed,
           effectiveSid,
           speed,
           synthLang,
         );
-        if (this.disposed || options.signal?.aborted || synthRes.cancelled) {
+        if (cancelled() || synthRes.cancelled) {
           return { ok: false, cancelled: true };
         }
         if (!synthRes.ok) {
@@ -1201,6 +1127,7 @@ export class LocalTtsRuntime {
   asCascadedTtsPort() {
     return {
       isReady: () => this.isReadyForSynthesis(),
+      isPlaybackActive: () => this.phase === "loading" || this.phase === "speaking",
       voiceSignature: () => {
         const studentPack = this.packs.find((p) => p.id === "looi-vits-zh");
         const studentMeta =
@@ -1213,8 +1140,12 @@ export class LocalTtsRuntime {
           this.preferences.customZhSid ?? "",
           this.preferences.speed,
           studentMeta,
+          ...this.packs.filter(isUsablePack)
+            .map((pack) => `${pack.id}:${pack.installedRevision ?? pack.bytesOnDisk}`),
         ].join("|");
       },
+      // The conversation locale is coarser than the seven synthesis languages.
+      // Let the chunk text or the pinned voice select the language.
       synthesizePcm24k: (
         text: string,
         opts: { readonly lang?: string; readonly signal: AbortSignal },
@@ -1283,135 +1214,66 @@ export class LocalTtsRuntime {
         return this.failSpeak(myGen, {
           stage: "local_tts.host",
           code: "ERR_LOCAL_TTS_UNSUPPORTED_HOST",
-          reason: "Local TTS engine is only enabled on iOS",
+          reason: "Local TTS engine is available on iOS and Android",
         }, touchedAudio);
       }
 
       // Refresh pack inventory to confirm target pack is installed and manifest is valid.
       this.packs = this.host.listPacks();
-      const voice = this.resolveVoiceForText(text, options);
-      const packStatus = this.packs.find((p) => p.id === voice.packId);
-      if (!packStatus?.installed) {
-        return this.failSpeak(myGen, {
-          stage: "local_tts.pack.resolve",
-          code: "ERR_LOCAL_TTS_PACK_NOT_INSTALLED",
-          reason: `Local TTS pack '${voice.packId}' is not installed`,
-        }, touchedAudio);
-      }
-      if (packStatus.manifestError) {
-        return this.failSpeak(myGen, {
-          stage: "local_tts.pack.manifest",
-          code: "ERR_LOCAL_TTS_INVALID_MANIFEST",
-          reason: packStatus.manifestError,
-        }, touchedAudio);
-      }
-      if (!packStatus.complete) {
-        return this.failSpeak(myGen, {
-          stage: "local_tts.pack.resolve",
-          code: "ERR_LOCAL_TTS_INCOMPLETE_PACK",
-          reason: `Local TTS pack '${voice.packId}' is missing files: ${packStatus.missingFiles.join(", ")}`,
-        }, touchedAudio);
-      }
-
-      this.model = this.host.modelStatus();
-      let effectiveSid = voice.sid;
-      if (voice.packId === "zh-vits-theresa") {
-        // Explicit `options.voiceId` previews/speaks that preset's sid unless `options.customZhSid` overrides it.
-        const customSid =
-          options.customZhSid !== undefined
-            ? clampZhSid(options.customZhSid)
-            : options.voiceId === undefined
-              ? this.preferences.customZhSid
-              : null;
-        if (customSid !== null) effectiveSid = customSid;
-      } else if (voice.packId === "looi-vits-zh" && packStatus.manifestSid != null) {
-        effectiveSid = packStatus.manifestSid;
-      }
-
-      // Preempt any active voice session before loading/switching the single resident TTS model.
-      try {
-        this.beforeStartAudio?.();
-      } catch (cause) {
-        return this.failSpeak(
-          myGen,
-          {
-            stage: "local_tts.playback.start",
-            code: "ERR_LOCAL_TTS_AUDIO_START",
-            reason: cause instanceof Error ? cause.message : String(cause),
-          },
-          touchedAudio,
-        );
-      }
-
-      if (!this.model.loaded || this.model.packId !== voice.packId) {
-        this.phase = "loading";
-        this.loadingPackId = voice.packId;
-        this.emit();
-        let loadRes: LocalTtsLoadResult;
-        try {
-          loadRes = await this.host.loadModel(voice.packId);
-        } finally {
-          if (this.loadingPackId === voice.packId) {
-            this.loadingPackId = null;
-          }
-        }
-        if (this.disposed || this.generation !== myGen) {
-          return this.cancelledResult();
-        }
-        this.model = this.host.modelStatus();
-        if (!loadRes.ok) {
-          return this.failSpeak(
-            myGen,
-            loadRes.failure ?? {
-              stage: "local_tts.engine.load",
-              code: "ERR_LOCAL_TTS_ENGINE_INIT",
-              reason: `Failed to load local TTS pack '${voice.packId}'`,
-            },
-            touchedAudio,
-          );
-        }
-        if (voice.packId === "looi-vits-zh" && loadRes.manifestSid != null) {
-          effectiveSid = loadRes.manifestSid;
-        }
-      }
-
-      if (this.disposed || this.generation !== myGen) {
-        return this.cancelledResult();
-      }
-
-      // Ensure shared VoiceAudio is running in playback-only mode without opening microphone.
-      // Always retry `start(false)` when not `"running"` so a prior transient error can recover.
-      try {
-        const audioStatus = this.audio.status();
-        if (audioStatus.state !== "running") {
-          this.audio.start(false);
-          this.ownsAudio = true;
-        }
-        touchedAudio = true;
-      } catch (cause) {
-        return this.failSpeak(
-          myGen,
-          {
-            stage: "local_tts.playback.start",
-            code: "ERR_LOCAL_TTS_AUDIO_START",
-            reason: cause instanceof Error ? cause.message : String(cause),
-          },
-          touchedAudio,
-        );
-      }
-
-      this.phase = "speaking";
-      this.emit();
-
       for (const sentence of sentences) {
         if (this.disposed || this.generation !== myGen) {
           return this.cancelledResult(sentencesSpoken, firstChunkMs, totalSynthMs, totalAudioMs);
         }
-        const synthLang =
-          voice.supertonicLang ??
-          (voice.packId === "looi-vits-zh"
-            ? (options.language ?? this.detectChunkLanguage(sentence, voice.language))
-            : undefined);
+        const voice = this.resolveVoiceForText(sentence, options);
+        const prepared = await this.prepareVoice(voice, options, myGen, () => {
+          if (sentencesSpoken === 0) {
+            this.phase = "loading";
+            this.beforeStartAudio?.();
+          }
+          if (!this.model.loaded || this.model.packId !== voice.packId) {
+            this.phase = "loading";
+            this.emit();
+          }
+        });
+        if (this.disposed || this.generation !== myGen) {
+          return this.cancelledResult(sentencesSpoken, firstChunkMs, totalSynthMs, totalAudioMs);
+        }
+        if (!prepared.ok) {
+          if (prepared.cancelled) {
+            return this.cancelledResult(sentencesSpoken, firstChunkMs, totalSynthMs, totalAudioMs);
+          }
+          return this.failSpeak(
+            myGen, prepared.failure, touchedAudio, sentencesSpoken, firstChunkMs, totalSynthMs, totalAudioMs,
+          );
+        }
+        const { effectiveSid } = prepared;
+        if (sentencesSpoken === 0) {
+          // Ensure shared VoiceAudio is running in playback-only mode without opening microphone.
+          // Always retry `start(false)` when not `"running"` so a prior transient error can recover.
+          try {
+            const audioStatus = this.audio.status();
+            if (audioStatus.state !== "running") {
+              this.audio.start(false);
+              this.ownsAudio = true;
+            }
+            touchedAudio = true;
+          } catch (cause) {
+            return this.failSpeak(
+              myGen,
+              {
+                stage: "local_tts.playback.start",
+                code: "ERR_LOCAL_TTS_AUDIO_START",
+                reason: cause instanceof Error ? cause.message : String(cause),
+              },
+              touchedAudio,
+            );
+          }
+        }
+        if (this.phase !== "speaking") {
+          this.phase = "speaking";
+          this.emit();
+        }
+        const synthLang = this.synthesisLanguage(voice, options, sentence);
         const synthRes = await this.host.synthesize(
           sentence,
           effectiveSid,
@@ -1419,6 +1281,7 @@ export class LocalTtsRuntime {
           synthLang,
         );
         if (this.disposed || this.generation !== myGen || synthRes.cancelled) {
+          if (synthRes.cancelled && !this.disposed && this.generation === myGen) this.stop();
           return this.cancelledResult(sentencesSpoken, firstChunkMs, totalSynthMs, totalAudioMs);
         }
         if (!synthRes.ok) {
@@ -1443,7 +1306,10 @@ export class LocalTtsRuntime {
           firstChunkMs = Math.max(0, Date.now() - startedAt);
         }
 
-        const enqueueFailure = await this.enqueueChunked(synthRes.pcm24k, myGen);
+        const enqueueFailure = await enqueueLocalPcm(
+          this.audio, synthRes.pcm24k, () => this.disposed || this.generation !== myGen,
+          { highWaterMs: this.highWaterMs, maxWaitMs: this.maxWaitMs, pollIntervalMs: this.pollIntervalMs },
+        );
         if (enqueueFailure === "cancelled") {
           return this.cancelledResult(sentencesSpoken, firstChunkMs, totalSynthMs, totalAudioMs);
         }
@@ -1514,6 +1380,123 @@ export class LocalTtsRuntime {
     }
   }
 
+  private async prepareVoice(
+    voice: LocalTtsVoicePreset,
+    options: LocalTtsSpeakOptions,
+    generation: number,
+    beforeLoad?: () => void,
+  ): Promise<
+    | { ok: true; effectiveSid: number }
+    | { ok: false; cancelled: true }
+    | { ok: false; cancelled: false; failure: LocalTtsFailure }
+  > {
+    const packStatus = this.packs.find((p) => p.id === voice.packId);
+    if (!packStatus?.installed) {
+      return {
+        ok: false,
+        cancelled: false,
+        failure: {
+          stage: "local_tts.pack.resolve",
+          code: "ERR_LOCAL_TTS_PACK_NOT_INSTALLED",
+          reason: `Local TTS pack '${voice.packId}' is not installed`,
+        },
+      };
+    }
+    if (packStatus.manifestError) {
+      return {
+        ok: false,
+        cancelled: false,
+        failure: {
+          stage: "local_tts.pack.manifest",
+          code: "ERR_LOCAL_TTS_INVALID_MANIFEST",
+          reason: packStatus.manifestError,
+        },
+      };
+    }
+    if (!packStatus.complete) {
+      return {
+        ok: false,
+        cancelled: false,
+        failure: {
+          stage: "local_tts.pack.resolve",
+          code: "ERR_LOCAL_TTS_INCOMPLETE_PACK",
+          reason: `Local TTS pack '${voice.packId}' is missing files: ${packStatus.missingFiles.join(", ")}`,
+        },
+      };
+    }
+
+    this.model = this.host.modelStatus();
+    let effectiveSid = voice.sid;
+    if (voice.packId === "zh-vits-theresa") {
+      const customSid =
+        options.customZhSid !== undefined
+          ? clampZhSid(options.customZhSid)
+          : options.voiceId === undefined
+            ? this.preferences.customZhSid
+            : null;
+      if (customSid !== null) effectiveSid = customSid;
+    } else if (voice.packId === "looi-vits-zh" && packStatus.manifestSid != null) {
+      effectiveSid = packStatus.manifestSid;
+    }
+
+    try {
+      beforeLoad?.();
+    } catch (cause) {
+      return {
+        ok: false,
+        cancelled: false,
+        failure: {
+          stage: "local_tts.playback.start",
+          code: "ERR_LOCAL_TTS_AUDIO_START",
+          reason: cause instanceof Error ? cause.message : String(cause),
+        },
+      };
+    }
+    if (!this.model.loaded || this.model.packId !== voice.packId) {
+      this.loadingPackId = voice.packId;
+      let loadRes: LocalTtsLoadResult;
+      try {
+        loadRes = await this.host.loadModel(voice.packId);
+      } finally {
+        if (this.generation === generation && this.loadingPackId === voice.packId) {
+          this.loadingPackId = null;
+        }
+      }
+      this.model = this.host.modelStatus();
+      this.emit();
+      if (this.disposed || this.generation !== generation) {
+        return { ok: false, cancelled: true };
+      }
+      if (!loadRes.ok) {
+        return {
+          ok: false,
+          cancelled: false,
+          failure: loadRes.failure ?? {
+            stage: "local_tts.engine.load",
+            code: "ERR_LOCAL_TTS_ENGINE_INIT",
+            reason: `Failed to load local TTS pack '${voice.packId}'`,
+          },
+        };
+      }
+      if (voice.packId === "looi-vits-zh" && loadRes.manifestSid != null) {
+        effectiveSid = loadRes.manifestSid;
+      }
+    }
+
+    return { ok: true, effectiveSid };
+  }
+
+  private synthesisLanguage(
+    voice: LocalTtsVoicePreset,
+    options: LocalTtsSpeakOptions,
+    text: string,
+  ): LocalTtsLanguageCode | undefined {
+    if (voice.packId !== "looi-vits-zh") return voice.supertonicLang;
+    if (options.language) return options.language;
+    if (options.voiceId || !this.preferences.autoLanguage) return voice.language;
+    return this.detectChunkLanguage(text, voice.language);
+  }
+
   private resolveVoice(options: LocalTtsSpeakOptions): LocalTtsVoicePreset {
     if (options.voiceId) {
       const matched = localTtsVoiceById(options.voiceId);
@@ -1532,8 +1515,8 @@ export class LocalTtsRuntime {
 
   private pickVoiceForLanguage(language: LocalTtsLanguageCode): LocalTtsVoicePreset {
     const base = this.resolveVoice({});
-    if (language === base.language) return base;
-    const candidates = localTtsVoicesForLanguage(language);
+    if (language === base.language && this.isPackReady(base.packId)) return base;
+    const candidates = localTtsVoicesForLanguage(language).filter((voice) => this.isPackReady(voice.packId));
     const suffix = base.id.includes("-") ? base.id.slice(base.id.indexOf("-") + 1) : "";
     if (suffix) {
       const sameSlot = candidates.find((v) => v.id === `${language}-${suffix}`);
@@ -1619,67 +1602,6 @@ export class LocalTtsRuntime {
       return localTtsVoiceById("looi-zh-student") ?? LOCAL_TTS_VOICES[0]!;
     }
     return preferred;
-  }
-
-  private async enqueueChunked(
-    pcm24k: Uint8Array,
-    myGen: number,
-  ): Promise<LocalTtsFailure | "cancelled" | null> {
-    const usableLength = pcm24k.length & ~1;
-    for (let offset = 0; offset < usableLength; offset += LOCAL_TTS_CHUNK_BYTES) {
-      if (this.disposed || this.generation !== myGen) return "cancelled";
-      const end = Math.min(offset + LOCAL_TTS_CHUNK_BYTES, usableLength);
-      const slice = pcm24k.subarray(offset, end);
-
-      let retries = 0;
-      const waitDeadline = Date.now() + this.maxWaitMs;
-      for (;;) {
-        if (this.disposed || this.generation !== myGen) return "cancelled";
-        const status = this.audio.status();
-        if (status.state === "error") {
-          return {
-            stage: "local_tts.playback",
-            code: "ERR_LOCAL_TTS_AUDIO_ERROR",
-            reason: status.error || "VoiceAudio entered error state",
-          };
-        }
-        if (status.state !== "running") {
-          return {
-            stage: "local_tts.playback",
-            code: "ERR_LOCAL_TTS_AUDIO_STOPPED",
-            reason: `VoiceAudio is not running (state=${status.state})`,
-          };
-        }
-        if (status.queuedPlaybackMs > this.highWaterMs) {
-          if (Date.now() > waitDeadline) {
-            return {
-              stage: "local_tts.playback.backpressure",
-              code: "ERR_LOCAL_TTS_BACKPRESSURE_TIMEOUT",
-              reason: `Playback queue remained above ${this.highWaterMs} ms for ${this.maxWaitMs} ms`,
-            };
-          }
-          await delay(this.pollIntervalMs);
-          continue;
-        }
-        try {
-          this.audio.enqueue(slice, LOCAL_TTS_SAMPLE_RATE);
-          break;
-        } catch (cause) {
-          const message = cause instanceof Error ? cause.message : String(cause);
-          if (message.includes("queue is full") && retries < MAX_FULL_QUEUE_RETRIES) {
-            retries += 1;
-            await delay(this.pollIntervalMs);
-            continue;
-          }
-          return {
-            stage: "local_tts.playback.enqueue",
-            code: "ERR_LOCAL_TTS_ENQUEUE_FAILED",
-            reason: message,
-          };
-        }
-      }
-    }
-    return null;
   }
 
   private async waitForPlaybackDrain(
@@ -1802,4 +1724,79 @@ export class LocalTtsRuntime {
     if (this.disposed) return;
     this.onState?.(this.snapshot());
   }
+}
+
+
+export async function enqueueLocalPcm(
+  audio: Pick<LocalTtsAudioPort, "enqueue" | "status">,
+  pcm24k: Uint8Array,
+  cancelled: () => boolean,
+  {
+    highWaterMs = LOCAL_TTS_HIGH_WATER_MS,
+    maxWaitMs = MAX_DRAIN_WAIT_MS,
+    pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+    onChunk,
+  }: {
+    highWaterMs?: number;
+    maxWaitMs?: number;
+    pollIntervalMs?: number;
+    onChunk?: (pcm: Uint8Array) => void;
+  } = {},
+): Promise<LocalTtsFailure | "cancelled" | null> {
+  const usableLength = pcm24k.length & ~1;
+  for (let offset = 0; offset < usableLength; offset += LOCAL_TTS_CHUNK_BYTES) {
+    if (cancelled()) return "cancelled";
+    const end = Math.min(offset + LOCAL_TTS_CHUNK_BYTES, usableLength);
+    const slice = pcm24k.subarray(offset, end);
+
+    let retries = 0;
+    const waitDeadline = Date.now() + maxWaitMs;
+    for (;;) {
+      if (cancelled()) return "cancelled";
+      const status = audio.status();
+      if (status.state === "error") {
+        return {
+          stage: "local_tts.playback",
+          code: "ERR_LOCAL_TTS_AUDIO_ERROR",
+          reason: status.error || "VoiceAudio entered error state",
+        };
+      }
+      if (status.state !== "running") {
+        return {
+          stage: "local_tts.playback",
+          code: "ERR_LOCAL_TTS_AUDIO_STOPPED",
+          reason: `VoiceAudio is not running (state=${status.state})`,
+        };
+      }
+      if (status.queuedPlaybackMs > highWaterMs) {
+        if (Date.now() > waitDeadline) {
+          return {
+            stage: "local_tts.playback.backpressure",
+            code: "ERR_LOCAL_TTS_BACKPRESSURE_TIMEOUT",
+            reason: `Playback queue remained above ${highWaterMs} ms for ${maxWaitMs} ms`,
+          };
+        }
+        await delay(pollIntervalMs);
+        continue;
+      }
+      try {
+        audio.enqueue(slice, LOCAL_TTS_SAMPLE_RATE);
+        onChunk?.(slice);
+        break;
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        if (message.includes("queue is full") && retries < MAX_FULL_QUEUE_RETRIES) {
+          retries += 1;
+          await delay(pollIntervalMs);
+          continue;
+        }
+        return {
+          stage: "local_tts.playback.enqueue",
+          code: "ERR_LOCAL_TTS_ENQUEUE_FAILED",
+          reason: message,
+        };
+      }
+    }
+  }
+  return null;
 }

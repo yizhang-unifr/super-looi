@@ -47,7 +47,6 @@ export interface CascadedVoiceSessionOptions {
   readonly credentials: VoiceCredentialStore;
   readonly vault: Vault;
   readonly llmModelManager?: LlmModelManager;
-  readonly localTts?: import("./tts.js").CascadedLocalTtsPort;
   readonly cascadedModelsDir?: string;
   readonly initialLanguage: ConversationLanguage;
   readonly initialContextNote?: string;
@@ -88,6 +87,7 @@ export interface CascadedVoiceSessionOptions {
   readonly controlBody?: VoiceToolHost["controlBody"];
   readonly stopVoiceMotion?: () => Promise<unknown>;
   readonly redactSecrets?: (text: string) => string;
+  readonly localTts?: import("./tts.js").CascadedLocalTtsPort;
   readonly fetch?: typeof globalThis.fetch;
   readonly onStatePatch: (patch: VoiceSessionStatePatch) => void;
   readonly onAudioLevel?: (level: number) => void;
@@ -332,11 +332,7 @@ export async function executeVerbatimTurn(
 
   const queue = createTurnTtsQueue(host, turn, target);
   const cleaned = sanitizeSpeakableText(spokenText) || spokenText.trim();
-  const chunker = new SpeechChunker(
-    target.channel === "local"
-      ? { firstMinChars: 8, minChunkChars: 32, maxChunkChars: 65 }
-      : undefined,
-  );
+  const chunker = new SpeechChunker();
   const slices = [...chunker.push(cleaned), ...chunker.flush()];
   if (slices.length === 0 && cleaned) slices.push(cleaned);
 
@@ -672,11 +668,7 @@ export async function executeLlmBackedTurn(
     }
 
     const queue = createTurnTtsQueue(host, turn, target);
-    const chunker = new SpeechChunker(
-      target.channel === "local"
-        ? { firstMinChars: 8, minChunkChars: 32, maxChunkChars: 65 }
-        : undefined,
-    );
+    const chunker = new SpeechChunker();
     let chunkSeq = 0;
     const emitChunk = (speakable: string) => {
       if (!speakable || controller.signal.aborted || host.getActiveTurn() !== turn) return;

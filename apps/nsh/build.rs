@@ -142,6 +142,7 @@ fn main() {
         println!("cargo:rerun-if-changed=native/ios/MediaWebPlayer.m");
         println!("cargo:rerun-if-changed=native/ios/WakeAudioIos.m");
         cc::Build::new()
+            .file("native/ios/MediaWebPlayer.m")
             .file("native/ios/CameraMedia.m")
             .file("native/ios/DeviceCamera.m")
             .file("native/ios/DeviceMotion.m")
@@ -173,11 +174,6 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("looi_app_update_native");
-        cc::Build::new()
-            .file("native/ios/MediaWebPlayer.m")
-            .flag("-fobjc-arc")
-            .flag("-fblocks")
-            .compile("looi_media_web_player");
         println!("cargo:rerun-if-changed=native/ios/WorkspaceShare.m");
         cc::Build::new()
             .file("native/ios/WorkspaceShare.m")
@@ -185,8 +181,8 @@ fn main() {
             .flag("-fblocks")
             .compile("looi_workspace_share");
         for framework in [
-            "UIKit",
             "WebKit",
+            "UIKit",
             "AVFoundation",
             "VideoToolbox",
             "CoreMedia",

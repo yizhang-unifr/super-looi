@@ -23,7 +23,6 @@ import { searchYouTubeTracks, type YouTubeFetchLike } from "./search.js";
 
 const STORAGE_VOLUME_KEY = "volume";
 const STORAGE_PLAY_MODE_KEY = "playMode";
-const STORAGE_PREMIUM_LOGIN_KEY = "premiumLoginCompleted";
 const DEFAULT_VOLUME = 85;
 const DUCKED_VOLUME = 15;
 const MAX_PLAYLIST_TRACKS = 50;
@@ -61,7 +60,6 @@ function clampVolume(value: number): number {
 
 function initialStateFromStorage(storage: PluginStorage): YouTubeMusicState {
   const savedVol = storage.get<number>(STORAGE_VOLUME_KEY);
-  const savedLogin = storage.get<boolean>(STORAGE_PREMIUM_LOGIN_KEY);
   const savedMode = storage.get<unknown>(STORAGE_PLAY_MODE_KEY);
   return {
     supported: false,
@@ -73,7 +71,6 @@ function initialStateFromStorage(storage: PluginStorage): YouTubeMusicState {
     history: [],
     volume: typeof savedVol === "number" ? clampVolume(savedVol) : DEFAULT_VOLUME,
     ducked: false,
-    premiumLoginCompleted: Boolean(savedLogin),
     loginSheetOpen: false,
     lastQuery: "",
   };
@@ -87,6 +84,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   private playerLoaded = false;
   private contextSlice?: PluginContextSlice;
   private faceLease?: FaceLease;
+  private searchGeneration = 0;
   private fallbackCandidates: YouTubeTrack[] = [];
   private triedVideoIds = new Set<string>();
   private shufflePlayedIds = new Set<string>();
@@ -106,13 +104,12 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       ducked: initialFocus === "ducked",
     }));
 
-    if (media) {
-      media.onEvent((event) => this.handleNativeEvent(event), this.ctx.scope);
-      media.onAudioFocusChange((focus) => this.handleAudioFocus(focus), this.ctx.scope);
-      media.onControlAction?.((action) => {
-        void this.handleStageControlAction(action).catch(() => {});
-      }, this.ctx.scope);
-    }
+    if (!supported || !media) return;
+    media.onEvent((event) => this.handleNativeEvent(event), this.ctx.scope);
+    media.onAudioFocusChange((focus) => this.handleAudioFocus(focus), this.ctx.scope);
+    media.onControlAction?.((action) => {
+      this.runPlayerAction(this.handleStageControlAction(action));
+    }, this.ctx.scope);
 
     this.registerAiTools();
     this.syncAmbientContext();
@@ -210,6 +207,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
     if (!target) return null;
     this.triedVideoIds.clear();
     this.fallbackCandidates = [];
+    this.ctx.setState((prev) => ({ ...prev, queue: prev.queue.filter(t => t.videoId !== trackId) }));
     await this.startTrack(target, true, requestStandby);
     return target;
   }
@@ -247,15 +245,21 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
     if (prev.ducked === ducked) return;
     this.ctx.setState((s) => ({ ...s, ducked }));
     const nextState = this.ctx.getState();
-    if (this.playerLoaded && nextState.currentTrack) {
-      // Keep music playing continuously: on desktop/non-iOS this lowers IFrame volume to 15%,
-      // and on iOS entering VoiceChat PlayAndRecord naturally attenuates WKWebView audio
-      // while hardware AEC keeps speech recognition clean, then restores full stereo volume on stop.
-      const vol = this.effectiveVolume(nextState);
-      void this.evalPlayer(`window.__looiYt && window.__looiYt.setVolume(${vol});`).catch(() => {});
+    if (this.playerLoaded && nextState.currentTrack && nextState.status !== "paused") {
+      this.applyFocus(nextState);
     }
     this.syncPresence();
-    this.syncDozingFace();
+    this.syncAmbientContext();
+  }
+
+  // WKWebView can ignore setVolume on iOS. Pause the IFrame as well, keeping
+  // the user's playback intent independent of temporary voice audio focus.
+  private applyFocus(state: YouTubeMusicState): void {
+    const action = state.ducked ? "pause" : "resume";
+    const volume = this.effectiveVolume(state);
+    this.runPlayerAction(this.evalPlayer(
+      `if (window.__looiYt) { window.__looiYt.setVolume(${volume}); window.__looiYt.${action}(); }`,
+    ));
   }
 
   private handleNativeEvent(event: MediaWebPlayerEvent): void {
@@ -264,41 +268,52 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       return;
     }
     if (event.kind === "login_closed") {
-      this.ctx.storage.set(STORAGE_PREMIUM_LOGIN_KEY, true);
       this.ctx.setState((prev) => ({
         ...prev,
         loginSheetOpen: false,
-        premiumLoginCompleted: true,
         lastError: undefined,
       }));
       return;
     }
     if (event.kind === "error") {
       const reason = event.message || event.code || "WebView player error";
+      if (event.code === "ERR_MEDIA_WEB_PLAYER_NO_VIEW_CONTROLLER" || event.code === "ERR_MEDIA_WEB_PLAYER_INVALID_URL") {
+        this.recordError("youtube.login", event.code, reason);
+        return;
+      }
+      if (!this.playerLoaded) return;
       this.recordError("youtube.player", event.code || "ERR_YOUTUBE_WEBVIEW", reason);
       return;
     }
     if (event.kind !== "message" || !event.payload) return;
 
     const type = event.payload.type;
+    if (!this.playerLoaded) return;
     if (type === "ready") {
-      if (event.payload.startedPending === true) {
-        return;
-      }
       const st = this.ctx.getState();
-      if (st.currentTrack && (st.status === "loading" || st.status === "playing")) {
-        const vol = this.effectiveVolume(st);
-        void this.evalPlayer(
-          `window.__looiYt && window.__looiYt.play(${JSON.stringify(st.currentTrack.videoId)}, ${vol});`,
-        ).catch(() => {});
-      }
+      if (!st.currentTrack) return;
+      // Focus, volume and selection can all change before the IFrame API loads.
+      const volume = this.effectiveVolume(st);
+      const prepare = event.payload.videoId === st.currentTrack.videoId
+        ? `window.__looiYt.setVolume(${volume});`
+        : `window.__looiYt.play(${JSON.stringify(st.currentTrack.videoId)}, ${volume});`;
+      const pause = st.ducked || st.status === "paused" ? "window.__looiYt.pause();" : "";
+      this.runPlayerAction(this.evalPlayer(prepare + pause));
       return;
     }
 
+    const videoId = event.payload.videoId;
+    if (videoId && videoId !== this.ctx.getState().currentTrack?.videoId) return;
     if (type === "state") {
       const stateCode = typeof event.payload.stateCode === "number" ? event.payload.stateCode : -99;
       // YouTube IFrame states: -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued
+      const st = this.ctx.getState();
+      if (st.status === "paused") {
+        if (stateCode === 1) this.runPlayerAction(this.evalPlayer("window.__looiYt.pause();"));
+        return;
+      }
       if (stateCode === 1) {
+        if (st.ducked) this.applyFocus(st);
         const cur = this.ctx.getState().currentTrack;
         if (cur) {
           this.addToPlaylist(cur);
@@ -311,6 +326,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
         this.syncPresence();
         this.syncAmbientContext();
       } else if (stateCode === 2) {
+        if (st.ducked || event.payload.requestedPause) return;
         this.ctx.setState((prev) => ({
           ...prev,
           status: prev.currentTrack ? "paused" : "idle",
@@ -324,7 +340,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
         }));
         this.syncPresence();
       } else if (stateCode === 0) {
-        void this.playNextTrack(false, "ended");
+        this.runPlayerAction(this.playNextTrack(false, "ended"));
       }
       return;
     }
@@ -349,7 +365,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
           this.fallbackCandidates = this.fallbackCandidates.filter(
             (t) => t.videoId !== nextCandidate.videoId,
           );
-          void this.startTrack(nextCandidate, false, false);
+          this.runPlayerAction(this.startTrack(nextCandidate, false, false));
           return;
         }
       }
@@ -361,14 +377,36 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
     }
   }
 
+  private runPlayerAction(action: Promise<unknown>): void {
+    void action.catch((error) => {
+      if (this.ctx.scope.active) {
+        this.recordError(error.stage ?? "youtube.player", error.code ?? "ERR_YOUTUBE_PLAYER", String(error.message ?? error));
+      }
+    });
+  }
+
   private recordError(stage: string, code: string, reason: string): void {
+    const state = this.ctx.getState();
+    const login = stage === "youtube.login";
+    if (login || (stage === "youtube.search" && state.currentTrack)) {
+      // Status reads the host failure for the current track until playback changes.
+      if (state.status !== "error") this.ctx.setLastError({ stage, code, reason });
+      this.ctx.setState((prev) => ({
+        ...prev,
+        loginSheetOpen: login ? false : prev.loginSheetOpen,
+        lastError: `[${code}] ${reason}`,
+      }));
+      return;
+    }
     this.ctx.setLastError({ stage, code, reason });
+    this.playerLoaded = false;
+    void this.ctx.mediaWebPlayer?.stop();
     this.ctx.setState((prev) => ({
       ...prev,
       status: "error",
       lastError: `[${code}] ${reason}`,
     }));
-    this.ctx.mediaWebPlayer?.setPlaybackPresence(null);
+    this.syncPresence();
     this.syncAmbientContext();
   }
 
@@ -453,12 +491,13 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   ): Promise<
     | {
         readonly ok: true;
-        readonly action: "playing" | "enqueued";
+        readonly action: "buffering" | "enqueued";
         readonly track: YouTubeTrack;
         readonly queueLength: number;
       }
     | { readonly ok: false; readonly stage: string; readonly code: string; readonly reason: string }
   > {
+    const generation = ++this.searchGeneration;
     const trimmed = query.trim();
     this.ctx.setState((prev) => ({ ...prev, lastQuery: trimmed }));
     if (typeof options?.volume === "number") {
@@ -469,6 +508,9 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       limit: 6,
       fetchImpl: this.options?.fetchImpl,
     });
+    if (!this.ctx.scope.active || generation !== this.searchGeneration) {
+      return { ok: false, stage: "youtube.search", code: "ERR_SEARCH_CANCELLED", reason: "Search superseded" };
+    }
     if (!search.ok) {
       this.recordError(search.failure.stage, search.failure.code, search.failure.reason);
       return { ok: false, ...search.failure };
@@ -507,7 +549,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       await this.startTrack(primary, true, options?.requestStandby ?? true);
       return {
         ok: true,
-        action: "playing",
+        action: "buffering",
         track: primary,
         queueLength: this.ctx.getState().queue.length,
       };
@@ -541,7 +583,10 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   async resumePlayback(requestStandby = true): Promise<void> {
     const st = this.ctx.getState();
     if (!st.currentTrack) return;
-    await this.ensurePlayerLoaded();
+    if (!this.playerLoaded) {
+      await this.startTrack(st.currentTrack, false, requestStandby);
+      return;
+    }
     const vol = this.effectiveVolume(st);
     await this.evalPlayer(
       `window.__looiYt && window.__looiYt.setVolume(${vol}); window.__looiYt && window.__looiYt.resume();`,
@@ -647,6 +692,8 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   }
 
   async stopPlayback(clearQueue = false): Promise<void> {
+    ++this.searchGeneration;
+    this.shufflePlayedIds.clear();
     if (this.playerLoaded) {
       await this.evalPlayer("window.__looiYt && window.__looiYt.stop();").catch(() => {});
     }
@@ -659,7 +706,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       ...(clearQueue ? { queue: [] } : {}),
       lastError: undefined,
     }));
-    this.ctx.mediaWebPlayer?.setPlaybackPresence(null);
+    this.syncPresence();
     this.syncAmbientContext();
   }
 
@@ -669,7 +716,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
     this.ctx.setState((prev) => ({ ...prev, volume: clamped }));
     if (this.playerLoaded) {
       const vol = this.effectiveVolume();
-      await this.evalPlayer(`window.__looiYt && window.__looiYt.setVolume(${vol});`).catch(() => {});
+      await this.evalPlayer(`window.__looiYt && window.__looiYt.setVolume(${vol});`);
     }
     this.syncAmbientContext();
     return clamped;
@@ -678,7 +725,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
   async handleCommand(command: YouTubeMusicCommand): Promise<unknown> {
     switch (command.type) {
       case "open_login":
-        await this.ctx.mediaWebPlayer?.openLogin(YOUTUBE_LOGIN_URL, "YouTube Premium");
+        await this.ctx.mediaWebPlayer?.openLogin(YOUTUBE_LOGIN_URL, "YouTube Music");
         return { ok: true };
       case "close_login":
         await this.ctx.mediaWebPlayer?.closeLogin();
@@ -690,7 +737,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
         });
       case "toggle_play_pause": {
         const st = this.ctx.getState();
-        if (st.status === "playing") {
+        if (st.status === "playing" || st.status === "loading") {
           await this.pausePlayback();
         } else if (st.currentTrack) {
           await this.resumePlayback(true);
@@ -734,11 +781,8 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
         const st = this.ctx.getState();
         const idx = command.index;
         if (idx < 0 || idx >= st.queue.length) return { ok: false };
-        const target = st.queue[idx]!;
-        const rest = st.queue.filter((_, i) => i !== idx);
-        this.ctx.setState((prev) => ({ ...prev, queue: rest }));
-        await this.startTrack(target, true, true);
-        return { ok: true, track: target };
+        const track = await this.playTrackById(st.queue[idx]!.videoId, true);
+        return { ok: Boolean(track), track };
       }
       case "clear_queue":
         this.ctx.setState((prev) => ({ ...prev, queue: [] }));
@@ -793,8 +837,10 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       case "status":
       default: {
         const st = this.ctx.getState();
+        const failure = st.status === "error" ? this.ctx.getLastError() : undefined;
         return {
-          ok: true,
+          ok: st.status !== "error",
+          ...(failure ? { stage: failure.stage, code: failure.code, reason: failure.reason } : {}),
           supported: st.supported,
           status: st.status,
           playMode: st.playMode,
@@ -815,7 +861,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       {
         name: "play_youtube_music",
         description:
-          "Search and play a song, artist, or playlist in the background inside Super LOOI using YouTube Music (never switches apps). After playback begins, LOOI automatically enters standby so song audio does not interrupt.",
+          "Search YouTube Music and start playback or enqueue a song. A buffering receipt confirms submission only. Use control_youtube_music with status to check playback or get the final error. LOOI automatically enters standby.",
         parametersJsonSchema: {
           type: "object",
           properties: {
@@ -845,7 +891,7 @@ class YouTubeMusicRuntime implements PluginRuntime<YouTubeMusicCommand> {
       {
         name: "control_youtube_music",
         description:
-          "Control the in-app background YouTube Music player: pause, resume, next, previous, stop, set_volume, set_play_mode (repeat_all, repeat_one, shuffle, shuffle_repeat), status, or dismiss_voice (exit active voice listening and restore full music volume when the user tells you to rest/go back to music).",
+          "Control the in-app background YouTube Music player: pause, resume, next, previous, stop, set_volume, set_play_mode (repeat_all, repeat_one, shuffle, shuffle_repeat), status, or dismiss_voice (exit active voice listening and restore full music volume when the user says 去歇着 / 没事了 or asks you to rest or return to music).",
         parametersJsonSchema: {
           type: "object",
           properties: {

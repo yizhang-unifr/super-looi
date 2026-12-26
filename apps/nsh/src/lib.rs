@@ -24,10 +24,12 @@ mod local_tts;
 mod login_browser;
 mod media_web_player;
 mod oauth_browser;
+mod phone;
 mod runtime_host;
 mod schedule_native;
 mod url_opener;
 mod webrtc;
+#[cfg(unix)]
 mod workspace_files;
 use app_update::AppUpdateHost;
 use audio::VoiceAudio;
@@ -35,12 +37,9 @@ use ble::LooiBle;
 use calendar_native::CalendarHost;
 use compat::NodeCompat;
 use credentials::CredentialVault;
-use local_tts::LocalTtsHost;
 use login_browser::MiotLoginBrowser;
-use media_web_player::MediaWebPlayerHost;
 use schedule_native::ScheduleHost;
 use url_opener::UrlOpener;
-use workspace_files::WorkspaceFileHost;
 
 /// Returns a monotonic clock timestamp in milliseconds shared across camera and IMU pipelines.
 pub(crate) fn host_monotonic_ms() -> f64 {
@@ -68,14 +67,14 @@ pub(crate) fn host_monotonic_ms() -> f64 {
 /// Private Node-compatible sandbox and OS credential vault for Super LOOI.
 #[native_module("super-looi/native")]
 fn native(registry: &mut Registry) {
+    #[cfg(unix)]
+    registry.class::<workspace_files::WorkspaceFileHost>();
     registry
         .class::<NodeCompat>()
         .class::<CredentialVault>()
         .class::<VoiceAudio>()
         .class::<LooiBle>()
         .class::<MiotLoginBrowser>()
-        .class::<UrlOpener>()
-        .class::<LocalTtsHost>()
         .class::<oauth_browser::OAuthBrowser>()
         .class::<camera::XiaomiCameraHost>()
         .class::<device_camera::DeviceCameraHost>()
@@ -84,8 +83,7 @@ fn native(registry: &mut Registry) {
         .class::<ScheduleHost>()
         .class::<CalendarHost>()
         .class::<AppUpdateHost>()
-        .class::<MediaWebPlayerHost>()
-        .class::<WorkspaceFileHost>()
+        .class::<UrlOpener>()
         .class::<intelligent_ui::IntelligentUiHost>()
         .class::<runtime_host::LooiRuntimeHost>();
 }
