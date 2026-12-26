@@ -17,6 +17,7 @@ import {
   SUPER_LOOI_APP_INSTRUCTIONS,
   SUPER_LOOI_CUSTOM_PROMPT,
 } from "./agent/prompt-context.js";
+import { PhoneController } from "./phone/controller.js";
 import { BodyRuntime } from "./body.js";
 import { LooiBodyAdapter } from "./wake-orientation/base-controller.js";
 import { WakeOrientationCoordinator } from "./wake-orientation/coordinator.js";
@@ -107,6 +108,7 @@ export class MobileRuntime {
   readonly memoryStateDirectory = "/home/agent";
   private readonly workItemStore: WorkItemStore;
   readonly workItems: WorkItemsFacade;
+  readonly phone?: PhoneController;
   private closed = false;
   private closing?: Promise<void>;
   private urlOpener?: { open(url: string): Promise<OpenUrlResult> };
@@ -119,6 +121,7 @@ export class MobileRuntime {
       connect?: PluginWebSocketConnector;
       preparePluginUi?: import("./plugins/distribution.js").PluginUiLoader;
       onPluginUiLifecycle?: (event: import("./plugins/distribution.js").PluginUiLifecycleEvent) => void;
+      phoneDriver?: import("./phone/driver.js").PhoneDriver;
       platform?: string;
     } = {},
   ) {
@@ -155,6 +158,7 @@ export class MobileRuntime {
         },
       });
 
+      if (options?.phoneDriver) this.phone = new PhoneController(this.database, options.phoneDriver);
       this.decision = new DecisionModels(vault);
       this.plugins = new PluginController({
         decide: async (pluginId, request) => {
@@ -188,7 +192,7 @@ export class MobileRuntime {
         traceContext: () => this.agent?.activeForegroundTraceContext("plugin"),
         connectWebSocket: options?.connect,
         createManagementCapability: (manifest, scope) =>
-          createManagementCapability(manifest, scope, () => this.management),
+          createManagementCapability(manifest, scope, () => this.management, this.phone),
         preparePluginUi: options?.preparePluginUi,
         onPluginUiLifecycle: options?.onPluginUiLifecycle,
         developmentPackages: options?.developmentPackages,
@@ -283,6 +287,7 @@ export class MobileRuntime {
       });
 
       this.agent = new AgentRuntime({
+        phone: this.phone,
         vault,
         catalog: this.plugins.modelProviderCatalog,
         database: this.database,
@@ -705,6 +710,7 @@ export class MobileRuntime {
     reason: "user_stop" | "undocked" | "lease_expired" = "user_stop",
   ): Promise<void> {
     if (this.closed) return;
+    this.phone?.stopActive();
     await Promise.all([
       this.wakeOrientation.preempt("voice_stop").catch(() => {}),
       this.body.stop(reason).catch(() => {}),
@@ -716,6 +722,7 @@ export class MobileRuntime {
       return this.agent.cancelForeground(taskId, reason);
     }
     this.home.cancelMiotLogin();
+    this.phone?.stopActive();
     this.home.suspend();
     void this.body.control({ action: "stop" });
     return this.agent.cancelForeground(undefined, reason);
@@ -725,6 +732,7 @@ export class MobileRuntime {
     if (this.closing) return this.closing;
     this.closed = true;
     this.yahooStream.close();
+    this.phone?.close();
     this.proactive.close();
     this.updates.close();
     this.wakeOrientation.close();

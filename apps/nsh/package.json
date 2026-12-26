@@ -22,7 +22,7 @@
     "test:deezer-open": "node --import tsx --test tests/deezer-open.node.ts",
     "test:yahoo-stream": "node --import tsx --test tests/yahoo-stream.node.ts",
     "test:updates": "node --import tsx --test tests/update-system.node.ts tests/update-regressions.node.ts tests/sync-app-version.node.ts",
-    "test:orca-bridge": "node --import tsx --test tests/orca-bridge-management.node.ts tests/orca-bridge-loopback.node.ts tests/orca-bridge-reconnect.node.ts tests/orca-bridge-schedules.node.ts tests/orca-bridge-embodied.node.ts",
+    "test:orca-bridge": "node --import tsx --test tests/orca-bridge-management.node.ts tests/orca-bridge-loopback.node.ts tests/orca-bridge-reconnect.node.ts tests/orca-bridge-schedules.node.ts tests/orca-bridge-embodied.node.ts tests/phone.node.ts",
     "test:agent-runtime": "node --import tsx --test tests/agent-runtime.node.ts tests/memory-dream.node.ts tests/trace-export.node.ts",
     "test:trace-export": "node --import tsx --test tests/trace-export.node.ts",
     "test:provider-plugins": "node --import tsx --test tests/provider-plugins.node.ts",
