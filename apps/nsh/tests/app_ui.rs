@@ -412,13 +412,19 @@ fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() 
     app.press("local-tts-language-select")?;
     app.press("English")?;
     app.wait_for_gone("日本語", Duration::from_secs(2))?;
+    let prefs_path = data
+        .path()
+        .join("node-compat")
+        .join("files")
+        .join("home")
+        .join("agent")
+        .join("local-tts-prefs.json");
     app.wait_until(
         "local tts preferences saved",
         Duration::from_secs(5),
         |_| {
-            storage
-                .entries()
-                .get("local-tts-preferences-v1")
+            std::fs::read_to_string(&prefs_path)
+                .ok()
                 .is_some_and(|raw| {
                     raw.contains(r#""readRepliesAloud":true"#) && raw.contains(r#""language":"en""#)
                 })
