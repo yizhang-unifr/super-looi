@@ -405,7 +405,7 @@ fn local_tts_section_persists_preferences_and_surfaces_unsupported_host_error() 
     // Scroll right-hand voice configuration down to Section 4 (Local TTS) header & controls.
     app.scroll("voice-configuration", Points(430.0))?;
     app.wait_for("本地语音（离线 TTS）")?;
-    app.wait_for("仅支持 iOS")?;
+    app.wait_for("支持 iOS 和 Android")?;
 
     // Toggle read replies aloud and switch language to English; verify persistence in storage.
     app.press("local-tts-read-replies-toggle")?;

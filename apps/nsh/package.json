@@ -8,6 +8,7 @@
     "package:plugin": "node --import tsx scripts/package-plugin.ts",
     "release:plugins": "node --import tsx scripts/release-plugins.ts",
     "build:probe": "node --import tsx scripts/build-compat-probe.ts",
+    "build:runtime": "node --import tsx -e 'import(\"./scripts/build-runtime.ts\").then((m) => m.buildRuntime())'",
     "build": "pnpm build:probe && node --import tsx scripts/nsh.ts build",
     "typecheck": "pnpm build:probe && tsc -p tsconfig.runtime.json && node --import tsx scripts/nsh.ts check && tsc -p tsconfig.json && tsc --noEmit -p evals/tsconfig.json",
     "test": "pnpm test:node && pnpm build:probe && node --import tsx scripts/nsh.ts test",
